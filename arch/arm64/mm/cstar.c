@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Keep Linux in the empty slots of the inherited XNU TTBR1 root. */
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/debugfs.h>
 #include <linux/init.h>
@@ -9,6 +10,9 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of_fdt.h>
+#include <linux/percpu.h>
+#include <linux/sched.h>
+#include <linux/sched/clock.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <asm/cstar.h>
@@ -16,6 +20,8 @@
 #include <asm/memory.h>
 #include <asm/pgtable.h>
 #include <asm/sysreg.h>
+#include <asm/traps.h>
+#include <asm/fpsimd.h>
 
 struct cstar_regs __section(".mmuoff.data.write") __cstar_regs;
 phys_addr_t cstar_root_pa;
@@ -227,3 +233,96 @@ static int __init cstar_verify_late(void)
 	return 0;
 }
 late_initcall(cstar_verify_late);
+
+/*
+ * FP for user space.
+ *
+ * cstar_cpacr_gate() (cstar-gate.S) is the only CPACR_EL1 access in the
+ * kernel.  It is issued lazily, from the EL0 FP/SIMD trap, and only while
+ * TTBR1, TCR and the low half of SCTLR still hold the inherited values: the
+ * monitor compares them on some handshakes and a mismatch cannot be recovered.
+ */
+asmlinkage void cstar_cpacr_gate(u64 xnu_vbar);
+
+static atomic_long_t cstar_handshakes;
+static DEFINE_PER_CPU(unsigned long, cstar_trap_pc);
+static DEFINE_PER_CPU(u64, cstar_trap_since);
+static DEFINE_PER_CPU(unsigned int, cstar_trap_repeats);
+
+static bool cstar_handshake(void)
+{
+	u64 ttbr1, tcr, sctlr;
+	long n;
+
+	if (cstar_state != CSTAR_OK)
+		return false;
+
+	ttbr1 = read_sysreg(ttbr1_el1);
+	tcr = read_sysreg(tcr_el1);
+	sctlr = read_sysreg(sctlr_el1);
+	if (ttbr1 != __cstar_regs.ttbr1 || tcr != __cstar_regs.tcr ||
+	    (u32)sctlr != (u32)__cstar_regs.sctlr) {
+		cstar_state = CSTAR_BROKEN;
+		pr_warn("CSTAR BROKEN before handshake: TTBR1=%016llx TCR=%016llx SCTLR=%016llx\n",
+			ttbr1, tcr, sctlr);
+		return false;
+	}
+
+	if (!atomic_long_read(&cstar_handshakes))
+		pr_warn("CSTAR first handshake: entering gate (cpu%d, %s[%d])\n",
+			raw_smp_processor_id(), current->comm, task_pid_nr(current));
+
+	cstar_cpacr_gate(cstar_xnu_vbar);
+
+	n = atomic_long_inc_return(&cstar_handshakes);
+	if (n == 1 || n == 10 || n == 100 || n == 1000 || !(n % 2000))
+		pr_warn("CSTAR handshake %ld accepted (cpu%d, %s[%d])\n", n,
+			raw_smp_processor_id(), current->comm, task_pid_nr(current));
+	return true;
+}
+
+void cstar_fp_trap(struct pt_regs *regs)
+{
+	unsigned long pc = instruction_pointer(regs);
+	bool stuck = false, ok;
+	u64 now;
+
+	/*
+	 * The monitor uses the SIMD registers in its checks and does not
+	 * preserve them (the original OS saves the user FP state on every
+	 * kernel entry).  Put the live user state in memory first; it is
+	 * reloaded on the way back to user space.
+	 *
+	 * The save, the invalidation of this CPU's register ownership and the
+	 * handshake must not be separated by a task switch: a task that ran in
+	 * between would stay recorded as the owner of registers the handshake
+	 * then changes, and would be resumed without a reload.
+	 */
+	preempt_disable();
+	fpsimd_save_and_flush_cpu_state();
+	ok = cstar_handshake();
+	preempt_enable();
+
+	if (!ok) {
+		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
+		return;
+	}
+
+	/* 64 traps at one PC within 2 ms: the handshake is not taking effect. */
+	preempt_disable();
+	now = sched_clock();
+	if (__this_cpu_read(cstar_trap_pc) != pc ||
+	    now - __this_cpu_read(cstar_trap_since) > 2 * NSEC_PER_MSEC) {
+		__this_cpu_write(cstar_trap_pc, pc);
+		__this_cpu_write(cstar_trap_since, now);
+		__this_cpu_write(cstar_trap_repeats, 0);
+	} else if (__this_cpu_inc_return(cstar_trap_repeats) >= 64) {
+		stuck = true;
+	}
+	preempt_enable();
+
+	if (stuck) {
+		pr_warn_once("CSTAR: FP trap repeats at %016lx after handshake; sending SIGILL\n", pc);
+		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
+	}
+}

@@ -17,4 +17,7 @@ extern phys_addr_t cstar_root_pa;
 void __init cstar_init(void);
 void __init cstar_reserve_keep(void);
 
+struct pt_regs;
+void cstar_fp_trap(struct pt_regs *regs);
+
 #endif

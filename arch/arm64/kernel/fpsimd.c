@@ -38,6 +38,7 @@
 #include <asm/exception.h>
 #include <asm/fpsimd.h>
 #include <asm/cpufeature.h>
+#include <asm/cstar.h>
 #include <asm/cputype.h>
 #include <asm/neon.h>
 #include <asm/processor.h>
@@ -1477,6 +1478,15 @@ void do_fpsimd_acc(unsigned long esr, struct pt_regs *regs)
 		force_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);
 		return;
 	}
+
+#ifdef CONFIG_ARM64_CSTAR
+	/*
+	 * The resident monitor disables EL0 FP after each IRQ it sees.  Ask it
+	 * to re-enable FP the way the original OS does and retry the instruction.
+	 */
+	cstar_fp_trap(regs);
+	return;
+#endif
 
 	/*
 	 * When FPSIMD is enabled, we should never take a trap unless something
