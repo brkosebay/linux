@@ -41,6 +41,7 @@
 #include <asm/atomic.h>
 #include <asm/cacheflush.h>
 #include <asm/cpu.h>
+#include <asm/cstar.h>
 #include <asm/cputype.h>
 #include <asm/cpu_ops.h>
 #include <asm/daifflags.h>
@@ -201,6 +202,9 @@ asmlinkage notrace void secondary_start_kernel(void)
 	const struct cpu_operations *ops;
 	unsigned int cpu = smp_processor_id();
 
+#ifdef CONFIG_ARM64_CSTAR
+	cstar_secondary_check();
+#endif
 	/*
 	 * All kernel threads share the same mm context; grab a
 	 * reference and switch to it.

@@ -19,5 +19,6 @@ void __init cstar_reserve_keep(void);
 
 struct pt_regs;
 void cstar_fp_trap(struct pt_regs *regs);
+void cstar_secondary_check(void);
 
 #endif

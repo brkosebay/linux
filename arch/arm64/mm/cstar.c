@@ -275,7 +275,8 @@ static bool cstar_handshake(void)
 	cstar_cpacr_gate(cstar_xnu_vbar);
 
 	n = atomic_long_inc_return(&cstar_handshakes);
-	if (n == 1 || n == 10 || n == 100 || n == 1000 || !(n % 2000))
+	if (n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 ||
+	    !(n % 50000))
 		pr_warn("CSTAR handshake %ld accepted (cpu%d, %s[%d])\n", n,
 			raw_smp_processor_id(), current->comm, task_pid_nr(current));
 	return true;
@@ -325,4 +326,26 @@ void cstar_fp_trap(struct pt_regs *regs)
 		pr_warn_once("CSTAR: FP trap repeats at %016lx after handshake; sending SIGILL\n", pc);
 		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
 	}
+}
+
+/*
+ * A secondary CPU must be running on the same inherited TTBR1, TCR
+ * and SCTLR as the boot CPU before it may ever issue a handshake.  Its first
+ * handshake is its first EL0 FP trap, like the boot CPU.
+ */
+void cstar_secondary_check(void)
+{
+	u64 ttbr1 = read_sysreg(ttbr1_el1);
+	u64 tcr = read_sysreg(tcr_el1);
+	u64 sctlr = read_sysreg(sctlr_el1);
+
+	if (ttbr1 != __cstar_regs.ttbr1 || tcr != __cstar_regs.tcr ||
+	    (u32)sctlr != (u32)__cstar_regs.sctlr) {
+		cstar_state = CSTAR_BROKEN;
+		pr_warn("CSTAR BROKEN on cpu%d: TTBR1=%016llx TCR=%016llx SCTLR=%016llx\n",
+			raw_smp_processor_id(), ttbr1, tcr, sctlr);
+		return;
+	}
+	pr_warn("CSTAR cpu%d registers match the inherited values\n",
+		raw_smp_processor_id());
 }
