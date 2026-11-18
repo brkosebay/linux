@@ -365,6 +365,7 @@ config FIX_EARLYCON_MEM
 
 config PGTABLE_LEVELS
 	int
+	default 3 if ARM64_16K_PAGES && ARM64_VA_BITS_39
 	default 2 if ARM64_16K_PAGES && ARM64_VA_BITS_36
 	default 2 if ARM64_64K_PAGES && ARM64_VA_BITS_42
 	default 3 if ARM64_64K_PAGES && (ARM64_VA_BITS_48 || ARM64_VA_BITS_52)
@@ -1624,6 +1625,12 @@ config ARM64_64K_PAGES
 
 endchoice
 
+config ARM64_CSTAR
+	bool "Linux in the preserved XNU TTBR1 root"
+	depends on ARM64_16K_PAGES
+	help
+	  Use the warm-entry XNU translation regime and reserve its root slots.
+
 choice
 	prompt "Virtual address space size"
 	default ARM64_VA_BITS_52
@@ -1638,7 +1645,7 @@ config ARM64_VA_BITS_36
 
 config ARM64_VA_BITS_39
 	bool "39-bit"
-	depends on PAGE_SIZE_4KB
+	depends on PAGE_SIZE_4KB || (PAGE_SIZE_16KB && ARM64_CSTAR)
 
 config ARM64_VA_BITS_42
 	bool "42-bit"

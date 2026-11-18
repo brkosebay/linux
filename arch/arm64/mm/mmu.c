@@ -45,6 +45,9 @@
 #include <asm/tlbflush.h>
 #include <asm/pgalloc.h>
 #include <asm/kfence.h>
+#ifdef CONFIG_ARM64_CSTAR
+#include <asm/cstar.h>
+#endif
 
 #define NO_BLOCK_MAPPINGS	BIT(0)
 #define NO_CONT_MAPPINGS	BIT(1)
@@ -69,6 +72,12 @@ static DEFINE_MUTEX(fixmap_lock);
 void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
 {
 	pgd_t *fixmap_pgdp;
+#ifdef CONFIG_ARM64_CSTAR
+	unsigned int slot = pgdp - swapper_pg_dir;
+
+	if (WARN_ON_ONCE(slot == 0 || slot == 4 || slot == 7))
+		return;
+#endif
 
 	/*
 	 * Don't bother with the fixmap if swapper_pg_dir is still mapped
@@ -82,7 +91,11 @@ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
 	}
 
 	spin_lock(&swapper_pgdir_lock);
+#ifdef CONFIG_ARM64_CSTAR
+	fixmap_pgdp = pgd_set_fixmap(cstar_root_pa + offset_in_page(pgdp));
+#else
 	fixmap_pgdp = pgd_set_fixmap(__pa_symbol(pgdp));
+#endif
 	WRITE_ONCE(*fixmap_pgdp, pgd);
 	/*
 	 * We need dsb(ishst) here to ensure the page-table-walker sees
@@ -1253,16 +1266,36 @@ static void __init map_mem(void)
 
 void mark_rodata_ro(void)
 {
+#ifndef CONFIG_ARM64_CSTAR
 	unsigned long section_size;
+#endif
 
 	/*
 	 * mark .rodata as read only. Use __init_begin rather than __end_rodata
 	 * to cover NOTES and EXCEPTION_TABLE.
 	 */
+#ifndef CONFIG_ARM64_CSTAR
 	section_size = (unsigned long)__init_begin - (unsigned long)__start_rodata;
+#endif
 	WRITE_ONCE(rodata_is_rw, false);
+#ifdef CONFIG_ARM64_CSTAR
+	update_mapping_prot(__pa_symbol(__start_rodata),
+			    (unsigned long)__start_rodata,
+			    (unsigned long)swapper_pg_dir - (unsigned long)__start_rodata,
+			    PAGE_KERNEL_RO);
+	update_mapping_prot(cstar_root_pa, (unsigned long)swapper_pg_dir,
+			    PAGE_SIZE, PAGE_KERNEL_RO);
+	/* Empty when swapper_pg_dir is the last page before __init_begin. */
+	if ((u8 *)swapper_pg_dir + PAGE_SIZE < (u8 *)__init_begin)
+		update_mapping_prot(__pa_symbol((u8 *)swapper_pg_dir + PAGE_SIZE),
+				    (unsigned long)swapper_pg_dir + PAGE_SIZE,
+				    (unsigned long)__init_begin -
+				    (unsigned long)swapper_pg_dir - PAGE_SIZE,
+				    PAGE_KERNEL_RO);
+#else
 	update_mapping_prot(__pa_symbol(__start_rodata), (unsigned long)__start_rodata,
 			    section_size, PAGE_KERNEL_RO);
+#endif
 	/* mark the range between _text and _stext as read only. */
 	update_mapping_prot(__pa_symbol(_text), (unsigned long)_text,
 			    (unsigned long)_stext - (unsigned long)_text,
@@ -2325,6 +2358,9 @@ void ptep_modify_prot_commit(struct vm_area_struct *vma, unsigned long addr, pte
  */
 void __cpu_replace_ttbr1(pgd_t *pgdp, bool cnp)
 {
+#ifdef CONFIG_ARM64_CSTAR
+	BUG();
+#else
 	typedef void (ttbr_replace_func)(phys_addr_t);
 	extern ttbr_replace_func idmap_cpu_replace_ttbr1;
 	ttbr_replace_func *replace_phys;
@@ -2349,6 +2385,7 @@ void __cpu_replace_ttbr1(pgd_t *pgdp, bool cnp)
 	local_daif_restore(daif);
 
 	cpu_uninstall_idmap();
+#endif
 }
 
 #ifdef CONFIG_ARCH_HAS_PKEYS

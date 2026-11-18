@@ -105,5 +105,14 @@ asmlinkage phys_addr_t __init create_init_idmap(pgd_t *pg_dir, ptval_t clrmask)
 		  (phys_addr_t)__initdata_begin, data_prot, IDMAP_ROOT_LEVEL,
 		  (pte_t *)pg_dir, false, 0);
 
+#ifdef CONFIG_ARM64_CSTAR
+	/* The inherited root must be reachable before TTBR0 is replaced. */
+	{
+		phys_addr_t root = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, PAGE_SHIFT);
+
+		map_range(&ptep, root, root + PAGE_SIZE, root, data_prot,
+			  IDMAP_ROOT_LEVEL, (pte_t *)pg_dir, false, 0);
+	}
+#endif
 	return ptep;
 }

@@ -2080,9 +2080,15 @@ static inline void fpsimd_hotplug_init(void) { }
 
 void cpu_enable_fpsimd(const struct arm64_cpu_capabilities *__always_unused p)
 {
+#ifndef CONFIG_ARM64_CSTAR
 	unsigned long enable = CPACR_EL1_FPEN_EL1EN | CPACR_EL1_FPEN_EL0EN;
 	write_sysreg(read_sysreg(CPACR_EL1) | enable, CPACR_EL1);
 	isb();
+#endif
+	/*
+	 * C*: the resident monitor owns CPACR_EL1 and traps reads and writes.
+	 * FPEN keeps its inherited value; EL0 FP is enabled by cstar_fp_trap().
+	 */
 }
 
 /*

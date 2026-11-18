@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Keep Linux in the empty slots of the inherited XNU TTBR1 root. */
+#include <linux/bitops.h>
+#include <linux/debugfs.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/libfdt.h>
+#include <linux/memblock.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/of_fdt.h>
+#include <linux/seq_file.h>
+#include <linux/sizes.h>
+#include <asm/cstar.h>
+#include <asm/early_ioremap.h>
+#include <asm/memory.h>
+#include <asm/pgtable.h>
+#include <asm/sysreg.h>
+
+struct cstar_regs __section(".mmuoff.data.write") __cstar_regs;
+phys_addr_t cstar_root_pa;
+
+enum cstar_state { CSTAR_OK, CSTAR_BROKEN };
+static enum cstar_state cstar_state;
+static phys_addr_t cstar_phys_base, cstar_mem_size;
+static phys_addr_t cstar_keep_pa;
+static size_t cstar_keep_len;
+static u64 cstar_xnu_vbar;
+
+static bool __init cstar_u64_prop(int chosen, const char *name, u64 *out)
+{
+	const fdt64_t *p;
+	int len;
+
+	p = fdt_getprop(initial_boot_params, chosen, name, &len);
+	if (!p || len != sizeof(*p))
+		return false;
+	*out = fdt64_to_cpu(*p);
+	return true;
+}
+
+void __init cstar_init(void)
+{
+	int chosen = fdt_path_offset(initial_boot_params, "/chosen");
+	const fdt64_t *bitmap;
+	int len;
+	u64 fdt_ttbr1 = 0, fdt_tcr = 0, fdt_sctlr = 0;
+	u64 live_ttbr1 = read_sysreg(ttbr1_el1);
+	u64 live_tcr = read_sysreg(tcr_el1);
+	u64 live_sctlr = read_sysreg(sctlr_el1);
+	bool regs_ok, mem_ok, have_ttbr1, have_tcr, have_sctlr, have_vbar;
+
+	cstar_root_pa = __cstar_regs.ttbr1 & GENMASK_ULL(47, PAGE_SHIFT);
+	/* The three control registers are authoritative at Linux entry. */
+	have_ttbr1 = chosen >= 0 &&
+		cstar_u64_prop(chosen, "apple,cstar-ttbr1", &fdt_ttbr1);
+	have_tcr = chosen >= 0 &&
+		cstar_u64_prop(chosen, "apple,cstar-tcr", &fdt_tcr);
+	have_sctlr = chosen >= 0 &&
+		cstar_u64_prop(chosen, "apple,cstar-sctlr", &fdt_sctlr);
+	have_vbar = chosen >= 0 &&
+		cstar_u64_prop(chosen, "apple,cstar-vbar", &cstar_xnu_vbar);
+	regs_ok = (!have_ttbr1 || fdt_ttbr1 == __cstar_regs.ttbr1) &&
+		  (!have_tcr || fdt_tcr == __cstar_regs.tcr) &&
+		  (!have_sctlr || fdt_sctlr == __cstar_regs.sctlr);
+	mem_ok = chosen >= 0 &&
+		cstar_u64_prop(chosen, "apple,cstar-phys-base", &cstar_phys_base) &&
+		cstar_u64_prop(chosen, "apple,cstar-mem-size", &cstar_mem_size);
+	bitmap = chosen >= 0 ? fdt_getprop(initial_boot_params, chosen,
+						 "apple,cstar-keep-bitmap", &len) : NULL;
+	if (!bitmap || len != 2 * sizeof(*bitmap))
+		mem_ok = false;
+	else {
+		cstar_keep_pa = fdt64_to_cpu(bitmap[0]);
+		cstar_keep_len = fdt64_to_cpu(bitmap[1]);
+	}
+
+	pr_warn("CSTAR live TTBR1=%016llx TCR=%016llx SCTLR=%016llx captured=%016llx/%016llx/%016llx FDT=%016llx/%016llx/%016llx\n",
+		live_ttbr1, live_tcr, live_sctlr, __cstar_regs.ttbr1,
+		__cstar_regs.tcr, __cstar_regs.sctlr,
+		fdt_ttbr1, fdt_tcr, fdt_sctlr);
+	if (!regs_ok || live_ttbr1 != __cstar_regs.ttbr1 ||
+	    live_tcr != __cstar_regs.tcr || live_sctlr != __cstar_regs.sctlr) {
+		cstar_state = CSTAR_BROKEN;
+		pr_warn("CSTAR BROKEN: inherited register mismatch\n");
+	}
+
+	/* The XNU VBAR was overwritten by m1n1 before Linux entry. */
+	if (!have_vbar || !IS_ALIGNED(cstar_xnu_vbar, SZ_2K)) {
+		cstar_state = CSTAR_BROKEN;
+		pr_warn("CSTAR BROKEN: missing or unaligned XNU VBAR\n");
+	}
+	if (!mem_ok || cstar_mem_size < PAGE_SIZE ||
+	    cstar_mem_size > ULLONG_MAX - cstar_phys_base ||
+	    cstar_keep_len < DIV_ROUND_UP(DIV_ROUND_UP(cstar_mem_size, PAGE_SIZE), 8) ||
+	    cstar_keep_len > PAGE_ALIGN(DIV_ROUND_UP(DIV_ROUND_UP(cstar_mem_size, PAGE_SIZE), 8)) ||
+	    cstar_keep_pa < cstar_phys_base ||
+	    cstar_keep_pa > cstar_phys_base + cstar_mem_size ||
+	    cstar_keep_len > cstar_phys_base + cstar_mem_size - cstar_keep_pa ||
+	    cstar_root_pa < cstar_phys_base ||
+	    cstar_root_pa > cstar_phys_base + cstar_mem_size - PAGE_SIZE)
+		panic("CSTAR: loader memory window or keep bitmap missing/invalid");
+}
+
+void __init cstar_reserve_keep(void)
+{
+	const u8 *bits;
+	unsigned long pages = DIV_ROUND_UP(cstar_mem_size, PAGE_SIZE);
+	unsigned long i, first = 0, runs = 0, count = 0;
+	bool in_run = false;
+
+	memblock_remove(cstar_phys_base + cstar_mem_size, ULLONG_MAX);
+	bits = early_memremap(cstar_keep_pa, cstar_keep_len);
+	if (!bits)
+		panic("CSTAR: keep bitmap cannot be mapped");
+	if (!(bits[(cstar_root_pa - cstar_phys_base) >> (PAGE_SHIFT + 3)] &
+	      BIT(((cstar_root_pa - cstar_phys_base) >> PAGE_SHIFT) & 7)))
+		panic("CSTAR: XNU root missing from keep bitmap");
+	for (i = 0; i <= pages; i++) {
+		bool keep = i < pages && (bits[i >> 3] & BIT(i & 7));
+
+		if (keep && !in_run) {
+			first = i;
+			in_run = true;
+		} else if (!keep && in_run) {
+			if (memblock_reserve(cstar_phys_base + (first << PAGE_SHIFT),
+					     (i - first) << PAGE_SHIFT))
+				panic("CSTAR: cannot reserve inherited page-table run");
+			runs++;
+			count += i - first;
+			in_run = false;
+		}
+	}
+	early_memunmap((void *)bits, cstar_keep_len);
+	memblock_reserve(cstar_keep_pa & PAGE_MASK,
+			 PAGE_ALIGN(cstar_keep_pa + cstar_keep_len) -
+			 (cstar_keep_pa & PAGE_MASK));
+	pr_warn("CSTAR keep: %lu runs, %lu KiB reserved\n",
+		runs, count << (PAGE_SHIFT - 10));
+}
+
+static bool cstar_pa_in_window(phys_addr_t pa)
+{
+	return pa >= cstar_phys_base &&
+	       pa <= cstar_phys_base + cstar_mem_size - PAGE_SIZE;
+}
+
+static void cstar_report(struct seq_file *m, const char *what,
+			 phys_addr_t pa, u64 value)
+{
+	if (m)
+		seq_printf(m, "CSTAR %s PA=%pa entry=%016llx\n", what, &pa, value);
+	else
+		pr_warn("CSTAR %s PA=%pa entry=%016llx\n", what, &pa, value);
+}
+
+static unsigned long cstar_walk(struct seq_file *m, phys_addr_t pa, int level)
+{
+	const u64 *table;
+	unsigned long errors = 0;
+	unsigned int i;
+
+	if (!cstar_pa_in_window(pa) || !pfn_valid(PHYS_PFN(pa))) {
+		cstar_report(m, "table outside window", pa, 0);
+		return 1;
+	}
+	if (!memblock_is_region_reserved(pa, PAGE_SIZE) &&
+	    !PageTable(pfn_to_page(PHYS_PFN(pa)))) {
+		cstar_report(m, "table page not reserved/typed", pa, 0);
+		errors++;
+	}
+	table = __va(pa);
+	for (i = 0; i < (level == 1 ? PTRS_PER_PGD : PTRS_PER_PTE); i++) {
+		u64 entry = READ_ONCE(table[i]);
+		phys_addr_t target = entry & GENMASK_ULL(47, PAGE_SHIFT);
+		u64 type = entry & 3;
+
+		if (!entry || !(entry & 1))
+			continue;
+		if (level == 3 && type == 1) {
+			cstar_report(m, "L3 reserved descriptor", pa, entry);
+			errors++;
+			continue;
+		}
+		if (level < 3 && type == 3) {
+			errors += cstar_walk(m, target, level + 1);
+			continue;
+		}
+		if (level == 1 || !(entry & PTE_UXN)) {
+			cstar_report(m, level == 1 ? "L1 block" : "leaf without UXN",
+				     pa, entry);
+			errors++;
+		}
+	}
+	return errors;
+}
+
+static int cstar_verify_show(struct seq_file *m, void *unused)
+{
+	unsigned long errors = cstar_walk(m, cstar_root_pa, 1);
+
+	if (m)
+		seq_printf(m, "CSTAR verify: %lu errors\n", errors);
+	else
+		pr_warn("CSTAR verify: %lu errors\n", errors);
+	return 0;
+}
+
+static int cstar_verify_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, cstar_verify_show, NULL);
+}
+
+static const struct file_operations cstar_verify_fops = {
+	.owner = THIS_MODULE,
+	.open = cstar_verify_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int __init cstar_verify_late(void)
+{
+	cstar_verify_show(NULL, NULL);
+	debugfs_create_file("cstar_verify", 0400, NULL, NULL,
+			    &cstar_verify_fops);
+	return 0;
+}
+late_initcall(cstar_verify_late);

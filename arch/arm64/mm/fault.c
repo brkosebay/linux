@@ -31,6 +31,9 @@
 
 #include <asm/acpi.h>
 #include <asm/bug.h>
+#ifdef CONFIG_ARM64_CSTAR
+#include <asm/cstar.h>
+#endif
 #include <asm/cmpxchg.h>
 #include <asm/cpufeature.h>
 #include <asm/efi.h>
@@ -120,8 +123,13 @@ static void mem_abort_decode(unsigned long esr)
 static inline unsigned long mm_to_pgd_phys(struct mm_struct *mm)
 {
 	/* Either init_pg_dir or swapper_pg_dir */
-	if (mm == &init_mm)
+	if (mm == &init_mm) {
+#ifdef CONFIG_ARM64_CSTAR
+		return cstar_root_pa;
+#else
 		return __pa_symbol(mm->pgd);
+#endif
+	}
 
 	return (unsigned long)virt_to_phys(mm->pgd);
 }

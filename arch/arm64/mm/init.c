@@ -50,6 +50,9 @@
 #include <linux/sizes.h>
 #include <asm/tlb.h>
 #include <asm/alternative.h>
+#ifdef CONFIG_ARM64_CSTAR
+#include <asm/cstar.h>
+#endif
 #include <asm/xen/swiotlb-xen.h>
 
 /*
@@ -212,14 +215,21 @@ void __init arm64_memblock_init(void)
 		linear_region_size = min_t(u64, linear_region_size, BIT(51));
 	}
 
+#ifdef CONFIG_ARM64_CSTAR
+	cstar_reserve_keep();
+#endif
 	/* Remove memory above our supported physical address size */
 	memblock_remove(1ULL << PHYS_MASK_SHIFT, ULLONG_MAX);
 
 	/*
 	 * Select a suitable value for the base of physical memory.
 	 */
+#ifdef CONFIG_ARM64_CSTAR
+	memstart_addr = (s64)memblock_start_of_DRAM() - BIT_ULL(36);
+#else
 	memstart_addr = round_down(memblock_start_of_DRAM(),
 				   ARM64_MEMSTART_ALIGN);
+#endif
 
 	if ((memblock_end_of_DRAM() - memstart_addr) > linear_region_size)
 		pr_warn("Memory doesn't fit in the linear mapping, VA_BITS too small\n");

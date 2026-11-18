@@ -18,7 +18,9 @@
 
 extern const u8 __eh_frame_start[], __eh_frame_end[];
 
+#ifndef CONFIG_ARM64_CSTAR
 extern void idmap_cpu_replace_ttbr1(phys_addr_t pgdir);
+#endif
 
 static void __init map_segment(pgd_t *pg_dir, phys_addr_t *pgd, u64 va_offset,
 			       void *start, void *end, pgprot_t prot,
@@ -40,7 +42,13 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
 {
 	bool enable_scs = IS_ENABLED(CONFIG_UNWIND_PATCH_PAC_INTO_SCS);
 	bool twopass = IS_ENABLED(CONFIG_RELOCATABLE);
+#ifdef CONFIG_ARM64_CSTAR
+	phys_addr_t root = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, PAGE_SHIFT);
+	phys_addr_t pgdp = (phys_addr_t)init_pg_dir;
+	pgd_t *init_pg_dir = (pgd_t *)root;
+#else
 	phys_addr_t pgdp = (phys_addr_t)init_pg_dir + PAGE_SIZE;
+#endif
 	pgprot_t text_prot = PAGE_KERNEL_ROX;
 	pgprot_t data_prot = PAGE_KERNEL;
 	pgprot_t prot;
@@ -86,8 +94,19 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
 		    false, root_level);
 	map_segment(init_pg_dir, &pgdp, va_offset, _stext, _etext, prot,
 		    !twopass, root_level);
+#ifdef CONFIG_ARM64_CSTAR
+	map_segment(init_pg_dir, &pgdp, va_offset, __start_rodata,
+		    swapper_pg_dir, data_prot, false, root_level);
+	map_range(&pgdp, ((u64)swapper_pg_dir + va_offset) & ~PAGE_OFFSET,
+		  (((u64)swapper_pg_dir + va_offset) & ~PAGE_OFFSET) + PAGE_SIZE, root,
+		  data_prot, root_level, (pte_t *)init_pg_dir, false, 0);
+	map_segment(init_pg_dir, &pgdp, va_offset,
+		    (u8 *)swapper_pg_dir + PAGE_SIZE, __inittext_begin,
+		    data_prot, false, root_level);
+#else
 	map_segment(init_pg_dir, &pgdp, va_offset, __start_rodata,
 		    __inittext_begin, data_prot, false, root_level);
+#endif
 	map_segment(init_pg_dir, &pgdp, va_offset, __inittext_begin,
 		    __inittext_end, prot, false, root_level);
 	map_segment(init_pg_dir, &pgdp, va_offset, __initdata_begin,
@@ -96,7 +115,9 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
 		    true, root_level);
 	dsb(ishst);
 
+#ifndef CONFIG_ARM64_CSTAR
 	idmap_cpu_replace_ttbr1((phys_addr_t)init_pg_dir);
+#endif
 
 	if (twopass) {
 		if (IS_ENABLED(CONFIG_RELOCATABLE))
@@ -132,10 +153,12 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
 			    __inittext_end, text_prot, false, root_level);
 	}
 
+#ifndef CONFIG_ARM64_CSTAR
 	/* Copy the root page table to its final location */
 	memcpy((void *)swapper_pg_dir + va_offset, init_pg_dir, PAGE_SIZE);
 	dsb(ishst);
 	idmap_cpu_replace_ttbr1((phys_addr_t)swapper_pg_dir);
+#endif
 }
 
 static void noinline __section(".idmap.text") set_ttbr0_for_lpa2(phys_addr_t ttbr)
@@ -285,6 +308,17 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
 	if (IS_ENABLED(CONFIG_ARM64_LPA2) && va_bits > VA_BITS_MIN)
 		remap_idmap_for_lpa2();
 
+#ifdef CONFIG_ARM64_CSTAR
+	{
+		pgd_t *root = (pgd_t *)(read_sysreg(ttbr1_el1) &
+					  GENMASK_ULL(47, PAGE_SHIFT));
+
+		/* The tenant slots must be empty; nothing can be reported yet. */
+		if (pgd_val(root[1]) || pgd_val(root[5]) || pgd_val(root[6]))
+			while (true)
+				asm volatile("wfe");
+	}
+#endif
 	va_base = KIMAGE_VADDR + kaslr_offset;
 	map_kernel(kaslr_offset, va_base - pa_base, root_level);
 }

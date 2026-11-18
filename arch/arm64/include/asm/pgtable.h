@@ -360,6 +360,11 @@ static inline pte_t pte_clear_uffd(pte_t pte)
 
 static inline void __set_pte_nosync(pte_t *ptep, pte_t pte)
 {
+#ifdef CONFIG_ARM64_CSTAR
+	WARN_ON_ONCE((pte_val(pte) & PTE_TYPE_MASK) == 1);
+	WARN_ON_ONCE(pte_valid(pte) && !(pte_val(pte) & PTE_USER) &&
+		     !(pte_val(pte) & PTE_UXN));
+#endif
 	WRITE_ONCE(*ptep, pte);
 }
 
@@ -782,6 +787,11 @@ static inline bool in_swapper_pgdir(void *addr)
 
 static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)
 {
+#ifdef CONFIG_ARM64_CSTAR
+	WARN_ON_ONCE(pmd_leaf(pmd) && pmd_valid(pmd) &&
+		     !(pmd_val(pmd) & PTE_USER) &&
+		     !(pmd_val(pmd) & PMD_SECT_UXN));
+#endif
 #ifdef __PAGETABLE_PMD_FOLDED
 	if (in_swapper_pgdir(pmdp)) {
 		set_swapper_pgd((pgd_t *)pmdp, __pgd(pmd_val(pmd)));

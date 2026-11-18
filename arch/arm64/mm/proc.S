@@ -91,7 +91,11 @@ SYM_FUNC_START(cpu_do_suspend)
 	mrs	x3, tpidrro_el0
 	mrs	x4, contextidr_el1
 	mrs	x5, osdlr_el1
+#ifndef CONFIG_ARM64_CSTAR
 	mrs	x6, cpacr_el1
+#else
+	mov	x6, xzr
+#endif
 	mrs	x7, tcr_el1
 	mrs	x8, vbar_el1
 	mrs	x9, mdscr_el1
@@ -153,11 +157,18 @@ SYM_FUNC_START(cpu_do_resume)
 	msr	tpidr_el0, x2
 	msr	tpidrro_el0, x3
 	msr	contextidr_el1, x4
+#ifndef CONFIG_ARM64_CSTAR
 	msr	cpacr_el1, x6
+#endif
 
+#ifdef CONFIG_ARM64_CSTAR
+	adr_l	x7, __cstar_regs
+	ldr	x8, [x7, #8]
+#else
 	/* Don't change t0sz here, mask those bits when restoring */
 	mrs	x7, tcr_el1
 	bfi	x8, x7, TCR_EL1_T0SZ_SHIFT, TCR_EL1_T0SZ_WIDTH
+#endif
 
 	msr	tcr_el1, x8
 	msr	vbar_el1, x9
@@ -181,6 +192,10 @@ alternative_if ARM64_HAS_GCS
 	msr	REG_GCSCRE0_EL1, x2
 alternative_else_nop_endif
 
+#ifdef CONFIG_ARM64_CSTAR
+	adr_l	x7, __cstar_regs
+	ldr	x12, [x7, #16]
+#endif
 	msr	sctlr_el1, x12
 	set_this_cpu_offset x13
 	msr	sp_el0, x14
@@ -230,12 +245,15 @@ SYM_FUNC_END(cpu_do_resume)
  * called by anything else. It can only be executed from a TTBR0 mapping.
  */
 SYM_TYPED_FUNC_START(idmap_cpu_replace_ttbr1)
+#ifdef CONFIG_ARM64_CSTAR
+	brk	#0x800			// BUG: TTBR1 is owned by the inherited root
+#else
 	__idmap_cpu_set_reserved_ttbr1 x1, x3
 
 	offset_ttbr1 x0, x3
 	msr	ttbr1_el1, x0
 	isb
-
+#endif
 	ret
 SYM_FUNC_END(idmap_cpu_replace_ttbr1)
 SYM_FUNC_ALIAS(__pi_idmap_cpu_replace_ttbr1, idmap_cpu_replace_ttbr1)
@@ -476,6 +494,9 @@ SYM_FUNC_END(idmap_kpti_install_ng_mappings)
 
 	.pushsection ".idmap.text", "a"
 SYM_TYPED_FUNC_START(wait_linear_map_split_to_ptes)
+#ifdef CONFIG_ARM64_CSTAR
+	ret
+#else
 	/* Must be same registers as in idmap_kpti_install_ng_mappings */
 	swapper_ttb	.req	x3
 	flag_ptr	.req	x4
@@ -504,6 +525,7 @@ scondary_cpu_wait:
 
 	.unreq	swapper_ttb
 	.unreq	flag_ptr
+#endif
 SYM_FUNC_END(wait_linear_map_split_to_ptes)
 	.popsection
 
@@ -520,7 +542,9 @@ SYM_FUNC_START(__cpu_setup)
 	tlbi	vmalle1				// Invalidate local TLB
 	dsb	nsh
 
+#ifndef CONFIG_ARM64_CSTAR
 	msr	cpacr_el1, xzr			// Reset cpacr_el1
+#endif
 	mov	x1, MDSCR_EL1_TDCC		// Reset mdscr_el1 and disable
 	msr	mdscr_el1, x1			// access to the DCC from EL0
 	reset_pmuserenr_el0 x1			// Disable PMU access from EL0
@@ -534,6 +558,7 @@ SYM_FUNC_START(__cpu_setup)
 	tcr	.req	x16
 	tcr2	.req	x15
 	mov_q	mair, MAIR_EL1_SET
+#ifndef CONFIG_ARM64_CSTAR
 	mov_q	tcr, TCR_T0SZ(IDMAP_VA_BITS) | TCR_T1SZ(VA_BITS_MIN) | TCR_CACHE_FLAGS | \
 		     TCR_SHARED | TCR_TG_FLAGS | TCR_KASLR_FLAGS | TCR_EL1_AS | \
 		     TCR_EL1_TBI0 | TCR_EL1_A1 | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
@@ -572,9 +597,21 @@ alternative_else_nop_endif
 #endif /* CONFIG_ARM64_HAFT */
 1:
 #endif	/* CONFIG_ARM64_HW_AFDBM */
+#endif
 	msr	mair_el1, mair
+#ifdef CONFIG_ARM64_CSTAR
+	adr_l	x9, __cstar_regs
+	ldr	tcr, [x9, #8]
+	mrs	x9, tcr_el1
+	cmp	tcr, x9
+	b.eq	.Lcstar_tcr_ok
 	msr	tcr_el1, tcr
+.Lcstar_tcr_ok:
+#else
+	msr	tcr_el1, tcr
+#endif
 
+#ifndef CONFIG_ARM64_CSTAR
 	mrs_s	x1, SYS_ID_AA64MMFR3_EL1
 	ubfx	x1, x1, #ID_AA64MMFR3_EL1_S1PIE_SHIFT, #4
 	cbz	x1, .Lskip_indirection
@@ -597,7 +634,13 @@ alternative_else_nop_endif
 	/*
 	 * Prepare SCTLR
 	 */
+#endif
+#ifdef CONFIG_ARM64_CSTAR
+	adr_l	x9, __cstar_regs
+	ldr	x0, [x9, #16]
+#else
 	mov_q	x0, INIT_SCTLR_EL1_MMU_ON
+#endif
 	ret					// return to head.S
 
 	.unreq	mair

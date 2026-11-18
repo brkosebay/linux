@@ -15,7 +15,11 @@ static inline bool arch_vmap_pud_supported(pgprot_t prot)
 #define arch_vmap_pmd_supported arch_vmap_pmd_supported
 static inline bool arch_vmap_pmd_supported(pgprot_t prot)
 {
+#ifdef CONFIG_ARM64_CSTAR
+	return false;
+#else
 	return true;
+#endif
 }
 
 #define arch_vmap_pte_range_map_size arch_vmap_pte_range_map_size

@@ -45,13 +45,26 @@
 #define PAGE_OFFSET		(_PAGE_OFFSET(VA_BITS))
 #define KIMAGE_VADDR		(MODULES_END)
 #define MODULES_END		(MODULES_VADDR + MODULES_VSIZE)
+#ifdef CONFIG_ARM64_CSTAR
+#define MODULES_VADDR		UL(0xffffffd000000000)
+#define CSTAR_VA_END		UL(0xfffffff000000000)
+#else
 #define MODULES_VADDR		(_PAGE_END(VA_BITS_MIN))
+#endif
 #define MODULES_VSIZE		(SZ_2G)
 #define VMEMMAP_START		(VMEMMAP_END - VMEMMAP_SIZE)
+#ifdef CONFIG_ARM64_CSTAR
+#define VMEMMAP_END		(CSTAR_VA_END - SZ_1G)
+#else
 #define VMEMMAP_END		(-UL(SZ_1G))
+#endif
 #define PCI_IO_START		(VMEMMAP_END + SZ_8M)
 #define PCI_IO_END		(PCI_IO_START + PCI_IO_SIZE)
+#ifdef CONFIG_ARM64_CSTAR
+#define FIXADDR_TOP		(CSTAR_VA_END - SZ_8M)
+#else
 #define FIXADDR_TOP		(-UL(SZ_8M))
+#endif
 
 #if VA_BITS > 48
 #ifdef CONFIG_ARM64_16K_PAGES
@@ -435,7 +448,9 @@ void dump_mem_limit(void);
  * tables (one per CPU), as we are forced to reuse the same memory after kexec
  * (and thus reserve it persistently with EFI beforehand)
  */
-#if defined(CONFIG_EFI) && defined(CONFIG_ARM_GIC_V3_ITS)
+#ifdef CONFIG_ARM64_CSTAR
+# define INIT_MEMBLOCK_RESERVED_REGIONS	4096
+#elif defined(CONFIG_EFI) && defined(CONFIG_ARM_GIC_V3_ITS)
 # define INIT_MEMBLOCK_RESERVED_REGIONS	(INIT_MEMBLOCK_REGIONS + NR_CPUS + 1)
 #endif
 

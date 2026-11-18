@@ -66,6 +66,10 @@ static inline void cpu_switch_mm(pgd_t *pgd, struct mm_struct *mm)
  */
 static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
 {
+#ifdef CONFIG_ARM64_CSTAR
+	BUILD_BUG_ON(IDMAP_VA_BITS != VA_BITS);
+	(void)t0sz;
+#else
 	unsigned long tcr = read_sysreg(tcr_el1);
 
 	if ((tcr & TCR_EL1_T0SZ_MASK) == t0sz)
@@ -75,6 +79,7 @@ static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
 	tcr |= t0sz;
 	write_sysreg(tcr, tcr_el1);
 	isb();
+#endif
 }
 
 /*

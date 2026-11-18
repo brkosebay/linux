@@ -41,6 +41,9 @@ static unsigned long *pinned_asid_map;
 /* Get the ASIDBits supported by the current CPU */
 static u32 get_cpu_asid_bits(void)
 {
+#ifdef CONFIG_ARM64_CSTAR
+	return 8;
+#else
 	u32 asid;
 	int fld = cpuid_feature_extract_unsigned_field(read_cpuid(ID_AA64MMFR0_EL1),
 						ID_AA64MMFR0_EL1_ASIDBITS_SHIFT);
@@ -58,6 +61,7 @@ static u32 get_cpu_asid_bits(void)
 	}
 
 	return asid;
+#endif
 }
 
 /* Check if the current cpu's ASIDBits is compatible with asid_bits */
@@ -348,7 +352,9 @@ asmlinkage void post_ttbr_update_workaround(void)
 
 void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 {
+#ifndef CONFIG_ARM64_CSTAR
 	unsigned long ttbr1 = read_sysreg(ttbr1_el1);
+#endif
 	unsigned long asid = ASID(mm);
 	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
 
@@ -356,16 +362,21 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 	if (system_supports_cnp() && asid)
 		ttbr0 |= TTBRx_EL1_CnP;
 
+#ifdef CONFIG_ARM64_CSTAR
+	ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+#endif
 	/* SW PAN needs a copy of the ASID in TTBR0 for entry */
 	if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
 		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
 
+#ifndef CONFIG_ARM64_CSTAR
 	/* Set ASID in TTBR1 since TCR.A1 is set */
 	ttbr1 &= ~TTBRx_EL1_ASID_MASK;
 	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
 
 	cpu_set_reserved_ttbr0_nosync();
 	write_sysreg(ttbr1, ttbr1_el1);
+#endif
 	write_sysreg(ttbr0, ttbr0_el1);
 	isb();
 	post_ttbr_update_workaround();

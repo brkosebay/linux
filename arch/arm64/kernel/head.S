@@ -132,6 +132,18 @@ SYM_CODE_END(primary_entry)
 
 	__INIT
 SYM_CODE_START_LOCAL(record_mmu_state)
+#ifdef CONFIG_ARM64_CSTAR
+	mrs	x10, ttbr1_el1
+	mrs	x11, tcr_el1
+	mrs	x12, sctlr_el1
+	mov	x9, #(SCTLR_ELx_M | SCTLR_ELx_C | SCTLR_ELx_I)
+	orr	x12, x12, x9
+	adr_l	x9, __cstar_regs
+	stp	x10, x11, [x9]
+	str	x12, [x9, #16]
+	dmb	sy
+	dc	ivac, x9
+#endif
 	mrs	x19, CurrentEL
 	cmp	x19, #CurrentEL_EL2
 	mrs	x19, sctlr_el1
@@ -464,7 +476,18 @@ SYM_FUNC_START(__enable_mmu)
 	b.gt    __no_granule_support
 	phys_to_ttbr x2, x2
 	msr	ttbr0_el1, x2			// load TTBR0
+#ifdef CONFIG_ARM64_CSTAR
+	adr_l	x3, __cstar_regs
+	ldr	x1, [x3]
+	mrs	x3, ttbr1_el1
+	cmp	x1, x3
+	b.eq	1f
+	msr	ttbr1_el1, x1
+	isb
+1:
+#else
 	load_ttbr1 x1, x1, x3
+#endif
 
 	set_sctlr_el1	x0
 

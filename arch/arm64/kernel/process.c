@@ -708,6 +708,9 @@ static void permission_overlay_switch(struct task_struct *next)
  */
 void update_sctlr_el1(u64 sctlr)
 {
+#ifdef CONFIG_ARM64_CSTAR
+	(void)sctlr;
+#else
 	/*
 	 * EnIA must not be cleared while in the kernel as this is necessary for
 	 * in-kernel PAC. It will be cleared on kernel exit if needed.
@@ -716,6 +719,7 @@ void update_sctlr_el1(u64 sctlr)
 
 	/* ISB required for the kernel uaccess routines when setting TCF0. */
 	isb();
+#endif
 }
 
 static inline void debug_switch_state(void)
