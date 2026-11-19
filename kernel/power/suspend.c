@@ -180,7 +180,13 @@ static bool valid_state(suspend_state_t state)
 	 * support and need to be valid to the low-level implementation.
 	 *
 	 * No ->valid() or ->enter() callback implies that none are valid.
+	 *
+	 * A C* kernel (arm64) cannot take a CPU down or lose its state, and
+	 * is built without the code for it: no platform may offer them.
 	 */
+	if (IS_ENABLED(CONFIG_ARM64_CSTAR))
+		return false;
+
 	return suspend_ops && suspend_ops->valid && suspend_ops->valid(state) &&
 		suspend_ops->enter;
 }

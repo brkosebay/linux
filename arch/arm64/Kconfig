@@ -110,7 +110,7 @@ config ARM64
 	select BUILDTIME_TABLE_SORT
 	select CLONE_BACKWARDS
 	select COMMON_CLK
-	select CPU_PM if (SUSPEND || CPU_IDLE)
+	select CPU_PM if (SUSPEND || CPU_IDLE) && !ARM64_CSTAR
 	select CPUMASK_OFFSTACK if NR_CPUS > 256
 	select DCACHE_WORD_ACCESS
 	select HAVE_EXTRA_IPI_TRACEPOINTS
@@ -1631,6 +1631,11 @@ config ARM64_CSTAR
 	help
 	  Use the warm-entry XNU translation regime and reserve its root slots.
 
+	  A core that loses its state restarts in the previous system's
+	  monitor, so such a kernel has no CPU hotplug and no CPU context
+	  save and restore (CPU_PM). The only system sleep is suspend-to-idle,
+	  in which the cores wait in WFI as they do when idle.
+
 choice
 	prompt "Virtual address space size"
 	default ARM64_VA_BITS_52
@@ -1737,6 +1742,7 @@ config NR_CPUS
 
 config HOTPLUG_CPU
 	bool "Support for hot-pluggable CPUs"
+	depends on !ARM64_CSTAR
 	select GENERIC_IRQ_MIGRATION
 	help
 	  Say Y here to experiment with turning CPUs off and on.  CPUs

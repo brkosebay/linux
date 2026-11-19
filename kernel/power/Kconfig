@@ -145,6 +145,7 @@ config PM_SLEEP
 config PM_SLEEP_SMP
 	def_bool y
 	depends on SMP
+	depends on !ARM64_CSTAR
 	depends on ARCH_SUSPEND_POSSIBLE || ARCH_HIBERNATION_POSSIBLE
 	depends on PM_SLEEP
 	select HOTPLUG_CPU

@@ -487,7 +487,11 @@ static int __init psci_debugfs_init(void)
 late_initcall(psci_debugfs_init)
 #endif
 
-#ifdef CONFIG_CPU_IDLE
+/*
+ * A C* kernel has no cpu_suspend() and no cpu_resume(): a CPU that loses its
+ * state does not come back to Linux.
+ */
+#if defined(CONFIG_CPU_IDLE) && !defined(CONFIG_ARM64_CSTAR)
 static noinstr int psci_suspend_finisher(unsigned long state)
 {
 	u32 power_state = state;
@@ -583,7 +587,7 @@ static void __init psci_init_system_suspend(void)
 {
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_SUSPEND))
+	if (!IS_ENABLED(CONFIG_SUSPEND) || IS_ENABLED(CONFIG_ARM64_CSTAR))
 		return;
 
 	ret = psci_features(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND));
