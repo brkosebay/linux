@@ -2,6 +2,7 @@
 /* Keep Linux in the empty slots of the inherited XNU TTBR1 root. */
 #include <linux/atomic.h>
 #include <linux/bitops.h>
+#include <linux/cpu.h>
 #include <linux/debugfs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -15,6 +16,8 @@
 #include <linux/sched/clock.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
+#include <linux/u64_stats_sync.h>
+#include <clocksource/arm_arch_timer.h>
 #include <asm/cstar.h>
 #include <asm/early_ioremap.h>
 #include <asm/memory.h>
@@ -245,6 +248,13 @@ late_initcall(cstar_verify_late);
 asmlinkage void cstar_cpacr_gate(u64 xnu_vbar);
 
 static atomic_long_t cstar_handshakes;
+struct cstar_sync_stats {
+	struct u64_stats_sync syncp;
+	u64_stats_t ticks;
+	u64_stats_t calls;
+	u64_stats_t failures;
+};
+static DEFINE_PER_CPU(struct cstar_sync_stats, cstar_sync_stats);
 static DEFINE_PER_CPU(unsigned long, cstar_trap_pc);
 static DEFINE_PER_CPU(u64, cstar_trap_since);
 static DEFINE_PER_CPU(unsigned int, cstar_trap_repeats);
@@ -284,9 +294,10 @@ static bool cstar_handshake(void)
 
 void cstar_fp_trap(struct pt_regs *regs)
 {
+	struct cstar_sync_stats *stats;
 	unsigned long pc = instruction_pointer(regs);
 	bool stuck = false, ok;
-	u64 now;
+	u64 now, start, end;
 
 	/*
 	 * The monitor uses the SIMD registers in its checks and does not
@@ -300,8 +311,17 @@ void cstar_fp_trap(struct pt_regs *regs)
 	 * then changes, and would be resumed without a reload.
 	 */
 	preempt_disable();
+	start = arch_timer_read_counter();
 	fpsimd_save_and_flush_cpu_state();
 	ok = cstar_handshake();
+	end = arch_timer_read_counter();
+	stats = this_cpu_ptr(&cstar_sync_stats);
+	u64_stats_update_begin(&stats->syncp);
+	u64_stats_add(&stats->ticks, end - start);
+	u64_stats_inc(&stats->calls);
+	if (!ok)
+		u64_stats_inc(&stats->failures);
+	u64_stats_update_end(&stats->syncp);
 	preempt_enable();
 
 	if (!ok) {
@@ -327,6 +347,76 @@ void cstar_fp_trap(struct pt_regs *regs)
 		force_signal_inject(SIGILL, ILL_ILLOPC, pc, 0);
 	}
 }
+
+static u64 cstar_counter_bracket_min(void)
+{
+	u64 best = U64_MAX;
+	unsigned int i;
+
+	for (i = 0; i < 256; i++) {
+		u64 start = arch_timer_read_counter();
+		u64 end = arch_timer_read_counter();
+
+		best = min(best, end - start);
+	}
+	return best;
+}
+
+static int cstar_sync_stats_show(struct seq_file *m, void *unused)
+{
+	u64 total_ticks = 0, total_calls = 0, total_failures = 0;
+	unsigned int cpu;
+
+	seq_printf(m, "counter_frequency_hz %u\n", arch_timer_get_rate());
+	seq_printf(m, "empty_bracket_min_ticks %llu\n",
+		   cstar_counter_bracket_min());
+	seq_puts(m, "boundary fpsimd_save_and_flush_cpu_state+cstar_handshake\n");
+	for_each_possible_cpu(cpu) {
+		struct cstar_sync_stats *stats = per_cpu_ptr(&cstar_sync_stats, cpu);
+		unsigned int start;
+		u64 ticks, calls, failures;
+
+		do {
+			start = u64_stats_fetch_begin(&stats->syncp);
+			ticks = u64_stats_read(&stats->ticks);
+			calls = u64_stats_read(&stats->calls);
+			failures = u64_stats_read(&stats->failures);
+		} while (u64_stats_fetch_retry(&stats->syncp, start));
+		seq_printf(m, "cpu %u calls %llu failures %llu ticks %llu\n",
+			   cpu, calls, failures, ticks);
+		total_ticks += ticks;
+		total_calls += calls;
+		total_failures += failures;
+	}
+	seq_printf(m, "total calls %llu failures %llu ticks %llu\n",
+		   total_calls, total_failures, total_ticks);
+	return 0;
+}
+
+static int cstar_sync_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, cstar_sync_stats_show, NULL);
+}
+
+static const struct file_operations cstar_sync_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = cstar_sync_stats_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int __init cstar_sync_stats_init(void)
+{
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		u64_stats_init(&per_cpu(cstar_sync_stats, cpu).syncp);
+	debugfs_create_file("cstar_sync_stats", 0400, NULL, NULL,
+			    &cstar_sync_stats_fops);
+	return 0;
+}
+late_initcall(cstar_sync_stats_init);
 
 /*
  * A secondary CPU must be running on the same inherited TTBR1, TCR
