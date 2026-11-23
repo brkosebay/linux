@@ -65,6 +65,9 @@
 
 /* PMIC connection state: bit 0 is "connected" on every PMIC */
 #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
+/* D2365: the input-suspend bit, in the control bank */
+#define TRISTAR_CHG_INPUT_CTRL		0x00
+#define TRISTAR_CHG_INPUT_SUSPEND	BIT(1)
 #define TRISTAR_CHG_ADC_START		BIT(7)	/* D2207 ADC control */
 #define TRISTAR_CHG_ADC_LATCH		GENMASK(7, 3)	/* D2207 ADC control + 1 */
 #define D2365_CHARGE_CURRENT		0xa08
@@ -2826,6 +2829,30 @@ static int tristar_probe(struct platform_device *pdev)
 		ret = tristar_set_code(chg, chg->chip->fallback_code);
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to lower the input-current limit\n");
+	}
+
+	/*
+	 * iOS suspends the input whenever its target is below 75 mA and leaves
+	 * the bit set when Linux is entered from a running iOS. iBoot leaves it
+	 * clear. This driver never programs less than 100 mA, so the input must
+	 * not stay suspended: no current is taken while it is. Only the D2365's
+	 * register is known.
+	 */
+	if (chg->pmic == &tristar_d2365) {
+		unsigned int ctrl;
+
+		ret = regmap_read(chg->regmap, chg->control_base + TRISTAR_CHG_INPUT_CTRL, &ctrl);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read the input control\n");
+		if (ctrl & TRISTAR_CHG_INPUT_SUSPEND) {
+			dev_info(dev, "Input was suspended at probe (control 0x%02x); resuming it\n",
+				 ctrl);
+			ret = regmap_update_bits(chg->regmap,
+						 chg->control_base + TRISTAR_CHG_INPUT_CTRL,
+						 TRISTAR_CHG_INPUT_SUSPEND, 0);
+			if (ret)
+				return dev_err_probe(dev, ret, "failed to resume the input\n");
+		}
 	}
 
 	for (i = 0; i < chg->nirqs; i++) {
