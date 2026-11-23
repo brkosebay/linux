@@ -22,7 +22,13 @@ static inline bool arch_parse_debug_rodata(char *arg)
 		return false;
 
 	if (!strcmp(arg, "on")) {
-		rodata_enabled = rodata_full = true;
+		rodata_enabled = true;
+		/*
+		 * C* with 4K pages: a page-granular linear map makes the resident
+		 * monitor's table walk 512 times longer; keep it in 2 MiB blocks.
+		 */
+		rodata_full = !(IS_ENABLED(CONFIG_ARM64_CSTAR) &&
+				IS_ENABLED(CONFIG_ARM64_4K_PAGES));
 		return true;
 	}
 

@@ -224,7 +224,19 @@ void __init arm64_memblock_init(void)
 	/*
 	 * Select a suitable value for the base of physical memory.
 	 */
-#ifdef CONFIG_ARM64_CSTAR
+#if defined(CONFIG_ARM64_CSTAR) && defined(CONFIG_ARM64_4K_PAGES)
+	/*
+	 * RAM starts at root slot 1 (slot 0 is the previous OS's), 1 GiB
+	 * aligned so that linear VA and PA agree modulo 2 MiB, and has to
+	 * end inside the linear-map slots the early mapper found empty.
+	 */
+	memstart_addr = (s64)round_down(memblock_start_of_DRAM(),
+					ARM64_MEMSTART_ALIGN) - (s64)PGDIR_SIZE;
+	if (memblock_end_of_DRAM() - memstart_addr >
+	    (CSTAR_LM_SLOT_LAST + 1) * PGDIR_SIZE)
+		panic("CSTAR: RAM does not fit in root slots %d..%d",
+		      CSTAR_LM_SLOT_FIRST, CSTAR_LM_SLOT_LAST);
+#elif defined(CONFIG_ARM64_CSTAR)
 	memstart_addr = (s64)memblock_start_of_DRAM() - BIT_ULL(36);
 #else
 	memstart_addr = round_down(memblock_start_of_DRAM(),

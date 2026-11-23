@@ -22,6 +22,7 @@
 #include <asm/early_ioremap.h>
 #include <asm/memory.h>
 #include <asm/pgtable.h>
+#include <asm/sections.h>
 #include <asm/sysreg.h>
 #include <asm/traps.h>
 #include <asm/fpsimd.h>
@@ -109,6 +110,24 @@ void __init cstar_init(void)
 	    cstar_root_pa < cstar_phys_base ||
 	    cstar_root_pa > cstar_phys_base + cstar_mem_size - PAGE_SIZE)
 		panic("CSTAR: loader memory window or keep bitmap missing/invalid");
+#ifdef CONFIG_ARM64_4K_PAGES
+	/*
+	 * The early tables (init_pg_dir) and the fixmap tables are in the
+	 * image, and 4K C* removes all memory outside the window.
+	 */
+	{
+		phys_addr_t start = __pa_symbol(_text), end = __pa_symbol(_end);
+
+		if (start < cstar_phys_base ||
+		    end > cstar_phys_base + cstar_mem_size)
+			panic("CSTAR: image %pa..%pa outside the window",
+			      &start, &end);
+	}
+	pr_warn("CSTAR 4K: window %pa+%pa, slots %d..%d and %d..%d\n",
+		&cstar_phys_base, &cstar_mem_size, CSTAR_LM_SLOT_FIRST,
+		CSTAR_LM_SLOT_LAST, (int)CSTAR_HI_SLOT_FIRST,
+		(int)CSTAR_HI_SLOT_LAST);
+#endif
 }
 
 void __init cstar_reserve_keep(void)
@@ -119,6 +138,13 @@ void __init cstar_reserve_keep(void)
 	bool in_run = false;
 
 	memblock_remove(cstar_phys_base + cstar_mem_size, ULLONG_MAX);
+#ifdef CONFIG_ARM64_4K_PAGES
+	/*
+	 * Every table the monitor's walk reaches must lie in the boot-args
+	 * window: nothing below it may ever be allocated either.
+	 */
+	memblock_remove(0, cstar_phys_base);
+#endif
 	bits = early_memremap(cstar_keep_pa, cstar_keep_len);
 	if (!bits)
 		panic("CSTAR: keep bitmap cannot be mapped");

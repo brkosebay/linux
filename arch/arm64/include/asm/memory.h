@@ -46,7 +46,17 @@
 #define KIMAGE_VADDR		(MODULES_END)
 #define MODULES_END		(MODULES_VADDR + MODULES_VSIZE)
 #ifdef CONFIG_ARM64_CSTAR
+/*
+ * Modules, the image, vmalloc, vmemmap, PCI I/O and the fixmap lie between
+ * MODULES_VADDR and CSTAR_VA_END, in root slots the previous OS leaves
+ * empty: 5..6 of 8 with 16K pages (XNU uses 0, 4, 7), 129..191 of 256 with
+ * 4K pages (XNU 12.4 uses 0, 128, 192..207). asm/cstar.h derives the slots.
+ */
+#ifdef CONFIG_ARM64_4K_PAGES
+#define MODULES_VADDR		UL(0xffffffe040000000)
+#else
 #define MODULES_VADDR		UL(0xffffffd000000000)
+#endif
 #define CSTAR_VA_END		UL(0xfffffff000000000)
 #else
 #define MODULES_VADDR		(_PAGE_END(VA_BITS_MIN))

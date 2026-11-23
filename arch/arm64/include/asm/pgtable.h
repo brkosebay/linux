@@ -1577,7 +1577,12 @@ static inline void update_mmu_cache_range(struct vm_fault *vmf,
 
 static inline bool pud_sect_supported(void)
 {
-	return PAGE_SIZE == SZ_4K;
+	/*
+	 * C*: the resident monitor walks the inherited TTBR1 tree and rejects a
+	 * level-1 block in any root slot. This is the only way to one (linear
+	 * map, huge vmap and ioremap, PUD hugetlb).
+	 */
+	return PAGE_SIZE == SZ_4K && !IS_ENABLED(CONFIG_ARM64_CSTAR);
 }
 
 

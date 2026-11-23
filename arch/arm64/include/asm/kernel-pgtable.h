@@ -69,7 +69,7 @@
 	+ EARLY_LEVEL(2, (lvls), (vstart), (vend), add)	/* each entry needs a next level page table */	\
 	+ EARLY_LEVEL(1, (lvls), (vstart), (vend), add))/* each entry needs a next level page table */
 #define INIT_DIR_SIZE (PAGE_SIZE * (EARLY_PAGES(SWAPPER_PGTABLE_LEVELS, KIMAGE_VADDR, _end, EXTRA_PAGE) \
-				    + EARLY_SEGMENT_EXTRA_PAGES))
+				    + EARLY_SEGMENT_EXTRA_PAGES + CSTAR_EARLY_EXTRA_PAGES))
 
 /*
  * C* adds the inherited TTBR1 root page to the initial ID map; it can be far
@@ -98,6 +98,11 @@
  */
 #define EARLY_SEGMENT_EXTRA_PAGES (KERNEL_SEGMENT_COUNT + 2)
 /*
+ * C* maps the page at swapper_pg_dir to the inherited root, which splits
+ * the block that holds it: one more level-3 table.
+ */
+#define CSTAR_EARLY_EXTRA_PAGES		__is_defined(CONFIG_ARM64_CSTAR)
+/*
  * The initial ID map consists of the kernel image, mapped as two separate
  * segments, and may appear misaligned wrt the swapper block size. This means
  * we need 3 additional pages. The DT could straddle a swapper block boundary,
@@ -107,6 +112,7 @@
 #define EARLY_IDMAP_EXTRA_FDT_PAGES	2
 #else
 #define EARLY_SEGMENT_EXTRA_PAGES	0
+#define CSTAR_EARLY_EXTRA_PAGES		0
 #define EARLY_IDMAP_EXTRA_PAGES		0
 #define EARLY_IDMAP_EXTRA_FDT_PAGES	0
 #endif

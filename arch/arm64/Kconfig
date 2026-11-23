@@ -298,6 +298,7 @@ config ARCH_MMAP_RND_BITS_MIN
 #  VA_BITS - PTDESC_TABLE_SHIFT
 config ARCH_MMAP_RND_BITS_MAX
 	default 19 if ARM64_VA_BITS=36
+	default 23 if ARM64_VA_BITS=38
 	default 24 if ARM64_VA_BITS=39
 	default 27 if ARM64_VA_BITS=42
 	default 30 if ARM64_VA_BITS=47
@@ -370,6 +371,7 @@ config PGTABLE_LEVELS
 	default 2 if ARM64_64K_PAGES && ARM64_VA_BITS_42
 	default 3 if ARM64_64K_PAGES && (ARM64_VA_BITS_48 || ARM64_VA_BITS_52)
 	default 3 if ARM64_4K_PAGES && ARM64_VA_BITS_39
+	default 3 if ARM64_4K_PAGES && ARM64_VA_BITS_38
 	default 3 if ARM64_16K_PAGES && ARM64_VA_BITS_47
 	default 4 if ARM64_16K_PAGES && (ARM64_VA_BITS_48 || ARM64_VA_BITS_52)
 	default 4 if !ARM64_64K_PAGES && ARM64_VA_BITS_48
@@ -1627,9 +1629,17 @@ endchoice
 
 config ARM64_CSTAR
 	bool "Linux in the preserved XNU TTBR1 root"
-	depends on ARM64_16K_PAGES
+	depends on ARM64_16K_PAGES || ARM64_4K_PAGES
 	help
 	  Use the warm-entry XNU translation regime and reserve its root slots.
+
+	  With 16K pages (A9 and later) the inherited regime is 39-bit, three
+	  levels, eight root slots. With 4K pages (A7, A8) it is 38-bit,
+	  three levels, 256 root slots of 1 GiB (ARM64_VA_BITS_38). The
+	  resident monitor walks every slot and rejects level-1 blocks, so a
+	  4K kernel maps no 1 GiB block, keeps its linear map in 2 MiB blocks
+	  (no KFENCE, no DEBUG_PAGEALLOC, rodata=noalias) and takes its page
+	  tables only from the boot-args memory window.
 
 	  A core that loses its state restarts in the previous system's
 	  monitor, so such a kernel has no CPU hotplug and no CPU context
@@ -1647,6 +1657,10 @@ choice
 config ARM64_VA_BITS_36
 	bool "36-bit" if EXPERT
 	depends on PAGE_SIZE_16KB
+
+config ARM64_VA_BITS_38
+	bool "38-bit (C*: the inherited T1SZ 26 of a 4K XNU)"
+	depends on PAGE_SIZE_4KB && ARM64_CSTAR
 
 config ARM64_VA_BITS_39
 	bool "39-bit"
@@ -1696,6 +1710,7 @@ config ARM64_FORCE_52BIT
 config ARM64_VA_BITS
 	int
 	default 36 if ARM64_VA_BITS_36
+	default 38 if ARM64_VA_BITS_38
 	default 39 if ARM64_VA_BITS_39
 	default 42 if ARM64_VA_BITS_42
 	default 47 if ARM64_VA_BITS_47

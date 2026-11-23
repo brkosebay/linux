@@ -75,8 +75,19 @@ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
 #ifdef CONFIG_ARM64_CSTAR
 	unsigned int slot = pgdp - swapper_pg_dir;
 
+#ifdef CONFIG_ARM64_4K_PAGES
+	/*
+	 * 256 slots, most of them XNU's: only Linux's own, and never a level-1
+	 * block, which the resident monitor rejects.
+	 */
+	if (WARN_ON_ONCE(!cstar_linux_slot(slot)) ||
+	    WARN_ON_ONCE(pgd_val(pgd) &&
+			 (pgd_val(pgd) & PUD_TYPE_MASK) != PUD_TYPE_TABLE))
+		return;
+#else
 	if (WARN_ON_ONCE(slot == 0 || slot == 4 || slot == 7))
 		return;
+#endif
 #endif
 
 	/*

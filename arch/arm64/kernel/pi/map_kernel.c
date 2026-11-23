@@ -13,6 +13,9 @@
 #include <asm/pgalloc.h>
 #include <asm/pgtable.h>
 #include <asm/tlbflush.h>
+#if defined(CONFIG_ARM64_CSTAR) && defined(CONFIG_ARM64_4K_PAGES)
+#include <asm/cstar.h>
+#endif
 
 #include "pi.h"
 
@@ -309,6 +312,32 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
 		remap_idmap_for_lpa2();
 
 #ifdef CONFIG_ARM64_CSTAR
+#ifdef CONFIG_ARM64_4K_PAGES
+	{
+		u64 ttbr1 = read_sysreg(ttbr1_el1);
+		u64 tcr = read_sysreg(tcr_el1);
+		pgd_t *root = (pgd_t *)(ttbr1 & GENMASK_ULL(47, PAGE_SHIFT));
+		const u64 geometry = TCR_EL1_T0SZ_MASK | TCR_EL1_TG0_MASK |
+				     TCR_EL1_T1SZ_MASK | TCR_EL1_TG1_MASK;
+		unsigned long i;
+		bool bad;
+
+		/*
+		 * The inherited regime must be the one this image is built
+		 * for (4K, T1SZ = T0SZ = 64 - VA_BITS), the root one page
+		 * (Linux aliases it at swapper_pg_dir), and every slot Linux
+		 * can ever populate empty. Nothing can be reported yet.
+		 */
+		bad = (ttbr1 & GENMASK_ULL(PAGE_SHIFT - 1, 1)) ||
+		      (tcr & geometry) != (TCR_T0SZ(VA_BITS) | TCR_TG0_4K |
+					   TCR_T1SZ(VA_BITS) | TCR_TG1_4K);
+		for (i = 0; i < PTRS_PER_PGD && !bad; i++)
+			bad = cstar_linux_slot(i) && pgd_val(root[i]);
+		if (bad)
+			while (true)
+				asm volatile("wfe");
+	}
+#else
 	{
 		pgd_t *root = (pgd_t *)(read_sysreg(ttbr1_el1) &
 					  GENMASK_ULL(47, PAGE_SHIFT));
@@ -318,6 +347,7 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
 			while (true)
 				asm volatile("wfe");
 	}
+#endif
 #endif
 	va_base = KIMAGE_VADDR + kaslr_offset;
 	map_kernel(kaslr_offset, va_base - pa_base, root_level);

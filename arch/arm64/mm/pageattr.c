@@ -85,7 +85,9 @@ static const struct mm_walk_ops pageattr_ops = {
 	.pte_entry	= pageattr_pte_entry,
 };
 
-bool rodata_full __ro_after_init = true;
+/* C* with 4K pages defaults to rodata=noalias; see arch_parse_debug_rodata(). */
+bool rodata_full __ro_after_init = !(IS_ENABLED(CONFIG_ARM64_CSTAR) &&
+				     IS_ENABLED(CONFIG_ARM64_4K_PAGES));
 
 bool can_set_direct_map(void)
 {
