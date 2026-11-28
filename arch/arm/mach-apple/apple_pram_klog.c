@@ -19,6 +19,16 @@
  * continues appending at the exact same write_pos with zero duplication.
  *
  * Read back from iOS after watchdog reset via `n42tool klog`.
+ *
+ * The same ring works in plain DRAM, up to 1 MiB (one section, so <phys> +
+ * <size> must not cross a 1 MiB boundary).  N42's live boot log uses
+ * earlycon=pram,0x87f00000,0x100000: m1n1, still running on CPU1, copies new
+ * text out of the ring to its USB serial while Linux runs (linux-a9
+ * docs/a6/n42-livelog.md).  A ring in DRAM must not be RAM Linux maps:
+ * outside the memory node or in a no-map reserved-memory region, or the
+ * phase 2 ioremap() refuses it.  Readers take write_pos (a running byte
+ * count; the text of byte n sits at n % buf_size) and then the bytes before
+ * it, so the text is written first.
  */
 #include <linux/console.h>
 #include <linux/init.h>
@@ -33,7 +43,7 @@
 
 #define PRAM_KLOG_DEFAULT_PHYS	0xbfffe000UL
 #define PRAM_KLOG_DEFAULT_SIZE	0x1f00UL
-#define PRAM_KLOG_MAX_SIZE	0x3800UL
+#define PRAM_KLOG_MAX_SIZE	SECTION_SIZE
 #define PRAM_KLOG_HDR_SIZE	32U
 
 #define PRAM_KLOG_MAGIC		0x676f6c6bU	/* 'klog' */
@@ -117,6 +127,8 @@ static void pram_append_locked(void __iomem *base, const char *s, unsigned int n
 		pos++;
 	}
 	pram_write_pos = pos;
+	/* The text before the position that announces it (a live reader on another CPU) */
+	wmb();
 	writel_relaxed(pos, base + KLOG_WRITE_POS);
 	wmb();
 }
