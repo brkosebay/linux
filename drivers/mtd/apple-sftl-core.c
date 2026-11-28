@@ -76,6 +76,7 @@ struct sftl_geometry {
 	u32 lpages;		/* logical pages including the hidden tail */
 	bool writer;		/* append, reclamation and checkpoints are modelled */
 	bool summary_sequences;	/* a summary may consume one sequence per chunk */
+	bool unmeasured;	/* VFL constants guessed: log the bootstrap search */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -121,6 +122,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
+	.unmeasured = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -492,6 +494,36 @@ struct sftl_vfl_scan {
 	u8 reference_data[APPLE_PPN_PAGE_SIZE];
 };
 
+/*
+ * Unmeasured profiles only: the guessed bootstrap blocks held no member
+ * list. Read page zero of the SLC view in the top blocks of every lane and
+ * log each programmed one, so the real VFL blocks show up in one boot. Reads
+ * only; the result is not used.
+ */
+static int sftl_vfl_seed_failed(struct apple_sftl *sftl, int err)
+{
+	unsigned int block, lane;
+	u8 status;
+	int ret;
+
+	if (!sftl->geo->unmeasured)
+		return err;
+	dev_info(sftl->ppn->dev, "no VFL member list in the guessed blocks (%d); top 32 blocks:\n",
+		 err);
+	for (block = sftl->geo->blocks - 32; block < sftl->geo->blocks; block++)
+		for (lane = 0; lane < sftl->geo->lanes; lane++) {
+			status = 0;
+			ret = sftl->ppn->ops->read_page(sftl->ppn->priv, lane & 1, lane >> 1,
+							block, 0, true, sftl->page,
+							sftl->oob, &status);
+			if (ret || status != 0x49)
+				dev_info(sftl->ppn->dev,
+					 "  SLC block %u lane %u page 0: ret %d status %02x meta %8ph data %8ph\n",
+					 block, lane, ret, status, sftl->oob, sftl->page);
+		}
+	return err;
+}
+
 static int sftl_vfl_members(struct apple_sftl *sftl)
 {
 	struct apple_sftl_vfl_member *members = sftl->vfl_source.members;
@@ -507,29 +539,34 @@ static int sftl_vfl_members(struct apple_sftl *sftl)
 	for (seed = 0; seed < sftl->geo->nr_bootstrap; seed++) {
 		block = sftl->geo->bootstrap[seed];
 		for (lane = 0; lane < sftl->geo->lanes; lane++) {
+			status = 0;
 			ret = sftl->ppn->ops->read_page(sftl->ppn->priv, lane & 1, lane >> 1,
 							block, 0, true, sftl->page,
 							sftl->oob, &status);
+			if (sftl->geo->unmeasured)
+				dev_info(sftl->ppn->dev,
+					 "VFL seed block %u lane %u: ret %d status %02x meta %8ph data %8ph\n",
+					 block, lane, ret, status, sftl->oob, sftl->page);
 			if (ret)
-				return ret;
+				return sftl_vfl_seed_failed(sftl, ret);
 			/* Some nonmembers report 45 at the bootstrap coordinate. Once
 			 * discovered, every actual member is reread with strict status.
 			 */
 			if (status == 0x45)
 				continue;
 			if (status != 0x40 && status != 0x49)
-				return -EIO;
+				return sftl_vfl_seed_failed(sftl, -EIO);
 			if (status == 0x40 && get_unaligned_le32(sftl->oob) == 0x00ffff20)
 				break;
 			if (!sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) ||
 			    !sftl_erased(sftl->oob, sizeof(sftl->oob)))
-				return -EBADMSG;
+				return sftl_vfl_seed_failed(sftl, -EBADMSG);
 		}
 		if (lane < sftl->geo->lanes)
 			break;
 	}
 	if (seed == sftl->geo->nr_bootstrap)
-		return -EBADMSG;
+		return sftl_vfl_seed_failed(sftl, -EBADMSG);
 	for (i = 0; i < 8; i++) {
 		const u8 *row = sftl->page + 0x100 + 4 * i;
 
@@ -538,10 +575,11 @@ static int sftl_vfl_members(struct apple_sftl *sftl)
 		if (members[i].block < sftl->geo->vfl_first ||
 		    members[i].block >= sftl->geo->blocks ||
 		    members[i].lane >= sftl->geo->lanes || row[3]) {
-			dev_info(sftl->ppn->dev,
-				 "VFL member %u: block %u lane %u (%02x), profile expects blocks %u..%u\n",
-				 i, members[i].block, members[i].lane, row[3],
-				 sftl->geo->vfl_first, sftl->geo->blocks - 1);
+			if (sftl->geo->unmeasured)
+				dev_info(sftl->ppn->dev,
+					 "VFL member %u: block %u lane %u (%02x), profile expects blocks %u..%u\n",
+					 i, members[i].block, members[i].lane, row[3],
+					 sftl->geo->vfl_first, sftl->geo->blocks - 1);
 			return -EBADMSG;
 		}
 		for (j = 0; j < i; j++)
@@ -695,11 +733,12 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 	if (get_unaligned_le16(scan->sample + 10) != 16 ||
 	    get_unaligned_le16(scan->sample + 12) != sftl->geo->subblocks ||
 	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks) {
-		dev_info(sftl->ppn->dev,
-			 "VFL header +10 %u, FTL superblocks %u, VFL superblocks %u; profile expects 16, %u\n",
-			 get_unaligned_le16(scan->sample + 10),
-			 get_unaligned_le16(scan->sample + 12),
-			 get_unaligned_le16(scan->sample + 14), sftl->geo->subblocks);
+		if (sftl->geo->unmeasured)
+			dev_info(sftl->ppn->dev,
+				 "VFL header +10 %u, FTL superblocks %u, VFL superblocks %u; profile expects 16, %u\n",
+				 get_unaligned_le16(scan->sample + 10),
+				 get_unaligned_le16(scan->sample + 12),
+				 get_unaligned_le16(scan->sample + 14), sftl->geo->subblocks);
 		return -EOPNOTSUPP;
 	}
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
@@ -1080,9 +1119,10 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 	 */
 	if (cursor != sftl->geo->lpages || !map_records ||
 	    (native && map_records % sftl->geo->map_batch)) {
-		dev_info(sftl->ppn->dev,
-			 "context covers %u logical pages in %u records (native %d); profile expects %u in batches of %u\n",
-			 cursor, map_records, native, sftl->geo->lpages, sftl->geo->map_batch);
+		if (sftl->geo->unmeasured)
+			dev_info(sftl->ppn->dev,
+				 "context covers %u logical pages in %u records (native %d); profile expects %u in batches of %u\n",
+				 cursor, map_records, native, sftl->geo->lpages, sftl->geo->map_batch);
 		if (short_range)
 			return -EBADMSG;
 		/* A partial program or a native aggregate that lost its tail does
