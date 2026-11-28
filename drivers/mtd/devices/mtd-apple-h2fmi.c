@@ -1576,19 +1576,18 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 	return mtd_device_register(mtd, NULL, 0);
 }
 
-static void h2fmi_clks_off(void *data)
-{
-	struct h2fmi *fmi = data;
-
-	clk_bulk_disable_unprepare(fmi->nclks, fmi->clks);
-}
-
 /*
  * The PMGR gates listed in the node's clocks (S5L8950X: FMI0, FMI0-BCH,
  * FMI1, FMI1-BCH, FMI-DLL) are switched on before the first register
  * access: on the A6 a read of a gated block stalls the bus without an
  * abort.  Each gate's state as iBoot left it is logged.  A node without
  * clocks (P105) is unchanged: nothing is switched.
+ *
+ * They are never switched off again, not after a failed probe and not on
+ * unbind: the ADT lists the same ids as power gates, so switching them off
+ * would drop the DDR and DLL state iBoot trained, which only a reboot
+ * restores, and would turn any later access into a bus stall.  The enable
+ * count is kept, so clk_disable_unused leaves them alone too.
  */
 static int h2fmi_clocks(struct h2fmi *fmi)
 {
@@ -1606,7 +1605,7 @@ static int h2fmi_clocks(struct h2fmi *fmi)
 	ret = clk_bulk_prepare_enable(fmi->nclks, fmi->clks);
 	if (ret)
 		return dev_err_probe(fmi->dev, ret, "enabling the PMGR gates\n");
-	return devm_add_action_or_reset(fmi->dev, h2fmi_clks_off, fmi);
+	return 0;
 }
 
 static int h2fmi_probe(struct platform_device *pdev)
