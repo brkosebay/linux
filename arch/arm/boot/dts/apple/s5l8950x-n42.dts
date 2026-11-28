@@ -36,7 +36,7 @@
 		 * simple-framebuffer; ttyGS0 stays last so /dev/console is the
 		 * USB CDC ACM serial gadget.
 		 */
-		bootargs = "earlycon=pram,0xbfffe000,0x1f00 console=tty0 console=ttyGS0,115200 lpj=6500000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:52:00:01 g_cdc.dev_addr=02:10:5a:52:00:02 iomem=relaxed";
+		bootargs = "earlycon=n42fb console=tty0 console=ttyGS0,115200 lpj=6500000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:52:00:01 g_cdc.dev_addr=02:10:5a:52:00:02 iomem=relaxed";
 
 		/* Overwritten by m1n1 kboot_prepare_dt() when an initrd is loaded. */
 		linux,initrd-start = <0x88000000>;
