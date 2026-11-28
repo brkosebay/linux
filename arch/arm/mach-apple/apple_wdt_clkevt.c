@@ -56,6 +56,7 @@
 #define WDT_BITE_TIME		0x04
 #define WDT_CTRL		0x0c
 #define WDT_CTRL_RESET_EN	BIT(2)
+#define WDT_CTRL_ENABLE		BIT(3)
 #define APPLE_WDT_REF_HZ	24000000UL
 
 static inline u32 apple_pmccntr(void)
@@ -155,11 +156,31 @@ unsigned long __init apple_s5l_calibrate_cpu_hz(void)
 		return 0;
 	}
 
+	/*
+	 * On S5L8950X (A6), WDT_CUR_TIME only ticks while WDT_CTRL_ENABLE (bit 3)
+	 * is set. If the bootloader left CTRL=0 (no watchdog armed), enable the
+	 * counter without RESET_EN so calibration and the clocksource tick; if
+	 * a boot watchdog is already armed (0xc), leave it intact.
+	 */
+	if (of_machine_is_compatible("apple,s5l8950x")) {
+		u32 ctrl = readl_relaxed(wdt_base + WDT_CTRL);
+
+		if (!(ctrl & WDT_CTRL_ENABLE)) {
+			writel(ctrl | WDT_CTRL_ENABLE, wdt_base + WDT_CTRL);
+			(void)readl(wdt_base + WDT_CTRL);
+		}
+	}
+
 	/* ~50 ms of reference ticks is plenty and costs nothing at boot. */
 	w0 = readl_relaxed(wdt_base + WDT_CUR_TIME);
 	c0 = apple_pmccntr();
-	while ((u32)(readl_relaxed(wdt_base + WDT_CUR_TIME) - w0) < APPLE_WDT_REF_HZ / 20)
-		cpu_relax();
+	{
+		u32 guard = 0;
+
+		while ((u32)(readl_relaxed(wdt_base + WDT_CUR_TIME) - w0) < APPLE_WDT_REF_HZ / 20 &&
+		       ++guard < 50000000U)
+			cpu_relax();
+	}
 	w1 = readl_relaxed(wdt_base + WDT_CUR_TIME);
 	c1 = apple_pmccntr();
 	/* deliberately not unmapped: the clocksource lives on this counter */
@@ -191,11 +212,24 @@ unsigned long __init apple_s5l_calibrate_cpu_hz(void)
  */
 static int apple_wdt_restart(struct sys_off_data *data)
 {
-	u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
+	if (of_machine_is_compatible("apple,s5l8950x")) {
+		/*
+		 * S5L8950X (A6) requires both WDT_CTRL_ENABLE and WDT_CTRL_RESET_EN
+		 * (0xc), following iBEC's wdt_enable() sequence.
+		 */
+		writel(0, wdt_base + WDT_CTRL);
+		writel(APPLE_WDT_REF_HZ / 1000, wdt_base + WDT_BITE_TIME);
+		writel(0x80000000U, wdt_base + WDT_CUR_TIME);
+		writel(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
+		writel(0, wdt_base + WDT_CUR_TIME);
+		(void)readl(wdt_base + WDT_CTRL);
+	} else {
+		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
 
-	writel_relaxed(now + APPLE_WDT_REF_HZ / 1000, wdt_base + WDT_BITE_TIME);
-	writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
-	(void)readl(wdt_base + WDT_CTRL);
+		writel_relaxed(now + APPLE_WDT_REF_HZ / 1000, wdt_base + WDT_BITE_TIME);
+		writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
+		(void)readl(wdt_base + WDT_CTRL);
+	}
 	mdelay(500);
 	pr_emerg("the watchdog did not reset the machine\n");
 	return NOTIFY_DONE;
@@ -212,9 +246,11 @@ static int apple_wdt_reboot_notify(struct notifier_block *nb, unsigned long acti
 {
 	if (action == SYS_RESTART) {
 		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
+		u32 ctrl = of_machine_is_compatible("apple,s5l8950x") ?
+			(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN) : WDT_CTRL_RESET_EN;
 
 		writel_relaxed(now + 10 * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
-		writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
+		writel(ctrl, wdt_base + WDT_CTRL);
 		pr_info("restart: the watchdog will reset the machine in 10 s at the latest\n");
 	}
 	return NOTIFY_DONE;

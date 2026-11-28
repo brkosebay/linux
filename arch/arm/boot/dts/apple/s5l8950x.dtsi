@@ -49,6 +49,15 @@
 			reg = <0x80000000 0x1000>;
 			no-map;
 		};
+
+		/*
+		 * iBoot's 16 KiB persistent RAM (SHMC console, m1n1 breadcrumbs
+		 * at +0x400, Linux klog ring at +0x2000).
+		 */
+		pram_region: pram@bfffc000 {
+			reg = <0xbfffc000 0x4000>;
+			no-map;
+		};
 	};
 
 	/*

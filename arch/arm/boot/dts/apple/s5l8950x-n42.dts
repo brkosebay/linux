@@ -28,11 +28,15 @@
 		 * UTRSTAT_TXBE before fbcon or USB gadget come up.  Once
 		 * samsung_tty probes, uart6_ps ungates UART6 safely.
 		 *
+		 * earlycon=pram,0xbfffe000,0x1f00 records every printk into an
+		 * uncached PRAM ring buffer that survives watchdog reset and is
+		 * readable from iOS via `n42tool klog`.
+		 *
 		 * console=tty0 draws the boot log on the 640x1136 portrait
 		 * simple-framebuffer; ttyGS0 stays last so /dev/console is the
 		 * USB CDC ACM serial gadget.
 		 */
-		bootargs = "console=tty0 console=ttyGS0,115200 lpj=6500000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:52:00:01 g_cdc.dev_addr=02:10:5a:52:00:02 iomem=relaxed";
+		bootargs = "earlycon=pram,0xbfffe000,0x1f00 console=tty0 console=ttyGS0,115200 lpj=6500000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:52:00:01 g_cdc.dev_addr=02:10:5a:52:00:02 iomem=relaxed";
 
 		/* Overwritten by m1n1 kboot_prepare_dt() when an initrd is loaded. */
 		linux,initrd-start = <0x88000000>;
