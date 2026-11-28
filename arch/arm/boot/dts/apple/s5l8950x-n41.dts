@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPhone 5 (GSM) -- iPhone5,1 / N41AP / S5L8950X (Apple A6).
+ *
+ * Shares the S5L8950X SoC core with N42AP (iPhone 5 Global).
+ */
+
+/dts-v1/;
+
+#include "s5l8950x.dtsi"
+
+/ {
+	compatible = "apple,n41ap", "apple,s5l8950x", "apple,arm";
+	model = "Apple iPhone 5 (GSM) (iPhone5,1)";
+
+	aliases {
+		serial0 = &uart6;
+	};
+
+	chosen {
+		bootargs = "console=tty0 console=ttyGS0,115200 lpj=6500000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:51:00:01 g_cdc.dev_addr=02:10:5a:51:00:02 iomem=relaxed";
+		linux,initrd-start = <0x88000000>;
+		linux,initrd-end   = <0x88000000>;
+	};
+};
+
+&uart6 {
+	status = "okay";
+};
