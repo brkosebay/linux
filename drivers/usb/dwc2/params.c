@@ -337,6 +337,7 @@ const struct of_device_id dwc2_of_match_table[] = {
 	{ .compatible = "lantiq,xrx200-usb", .data = &dwc2_set_ltq_xrx200_params },
 	{ .compatible = "lantiq,xrx300-usb", .data = &dwc2_set_ltq_xrx200_params },
 	{ .compatible = "apple,s5l8940x-dwc2", .data = dwc2_set_s5l8940x_params },
+	{ .compatible = "apple,s5l8950x-dwc2", .data = dwc2_set_s5l8940x_params },
 	{ .compatible = "snps,dwc2" },
 	{ .compatible = "samsung,s3c6400-hsotg",
 	  .data = dwc2_set_s3c6400_params },
