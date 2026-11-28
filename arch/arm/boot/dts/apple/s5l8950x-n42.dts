@@ -47,3 +47,33 @@
 &uart6 {
 	status = "okay";
 };
+
+/*
+ * SanDisk 1Xnm64GeX2 PPN 1.5.5, 2 buses x 2 CAUs x 1056 blocks (live
+ * 12H321 ADT flash-controller0/disk), read-only.  The boot chain also
+ * lives here (disk boot-from-nand = 1; iBEC has nand_syscfg and
+ * nand_firmware handlers), so it must never be written blindly.
+ */
+&fmi0_ps {
+	status = "okay";
+};
+
+&fmi0_bch_ps {
+	status = "okay";
+};
+
+&fmi1_ps {
+	status = "okay";
+};
+
+&fmi1_bch_ps {
+	status = "okay";
+};
+
+&fmi_dll_ps {
+	status = "okay";
+};
+
+&nand {
+	status = "okay";
+};
