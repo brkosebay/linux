@@ -27,3 +27,17 @@
 &wifi {
 	brcm,board-type = "apple,feara";
 };
+
+/ {
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* sepOS root shared memory handed over by pongoOS. */
+		sep-shmem@87adb0000 {
+			reg = <0x8 0x7adb0000 0x0 0x4000>;
+			no-map;
+		};
+	};
+};
