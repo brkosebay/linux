@@ -2931,9 +2931,8 @@ static const struct file_operations lwvm_create_fops = {
  *
  *   show <block>                saved role, flags, wear and lanes
  *   plan                        the block the next claim would erase
- *   probe <lba> <seed>          one block: neighbour CRCs, claim (erase +
- *                               verify), fill to its footer, neighbours
- *                               unchanged, checkpoint, verify
+ *   probe <lba> <seed>          one block: claim (erase + full read-back),
+ *                               fill to its footer, checkpoint, verify
  *   write <lba> <count> <seed>  pattern pages
  *   pad <lba> <seed>            rewrite the pattern from <lba> until the
  *                               open block closes (same bytes)
@@ -2985,7 +2984,7 @@ static int n42_rt_probe(struct apple_sftl *ftl, struct n42_rt_cmd *c,
 	struct n42_wt_ctx *w = c->w;
 	struct n42_rt_write_result r;
 	struct n42_rt_verify_result v;
-	u32 block, open, pos, reused, i, lane, count, nb[2], before[2][4], after[2][4];
+	u32 block, open, pos, reused, count;
 	u16 lanes, wear;
 	int ret;
 
@@ -2996,11 +2995,13 @@ static int n42_rt_probe(struct apple_sftl *ftl, struct n42_rt_cmd *c,
 	n42_wt_log(w, "probe: plan ret=%d block=%u lanes=%#x wear=%u\n", ret, block, lanes, wear);
 	if (ret)
 		return ret;
-	nb[0] = block - 1;
-	nb[1] = block + 1 < 1046 ? block + 1 : 0;
-	for (i = 0; i < 2; i++)
-		if (nb[i] && apple_sftl_block_crc(ftl, nb[i], before[i]))
-			return -EIO;
+	/*
+	 * No raw reads of the neighbour blocks: on N42 one failed PPN
+	 * transaction stops H2FMI for the boot (no SDR reset), and a raw
+	 * read of a page the FTL does not own can fail. The erase footprint
+	 * rests on the row (the page-0 row of this block) and on the full
+	 * read-back of every page of this block after the erase.
+	 */
 	count = hweight16(lanes) * 256 * 4 - 4;
 	ret = n42_rt_write(ftl, batch, c->a, count, c->b, false, &r);
 	n42_rt_log_claims(w, ftl, &r);
@@ -3012,19 +3013,6 @@ static int n42_rt_probe(struct apple_sftl *ftl, struct n42_rt_cmd *c,
 	if (r.nr_claims != 1 || r.claims[0] != block || open != U32_MAX ||
 	    r.reused_after != r.reused_before + 1)
 		return -EBADMSG;
-	for (i = 0; i < 2; i++) {
-		if (!nb[i])
-			continue;
-		if (apple_sftl_block_crc(ftl, nb[i], after[i]))
-			return -EIO;
-		for (lane = 0; lane < 4; lane++) {
-			n42_wt_log(w, "footprint: block %u lane %u crc %08x -> %08x %s\n", nb[i], lane,
-				   before[i][lane], after[i][lane],
-				   before[i][lane] == after[i][lane] ? "same" : "CHANGED");
-			if (before[i][lane] != after[i][lane])
-				return -EBADMSG;
-		}
-	}
 	ret = n42_rt_checkpoint(ftl, w);
 	if (ret)
 		return ret;
