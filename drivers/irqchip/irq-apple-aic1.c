@@ -955,6 +955,10 @@ static bool aic1_tmr_cpu_try(struct apple_aic1 *aic, unsigned int cpu, u32 win,
 	u32 cfg0, cnt_a, cnt_b;
 	u64 t0, t;
 
+	/* Before arming: if the test itself wedges the machine, this is the
+	 * last line on the screen. */
+	pr_info("AIC-TIMER: CPU%u: testing its own timer in the %s window %#x\n",
+		cpu, what, win);
 	this_cpu_write(aic1_tmr_cpu_win, win);
 	cfg0 = aic1_tmr_read(aic, AIC1_TMR_CFG);
 	aic1_tmr_write(aic, AIC1_TMR_CFG, AIC1_TMR_CFG_IBOOT);
@@ -1031,31 +1035,31 @@ static int aic1_tmr_cpu_online(unsigned int cpu)
 	return 0;
 }
 
-static int aic1_tmr_cpu_offline(unsigned int cpu)
-{
-	if (cpu && cpu < AIC1_NR_CPUS && aic1_tmr_cpu_ok[cpu])
-		aic1_tmr_disarm(apple_aic1);
-	return 0;
-}
-
-static void __init aic1_tmr_setup_secondaries(void)
+/*
+ * No teardown: going offline, the CPU's timer is still its tick device until
+ * the tick code lets go of it, and apple_aic1_secondary_init() quiesces the
+ * window before the CPU comes back.
+ */
+static bool __init aic1_tmr_setup_secondaries(void)
 {
 	int ret;
 
 	/* The A5 keeps its PMU tick and CPU0-only AIC timer as they were. */
 	if (num_possible_cpus() < 2 || !of_machine_is_compatible("apple,s5l8950x"))
-		return;
+		return false;
 
 	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
 					"irqchip/apple-aic1/timer:online",
-					aic1_tmr_cpu_online,
-					aic1_tmr_cpu_offline);
-	if (ret < 0)
+					aic1_tmr_cpu_online, NULL);
+	if (ret < 0) {
 		pr_err("AIC-TIMER: no hotplug state for the secondary timers (%d)\n",
 		       ret);
+		return false;
+	}
+	return true;
 }
 #else
-static inline void aic1_tmr_setup_secondaries(void) { }
+static inline bool aic1_tmr_setup_secondaries(void) { return false; }
 #endif
 
 /*
@@ -1111,6 +1115,7 @@ static bool aic1_tmr_tried __initdata;
 static int __init aic1_timer_init(void)
 {
 	struct apple_aic1 *aic = apple_aic1;
+	bool secondaries = false;
 
 	if (!aic || aic1_tmr_tried)
 		return 0;
@@ -1136,7 +1141,7 @@ static int __init aic1_timer_init(void)
 		/* The banked window fired: CPU0's timer.  On the A6 each further
 		 * CPU tests and takes its own as it comes online. */
 		aic1_tmr_cpu_starting(0);
-		aic1_tmr_setup_secondaries();
+		secondaries = aic1_tmr_setup_secondaries();
 	}
 #ifdef CONFIG_ARCH_APPLE_S5L
 	{
@@ -1148,7 +1153,9 @@ static int __init aic1_timer_init(void)
 	}
 #endif
 	pr_err("AIC-TIMER: PASS -- clockevent registered at 24 MHz, %s. The tick no longer needs a USB host.\n",
-	       aic1_tmr_percpu ? "one per CPU" : "CPU0 only");
+	       aic1_tmr_percpu ? "one per CPU" :
+	       secondaries ? "CPU0 now, each other CPU its own once online" :
+			     "CPU0 only");
 	return 0;
 }
 
