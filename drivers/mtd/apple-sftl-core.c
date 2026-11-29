@@ -1140,6 +1140,15 @@ static int sftl_load_block_roles(struct apple_sftl *sftl, const u8 *meta, const 
 		u16 live = get_unaligned_le16(payload + 2);
 
 		if (selected) {
+			/* 12H321 saves a former context site it has since filled
+			 * with data as context (its scan types it from its pages);
+			 * live pages then make it data, as for a free role.
+			 */
+			if (role == SFTL_CONTEXT && live && sftl->geo->stale_context_role) {
+				sftl_trace(sftl, "block roles: block %u saved as context with %u live, taken as data",
+					   block, live);
+				role = 0;
+			}
 			if (role == SFTL_CONTEXT && live)
 				return SFTL_BAD(sftl, -EBADMSG, "block roles: block %u is context with %u live", block, live);
 			if ((role == SFTL_CLEAN_FREE || role == SFTL_DIRTY_FREE) && live)
@@ -3770,6 +3779,27 @@ static int sftl_ckpt_reconcile(struct apple_sftl *sftl, struct apple_sftl_snapsh
 		u32 slots, tail;
 		bool fresh;
 
+		/*
+		 * A block the old table saves as context that starts with a data
+		 * record is a former context site iOS refilled with data; its
+		 * boot scan types it closed data, so save it that way.
+		 */
+		if (e[0] == SFTL_CONTEXT && sftl->geo->stale_context_role && block != skip &&
+		    sftl->lanes[block] && block < sftl_data_limit(sftl)) {
+			ret = sftl_read_address(sftl, block * stride, &chunk);
+			if (ret)
+				return ret;
+			if (sftl->oob[0] == 1 || sftl->oob[0] == 2) {
+				slots = sftl_slots(sftl, sftl->lanes[block]);
+				ret = sftl_read_address(sftl, block * stride + slots - 4, &chunk);
+				if (ret)
+					return ret;
+				e[0] = SFTL_CLOSED_DATA;
+				e[1] = sftl->oob[0] == 0x1c ? sftl->oob[1] : 0;
+				rep->reconciled_closed++;
+			}
+			continue;
+		}
 		if ((e[0] != SFTL_CLEAN_FREE && e[0] != SFTL_OPEN_DATA &&
 		     e[0] != SFTL_DIRTY_FREE && e[0] != 2) || block == skip ||
 		    !sftl->lanes[block] || block >= sftl_data_limit(sftl))
