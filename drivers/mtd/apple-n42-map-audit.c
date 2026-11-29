@@ -3069,7 +3069,8 @@ static int n42_rt_op(struct apple_sftl *ftl, void *priv)
 	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
 	if (ret)
 		goto free;
-	if (info.read_only || insp->nr_torn || insp->vfl_degraded || insp->context_degraded) {
+	if (info.read_only || (insp->nr_torn && !insp->torn_in_place) || insp->vfl_degraded ||
+	    insp->context_degraded) {
 		n42_wt_log(w, "RESULT: REFUSED (writer not clean)\n");
 		ret = -EROFS;
 		goto free;
@@ -3281,7 +3282,8 @@ static int n42_install_op(struct apple_sftl *ftl, void *priv)
 	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
 	if (ret)
 		goto free;
-	if (info.read_only || insp->nr_torn || insp->vfl_degraded || insp->context_degraded) {
+	if (info.read_only || (insp->nr_torn && !insp->torn_in_place) || insp->vfl_degraded ||
+	    insp->context_degraded) {
 		n42_wt_log(w, "RESULT: REFUSED (writer not clean)\n");
 		ret = -EROFS;
 		goto free;
