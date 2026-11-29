@@ -272,11 +272,12 @@ config BATTERY_APPLE_HDQ
 	  capacities and cycle count, as the "battery" power supply.
 
 config CHARGER_APPLE_PMU
-	tristate "Apple iPad mini 1 USB input current limit (D1946 PMU)"
+	tristate "Apple PMU USB input current limit (D1946, D1972)"
 	depends on MFD_APPLE_PMU_I2C && POWER_SUPPLY
 	help
-	  Raises the D1946 PMU's USB input current limit (register 0x3d) the
-	  way iBEC does, so the iPad mini 1 charges under Linux. The driver
+	  Raises the USB input current limit of the D1946 PMU (iPad mini 1,
+	  register 0x3d) and the D1972 PMU (iPhone 5, register 0x3f) the way
+	  iBoot and iOS do, so these devices charge under Linux. The driver
 	  is armed by default; apple_pmu_charger.armed=0 on the kernel
 	  command line disables writes.
 
