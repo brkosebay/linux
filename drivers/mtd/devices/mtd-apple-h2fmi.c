@@ -1107,6 +1107,9 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 	if (!expected)
 		return -ENOMEM;
 	h2fmi_join_page(expected, data, oob);
+	/* Long SFTL jobs reach the NAND page by page: let the scheduler (and the
+	 * watchdog's pinger) run between pages on a non-preemptible kernel. */
+	cond_resched();
 	ret = h2fmi_lock(fmi, b);
 	if (ret) {
 		kfree(expected);
@@ -1247,6 +1250,9 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 	if (ret)
 		return ret;
 
+	/* Long SFTL jobs reach the NAND page by page: let the scheduler (and the
+	 * watchdog's pinger) run between pages on a non-preemptible kernel. */
+	cond_resched();
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;
@@ -1292,6 +1298,9 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	/* Retired pages have no data phase. Never return a stale page buffer. */
 	memset(data, 0, H2FMI_PAGE_DATA);
 	memset(oob, 0, H2FMI_PAGE_OOB);
+	/* Long SFTL jobs reach the NAND page by page: let the scheduler (and the
+	 * watchdog's pinger) run between pages on a non-preemptible kernel. */
+	cond_resched();
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;
@@ -1410,6 +1419,9 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 		dev_warn(fmi->dev, "PPN erase row %08x: injected failure\n", row);
 		return -EIO;
 	}
+	/* Long SFTL jobs reach the NAND page by page: let the scheduler (and the
+	 * watchdog's pinger) run between pages on a non-preemptible kernel. */
+	cond_resched();
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;

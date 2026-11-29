@@ -1610,13 +1610,20 @@ static int sftl_note_torn(struct apple_sftl *sftl, u32 block, u64 after)
 	return 0;
 }
 
-/* A torn page's four sequences may be missing after the given sequence. */
+/*
+ * A torn page's four sequences may be missing after the given sequence. On a
+ * profile that leaves torn blocks in place, one whose records end before the
+ * loaded checkpoint (a newer save was made since) hides nothing and reserves
+ * nothing.
+ */
 static bool sftl_take_torn(struct apple_sftl *sftl, u64 last)
 {
 	u32 i;
 
 	for (i = 0; i < sftl->nr_torn; i++)
-		if (sftl->torn_after[i] <= last) {
+		if (sftl->torn_after[i] <= last &&
+		    !(sftl->geo->torn_in_place && sftl->torn_after[i] &&
+		      sftl->torn_after[i] < sftl->checkpoint_sequence)) {
 			sftl->torn_after[i] = U64_MAX;
 			return true;
 		}
