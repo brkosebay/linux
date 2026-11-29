@@ -2,6 +2,7 @@
 #ifndef MTD_APPLE_H2FMI_H
 #define MTD_APPLE_H2FMI_H
 
+#include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/math.h>
 #include <linux/errno.h>
@@ -112,8 +113,40 @@ static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
 	return 0;
 }
 
-/* SLC-view bootstrap members may occupy any of the last 32 blocks. */
-#define H2FMI_BOOTSTRAP_BLOCKS	32
+/* SLC-view bootstrap members may occupy any of the last 32 blocks on P105.
+ * On N42 (1056 blocks per CAU), blocks 1046..1053 hold the 8-block BFN tail
+ * (effaceable/NVRAM/syscfg/firm) and 1054..1055 hold the VFL.
+ */
+#define H2FMI_BOOTSTRAP_BLOCKS		32
+#define H2FMI_N42_BLOCKS		1056U
+#define H2FMI_N42_FTL_LIMIT		1046U
+
+/* Exclusive upper bound on physical blocks eligible for program or erase. */
+static inline u32 h2fmi_program_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_N42_BLOCKS)
+		return H2FMI_N42_FTL_LIMIT;
+	return g->blocks > 2 ? g->blocks - 2 : 0;
+}
+
+static inline u32 h2fmi_erase_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_N42_BLOCKS)
+		return H2FMI_N42_FTL_LIMIT;
+	return g->blocks > H2FMI_BOOTSTRAP_BLOCKS ?
+	       g->blocks - H2FMI_BOOTSTRAP_BLOCKS : 0;
+}
+
+static inline int h2fmi_program_row(const struct h2fmi_geometry *g,
+				    unsigned int cau, unsigned int block,
+				    unsigned int page, u32 *row)
+{
+	if (cau >= g->caus || block >= g->blocks || page >= g->pages)
+		return -EINVAL;
+	if (!block || block >= h2fmi_program_block_limit(g))
+		return -EPERM;
+	return h2fmi_page_row(g, cau, block, page, row);
+}
 
 /*
  * A single-row erase clears one block of one CAU: the row of its first
@@ -141,7 +174,7 @@ static inline int h2fmi_erase_row(const struct h2fmi_geometry *g,
 		return -EOPNOTSUPP;
 	if (cau >= g->caus || block >= g->blocks)
 		return -EINVAL;
-	if (!block || block >= g->blocks - H2FMI_BOOTSTRAP_BLOCKS)
+	if (!block || block >= h2fmi_erase_block_limit(g))
 		return -EPERM;
 	return h2fmi_page_row(g, cau, block, 0, row);
 }
@@ -183,6 +216,40 @@ static inline int h2fmi_page_status(u8 status)
 static inline bool h2fmi_raw_page_erased(u8 status, const u8 *raw)
 {
 	return status == PPN_ST_ERASED && !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+}
+
+/*
+ * SanDisk 1Xnm64GeX2 (N42, PPN 1.5.5) reports erased pages via status 0x49
+ * (iBEC 12H321 0xbff09908 and AppleSwissPPNFTL s_read.c 0x80dd52ba trust
+ * the status without scanning payload bytes), and isolated erased pages can
+ * show single-bit read disturb (observed once across >2,500 Flight 1 reads:
+ * 16,447/16,448 FF bytes on block 164 lane 0 page 0). Allow bounded erased-
+ * cell disturb when clean_by_status is enabled, while still rejecting
+ * genuinely programmed or torn data that reports status 0x49.
+ */
+#define H2FMI_CLEAN_MAX_NON_FF_BYTES	8U
+#define H2FMI_CLEAN_MAX_ZERO_BITS	16U
+
+static inline bool h2fmi_raw_page_erased_bounded(u8 status, const u8 *raw,
+						 unsigned int max_non_ff,
+						 unsigned int max_zero_bits)
+{
+	unsigned int i, non_ff = 0, zero_bits = 0;
+
+	if (status != PPN_ST_ERASED)
+		return false;
+	if (!max_non_ff)
+		return !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+	for (i = 0; i < H2FMI_PAGE_RAW; i++) {
+		if (raw[i] == 0xff)
+			continue;
+		if (++non_ff > max_non_ff)
+			return false;
+		zero_bits += hweight8((u8)~raw[i]);
+		if (zero_bits > max_zero_bits)
+			return false;
+	}
+	return true;
 }
 
 /*

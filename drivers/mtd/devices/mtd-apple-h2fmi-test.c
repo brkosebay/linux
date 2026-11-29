@@ -47,11 +47,14 @@ static void h2fmi_geometry_test(struct kunit *test)
 			70061654016ULL);
 }
 
-/* The N42 profile parses, addresses like the P105 16 GB one and stays read-only. */
+/* The N42 profile parses, addresses like the P105 16 GB one, enforces its
+ * 0 / 1046..1055 program+erase fence, and stays read-only.
+ */
 static void h2fmi_n42_geometry_test(struct kunit *test)
 {
 	u8 params[H2FMI_PARAMS_SIZE];
 	struct h2fmi_geometry g;
+	unsigned int b;
 	u32 row;
 
 	h2fmi_test_params(params, ppn_n42);
@@ -61,11 +64,33 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, g.slc_pages, 128U);
 	KUNIT_EXPECT_FALSE(test, h2fmi_geometry_writable(&g));
 	KUNIT_EXPECT_EQ(test, h2fmi_bad_block_bytes(&g), 132U);
+	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1046U);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1046U);
 	KUNIT_ASSERT_EQ(test, h2fmi_page_row(&g, 1, 1055, 255, &row), 0);
 	KUNIT_EXPECT_EQ(test, row, 0xc1fffU);
 	KUNIT_EXPECT_EQ(test, h2fmi_page_row(&g, 0, 1056, 0, &row), -EINVAL);
 	KUNIT_ASSERT_EQ(test, h2fmi_slc_row(&g, 1, 1055, 127, &row), 0);
 	KUNIT_EXPECT_EQ(test, row, 0x8c1f7fU);
+
+	/* Hard N42 fence: block 0 and BFN+VFL tail 1046..1055 refused on program & erase. */
+	row = 0xdeadbeef;
+	KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, 0, 0, &row), -EPERM);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 0, &row), -EPERM);
+	for (b = 1046; b <= 1055; b++) {
+		KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, b, 0, &row), -EPERM);
+		KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 1, b, 255, &row), -EPERM);
+		KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, b, &row), -EPERM);
+		KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 1, b, &row), -EPERM);
+	}
+	KUNIT_EXPECT_EQ(test, h2fmi_program_row(&g, 0, 1056, 0, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_row(&g, 0, 1056, &row), -EINVAL);
+	KUNIT_EXPECT_EQ(test, row, 0xdeadbeefU);
+	KUNIT_ASSERT_EQ(test, h2fmi_program_row(&g, 0, 1, 0, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0x100U);
+	KUNIT_ASSERT_EQ(test, h2fmi_program_row(&g, 1, 1045, 255, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc15ffU);
+	KUNIT_ASSERT_EQ(test, h2fmi_erase_row(&g, 1, 1045, &row), 0);
+	KUNIT_EXPECT_EQ(test, row, 0xc1500U);
 
 	h2fmi_test_params(params, ppn_16gb);
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
@@ -221,9 +246,29 @@ static void h2fmi_raw_page_erased_test(struct kunit *test)
 				status == PPN_ST_ERASED);
 	raw[H2FMI_CHUNK_LO] = 0xfe;
 	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased(PPN_ST_ERASED, raw));
+	/* Bounded SanDisk 0x49 check tolerates isolated erased-cell disturb. */
+	KUNIT_EXPECT_TRUE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							      H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							      H2FMI_CLEAN_MAX_ZERO_BITS));
+	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased_bounded(PPN_ST_GOOD, raw,
+							       H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							       H2FMI_CLEAN_MAX_ZERO_BITS));
 	raw[H2FMI_CHUNK_LO] = 0xff;
 	raw[H2FMI_PAGE_RAW - 1] = 0x7f;
 	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased(PPN_ST_ERASED, raw));
+	KUNIT_EXPECT_TRUE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							      H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							      H2FMI_CLEAN_MAX_ZERO_BITS));
+	/* Exceeding bit or byte disturb budget (e.g. programmed/torn page) is rejected. */
+	memset(raw, 0x00, 3); /* 24 zero bits > 16 */
+	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							       H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							       H2FMI_CLEAN_MAX_ZERO_BITS));
+	memset(raw, 0xff, 3);
+	memset(raw, 0xfe, H2FMI_CLEAN_MAX_NON_FF_BYTES + 1); /* 9 non-FF bytes > 8 */
+	KUNIT_EXPECT_FALSE(test, h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, raw,
+							       H2FMI_CLEAN_MAX_NON_FF_BYTES,
+							       H2FMI_CLEAN_MAX_ZERO_BITS));
 }
 
 static void h2fmi_status_test(struct kunit *test)

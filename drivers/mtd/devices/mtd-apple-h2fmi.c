@@ -1068,6 +1068,15 @@ static void h2fmi_join_page(u8 *raw, const u8 *data, const u8 *oob)
 	}
 }
 
+static bool h2fmi_page_erased(const struct h2fmi *fmi, u8 status, const u8 *raw)
+{
+	if (!fmi->clean_by_status)
+		return h2fmi_raw_page_erased(status, raw);
+	return h2fmi_raw_page_erased_bounded(status, raw,
+					     H2FMI_CLEAN_MAX_NON_FF_BYTES,
+					     H2FMI_CLEAN_MAX_ZERO_BITS);
+}
+
 /* Canonical data and metadata form one complete PPN program unit. */
 static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 			      unsigned int cau, unsigned int block,
@@ -1081,12 +1090,10 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 		return -EROFS;
 	if (!data || !oob)
 		return -EINVAL;
-	ret = h2fmi_page_row(&b->geometry, cau, block, page, &row);
+	/* Preserve the boot block, BFN/package tail and VFL blocks. */
+	ret = h2fmi_program_row(&b->geometry, cau, block, page, &row);
 	if (ret)
 		return ret;
-	/* Preserve the boot block and both package-reserved tail blocks. */
-	if (!block || block >= b->geometry.blocks - 2)
-		return -EPERM;
 	expected = kmalloc(H2FMI_PAGE_RAW, GFP_KERNEL);
 	if (!expected)
 		return -ENOMEM;
@@ -1100,7 +1107,7 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 				     b->page, H2FMI_PAGE_RAW, &status);
 	if (ret)
 		goto out;
-	if (!h2fmi_raw_page_erased(status, b->page)) {
+	if (!h2fmi_page_erased(fmi, status, b->page)) {
 		ret = -EEXIST;
 		goto out;
 	}
@@ -1170,29 +1177,41 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
  * A page the package reports clean (49) whose data phase was not all FF.
  * On the A5 an erased page always read back FF, and the driver insists on
  * it, since erase and program verification rely on it.  The iPhone 5's
- * SanDisk package does not: its first flight read 49 with other bytes on a
- * block the VFL lists.  iBEC (N42 12H321, single-page PPN read at
- * 0xbff09810, status switch at 0xbff09914) never looks at the data of a 49
- * page: 40 is good, 42 good with a refresh note, 43..45 an error, 49
- * "clean".  Where clean_by_status is set (read-only S5L8950X only), do the
- * same: the page is erased and its data and metadata read as FF.  The first
- * few such pages are logged with what the data phase really held.
+ * SanDisk package reports erased status (0x49) directly (iBEC 12H321
+ * 0xbff09908 and AppleSwissPPNFTL s_read.c 0x80dd52ba trust status without
+ * scanning payload bytes), and isolated erased pages can show single-bit
+ * read disturb (observed once across >2,500 Flight 1 0x49 reads: 16,447 of
+ * 16,448 FF bytes on block 164 lane 0 page 0).  Where clean_by_status is
+ * set (S5L8950X), accept bounded erased-cell disturb and normalize the page
+ * to FF, while still refusing genuinely programmed or torn data that reports
+ * status 0x49.
  * Caller holds b->lock.
  */
 static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row)
 {
 	unsigned int i, ff = 0, zero = 0;
+	bool bounded;
 
 	if (!fmi->clean_by_status)
 		return false;
-	if (fmi->clean_logged < 8) {
-		fmi->clean_logged++;
+	bounded = h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, b->page,
+						H2FMI_CLEAN_MAX_NON_FF_BYTES,
+						H2FMI_CLEAN_MAX_ZERO_BITS);
+	if (!bounded || fmi->clean_logged < 8) {
 		for (i = 0; i < H2FMI_PAGE_RAW; i++) {
 			ff += b->page[i] == 0xff;
 			zero += !b->page[i];
 		}
+		if (!bounded) {
+			dev_err(fmi->dev,
+				"row %08x status 49 rejected: %u FF, %u 00 of %u bytes, data %16ph meta %16ph\n",
+				row, ff, zero, H2FMI_PAGE_RAW, b->page,
+				b->page + H2FMI_CHUNK_LO);
+			return false;
+		}
+		fmi->clean_logged++;
 		dev_info(fmi->dev,
-			 "row %08x status 49 with data: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
+			 "row %08x status 49 with bounded disturb: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
 			 row, ff, zero, H2FMI_PAGE_RAW, b->page, b->page + H2FMI_CHUNK_LO,
 			 fmi->clean_logged);
 	}
@@ -1378,7 +1397,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	for (page = 0; !ret && page < b->geometry.pages; page++) {
 		ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row + page, 4,
 					     b->page, H2FMI_PAGE_RAW, &status);
-		if (!ret && !h2fmi_raw_page_erased(status, b->page)) {
+		if (!ret && !h2fmi_page_erased(fmi, status, b->page)) {
 			dev_err(fmi->dev, "PPN erase readback row %08x: status %02x\n",
 				row + page, status);
 			ret = -EIO;
