@@ -135,7 +135,8 @@ static int read_record(struct n42_capture *s)
 	    ppn->buses != N42_BUSES || ppn->caus != N42_CAUS ||
 	    ppn->blocks != N42_BLOCKS || ppn->pages != N42_NORMAL_PAGES ||
 	    !ppn->ops || !ppn->ops->read_page ||
-	    ppn->ops->program_page || ppn->ops->erase_block) {
+	    (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) && ppn->ops->program_page) ||
+	    ppn->ops->erase_block) {
 		ret = -ENODEV;
 	} else {
 		r->status = 0;

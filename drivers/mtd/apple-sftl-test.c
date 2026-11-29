@@ -14,6 +14,7 @@
 #include "apple-sftl-reclaim.h"
 #include "apple-sftl-test-fixture.h"
 #include "apple-sftl-vfl.h"
+#include "apple-n42-write-pattern.h"
 
 #define TEST_LOGICAL_PAGES 15625016U
 #define TEST_STRIDE 8192U
@@ -4154,6 +4155,171 @@ static void sftl_test_n42_writer_append_and_gc(struct kunit *test)
 	apple_sftl_free(cold);
 }
 
+/*
+ * Step-1 fenced single-chunk write test coverage:
+ *   - Default empty fence [0, 0) refuses every LBA with -EPERM.
+ *   - Armed chunk-950 fence [3891200, 3895296) refuses every LBA outside
+ *     (including 0, start-1, end, and boundary-spanning writes) with -EPERM.
+ *   - Program-only provider (erase_block == NULL) writes 16 deterministic
+ *     pattern pages inside the fence, flushes, disarms back to empty (-EPERM),
+ *     reads back byte-for-byte, and cold-reloads with zero torn records.
+ */
+static void sftl_test_n42_write_fence_and_pattern(struct kunit *test)
+{
+	struct n42_wfix *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct apple_sftl_context_record *ctx;
+	struct apple_sftl *sftl = NULL, *cold = NULL;
+	struct apple_sftl_info info;
+	struct apple_sftl_inspect *insp;
+	u8 *batch, *rbuf;
+	u32 i, j, got_crc = 0, want_crc = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	ctx = kvzalloc(56 * sizeof(*ctx), GFP_KERNEL);
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	batch = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	rbuf = kunit_kmalloc(test, N42_WRITE_TEST_PAGE_BYTES, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, insp);
+	KUNIT_ASSERT_NOT_NULL(test, batch);
+	KUNIT_ASSERT_NOT_NULL(test, rbuf);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, n42w_kvfree, ctx), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, n42w_kvfree, insp), 0);
+	for (i = 0; i < N42W_SLOTS; i++) {
+		for (j = 0; j < 4; j++) {
+			w->pages[i][j] = kvzalloc(T16_PAGES * sizeof(*w->pages[i][j]), GFP_KERNEL);
+			KUNIT_ASSERT_NOT_NULL(test, w->pages[i][j]);
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, n42w_kvfree,
+									w->pages[i][j]), 0);
+		}
+	}
+
+	w->base.blocks = N42_BLOCKS;
+	w->base.subblocks = N42_SUBBLOCKS;
+	w->base.vfl_block = N42_BLOCKS - 1;
+	w->base.ops.read_page = n42w_read;
+	w->base.ops.program_page = n42w_program;
+	w->base.ops.erase_block = NULL; /* Step-1: program-only, no erase! */
+	w->base.provider = (struct apple_ppn) {
+		.ops = &w->base.ops, .priv = w, .buses = 2, .caus = 2,
+		.blocks = N42_BLOCKS, .pages = T16_PAGES,
+	};
+
+	apple_sftl_test_native_prefix_for(ctx, N42_SUBBLOCKS);
+	put_unaligned_le32(1, ctx[0].data);
+	put_unaligned_le32(N42W_CTX_OLD, ctx[0].data + 4);
+	for (i = 0; i < N42_SUBBLOCKS; i++) {
+		u8 *e = ctx[8 + i / 512].data + (i % 512) * 8;
+
+		e[0] = i == 0 ? 8 : i == N42W_CTX_OLD ? 7 : i == N42W_APPEND ? 1 : 9;
+	}
+	for (i = 0; i < 24; i++)
+		apple_sftl_context_meta(ctx[i].meta, ctx[i].meta[1], 10000 + i,
+					get_unaligned_le16(ctx[i].meta + 8),
+					get_unaligned_le16(ctx[i].meta + 10));
+	for (i = 24; i < 56; i++) {
+		memset(ctx[i].data, 0xff, 4096);
+		apple_sftl_context_meta(ctx[i].meta, 4, 10000 + i, 0, 0);
+	}
+	put_unaligned_le32(0, ctx[24].data);
+	put_unaligned_le32(0xfffffff0, ctx[24].data + 4);
+	put_unaligned_le32(T16_UNMAPPED, ctx[24].data + 8);
+	put_unaligned_le32(T16_LPAGES, ctx[24].data + 12);
+	for (i = 0; i < 56; i += 4) {
+		struct n42_wpage *p = &w->pages[N42W_CTX_OLD - 2][(i / 4) % 4][(i / 4) / 4];
+
+		for (j = 0; j < 4; j++) {
+			memcpy(p->data + j * 4096, ctx[i + j].data, 4096);
+			memcpy(p->oob + j * 16, ctx[i + j].meta, 16);
+		}
+		p->written = true;
+	}
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&w->base.provider, &sftl), 0);
+	apple_sftl_test_enable_writer(sftl);
+
+	/* Empty fence (default under CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST): -EPERM everywhere. */
+	apple_sftl_set_write_fence(sftl, 0, 0);
+	memset(batch, 0x55, APPLE_PPN_PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 0, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 4095, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_WRITE_TEST_LBA_START, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_WRITE_TEST_LBA_END - 1, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, w->programs, 0U);
+
+	/* Arm chunk-950 fence [3891200, 3895296): outside & spanning writes MUST return -EPERM. */
+	apple_sftl_set_write_fence(sftl, N42_WRITE_TEST_LBA_START, N42_WRITE_TEST_LBA_END);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 0, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_WRITE_TEST_LBA_START - 1, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_WRITE_TEST_LBA_START - 2, batch, 4), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_WRITE_TEST_LBA_END, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_WRITE_TEST_LBA_END - 2, batch, 4), -EPERM);
+	KUNIT_EXPECT_EQ(test, w->programs, 0U);
+
+	/* Write 16 deterministic pages (4 physical pages) into the fenced range. */
+	for (i = 0; i < N42_WRITE_TEST_DEFAULT_COUNT; i += 4) {
+		for (j = 0; j < 4; j++)
+			n42_write_pattern_fill(batch + j * N42_WRITE_TEST_PAGE_BYTES,
+					       N42_WRITE_TEST_LBA_START + i + j,
+					       N42_WRITE_TEST_DEFAULT_SEED, i + j);
+		KUNIT_ASSERT_EQ(test,
+				apple_sftl_write(sftl, N42_WRITE_TEST_LBA_START + i, batch, 4), 0);
+	}
+	KUNIT_ASSERT_EQ(test, apple_sftl_flush(sftl), 0);
+	KUNIT_EXPECT_EQ(test, w->programs, 4U);
+	KUNIT_EXPECT_EQ(test, w->erases, 0U);
+	KUNIT_EXPECT_FALSE(test, w->fenced);
+
+	/* Disarm back to empty fence: writes inside chunk 950 are refused again. */
+	apple_sftl_set_write_fence(sftl, 0, 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_WRITE_TEST_LBA_START, batch, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, w->programs, 4U);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_inspect(sftl, 0, insp, NULL), 0);
+	KUNIT_EXPECT_EQ(test, insp->append_block, N42W_APPEND);
+	KUNIT_EXPECT_EQ(test, insp->append_position, N42_WRITE_TEST_DEFAULT_COUNT);
+	KUNIT_EXPECT_EQ(test, insp->nr_torn, 0U);
+	KUNIT_EXPECT_FALSE(test, insp->vfl_degraded);
+	KUNIT_EXPECT_FALSE(test, insp->context_degraded);
+
+	/* Verify in-session readback of all 16 pages. */
+	for (i = 0; i < N42_WRITE_TEST_DEFAULT_COUNT; i++) {
+		u32 lba = N42_WRITE_TEST_LBA_START + i;
+
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, lba, rbuf), 0);
+		KUNIT_EXPECT_TRUE(test,
+				  n42_write_pattern_check(rbuf, lba, N42_WRITE_TEST_DEFAULT_SEED,
+							  i, &got_crc, &want_crc));
+		KUNIT_EXPECT_EQ(test, got_crc, want_crc);
+	}
+	apple_sftl_free(sftl);
+
+	/* Cold reload (simulating next Linux boot) and verify all 16 pages + zero torn records. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&w->base.provider, &cold), 0);
+	apple_sftl_get_info(cold, &info);
+	KUNIT_ASSERT_EQ(test, apple_sftl_inspect(cold, 0, insp, NULL), 0);
+	KUNIT_EXPECT_EQ(test, info.sequence, 10055ULL + N42_WRITE_TEST_DEFAULT_COUNT);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.sequence);
+	KUNIT_EXPECT_EQ(test, insp->nr_torn, 0U);
+	KUNIT_EXPECT_FALSE(test, insp->vfl_degraded);
+	KUNIT_EXPECT_FALSE(test, insp->context_degraded);
+	for (i = 0; i < N42_WRITE_TEST_DEFAULT_COUNT; i++) {
+		u32 lba = N42_WRITE_TEST_LBA_START + i;
+
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(cold, lba, rbuf), 0);
+		KUNIT_EXPECT_TRUE(test,
+				  n42_write_pattern_check(rbuf, lba, N42_WRITE_TEST_DEFAULT_SEED,
+							  i, &got_crc, &want_crc));
+	}
+	/* Also confirm a flipped byte is caught by the pattern verifier. */
+	rbuf[100] ^= 0x01;
+	KUNIT_EXPECT_FALSE(test,
+			   n42_write_pattern_check(rbuf, N42_WRITE_TEST_LBA_START + 15,
+						   N42_WRITE_TEST_DEFAULT_SEED, 15,
+						   &got_crc, &want_crc));
+	apple_sftl_free(cold);
+}
+
 static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_rotate_mounted),
 	KUNIT_CASE(sftl_test_vfl_rotation_cuts),
@@ -4220,6 +4386,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	KUNIT_CASE(sftl_test_n42_vfl_single_bank_healthy),
 	KUNIT_CASE(sftl_test_n42_writer_append_and_gc),
+	KUNIT_CASE(sftl_test_n42_write_fence_and_pattern),
 	{}
 };
 
