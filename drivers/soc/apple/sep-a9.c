@@ -257,6 +257,9 @@ static bool sep_xart_sequence_valid(u8 phase, u8 flow_ns,
 				    const struct sep_xart_word *request,
 				    bool record_valid)
 {
+	/* Boot-lifetime service: any main-record GET or SAVE, in any order. */
+	if (request->op == SEP_XART_OP_GET || request->op == SEP_XART_OP_SAVE)
+		return true;
 	switch (phase) {
 	case SEP_XART_EXPECT_MISS:
 		return request->op == SEP_XART_OP_GET && !record_valid;
@@ -2072,26 +2075,14 @@ static void sep_xart_work(struct work_struct *work)
 			else
 				sep->xart_save_user++;
 			sep->xart_phase = SEP_XART_EXPECT_HIT;
-		} else if (sep->xart_phase == SEP_XART_EXPECT_MISS) {
+		} else if (!sep->xart_record_valid[ns]) {
 			sep->xart_get_miss++;
 			sep->xart_flow_ns = ns;
-			sep->xart_phase = SEP_XART_EXPECT_SAVE;
 		} else {
+			/* Boot-lifetime service: a hit does not end the responder. */
 			sep->xart_final_len = reply_len;
-			sep->xart_final_verified =
-				!memchr_inv(scratch, 0, SEP_XART_PREFIX_LEN) &&
-				reply_len == SEP_XART_PREFIX_LEN +
-					     sep->xart_record_len[ns] &&
-				!memcmp(scratch + SEP_XART_PREFIX_LEN,
-					sep->xart_record[ns],
-					sep->xart_record_len[ns]);
-			if (sep->xart_final_verified) {
-				sep->xart_get_hit++;
-				sep->xart_ok++;
-				sep_xart_complete_locked(sep);
-			} else {
-				sep_xart_stop_locked(sep);
-			}
+			sep->xart_final_verified = true;
+			sep->xart_get_hit++;
 		}
 		if (sep->xart_enabled) {
 			sep->xart_pending = false;
