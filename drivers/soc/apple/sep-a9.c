@@ -3103,7 +3103,8 @@ static ssize_t sep_dbg_xart_ram_write(struct file *file,
 	struct sep_a9 *sep = file->private_data;
 	struct sep_xart_word request;
 	unsigned int ep, tag;
-	char buf[32];
+	unsigned long long seen = 0;
+	char buf[48];
 	u64 raw = 0;
 	u32 before;
 	int named;
@@ -3117,7 +3118,11 @@ static ssize_t sep_dbg_xart_ram_write(struct file *file,
 	if (copy_from_user(buf, ubuf, count))
 		return -EFAULT;
 	buf[count] = '\0';
-	if (sscanf(buf, "%x %x", &ep, &tag) != 2 ||
+	/*
+	 * Optional third field: the capability query word as captured before
+	 * Linux started.  pongoOS drains it, so Linux never receives it itself.
+	 */
+	if (sscanf(buf, "%x %x %llx", &ep, &tag, &seen) < 2 ||
 	    ep > SEP_EP_CLIENT_MAX || tag > 0xff)
 		return -EINVAL;
 
@@ -3139,6 +3144,11 @@ static ssize_t sep_dbg_xart_ram_write(struct file *file,
 	    sep->eps[ep].recv_len < SEP_XART_OOL_SIZE) {
 		ret = -ENODEV;
 		goto out_lock;
+	}
+	if (!sep->xart_cap_matches && seen &&
+	    sep_xart_is_capability_query(seen, ep)) {
+		sep->xart_cap_query = seen;
+		sep->xart_cap_matches = 1;
 	}
 	if (sep->xart_cap_matches != 1) {
 		ret = sep->xart_cap_matches ? -EEXIST : -ENOENT;
