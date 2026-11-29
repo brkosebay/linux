@@ -255,6 +255,21 @@ config MTD_APPLE_SFTL_N42_WRITE_TEST
 
 	  Leave disabled in all normal builds.
 
+config MTD_APPLE_SFTL_N42_CLOSE_TEST
+	bool "Fenced iPhone 5 (N42) rung-2 superblock close (BTOC) write test"
+	depends on MTD_APPLE_SFTL_N42_WRITE_TEST
+	default n
+	help
+	  Enable the Phase-3 Rung-2 write test: /sys/kernel/debug/n42_sftl/close_test
+	  writes the deterministic pattern into LwVM chunk 950 (hard LBA
+	  fence, program only, no erase, no checkpoint) until the writer
+	  closes the freshly claimed superblock with its native 12H321 BTOC,
+	  and stops there. /sys/kernel/debug/n42_sftl/cold_verify loads a
+	  second, read-only SFTL instance from flash and checks every page
+	  plus the BTOC bytes.
+
+	  Leave disabled in all normal builds.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL

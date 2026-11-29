@@ -51,6 +51,9 @@
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST)
 #include "apple-n42-write-pattern.h"
 #endif
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CLOSE_TEST)
+#include "apple-n42-close-test.h"
+#endif
 
 #define N42_BUSES		2U
 #define N42_CAUS		2U
@@ -2268,6 +2271,341 @@ static const struct file_operations verify_test_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CLOSE_TEST)
+/*
+ * Rung 2: fill chunk 950 until the freshly claimed superblock closes with
+ * its native BTOC, then stop. close_block / close_written / close_base keep
+ * the last result (settable for a later boot's cold_verify).
+ */
+#define N42_CT_WRITE_SECS	60U
+
+static u32 close_block = U32_MAX;
+static u32 close_written;
+static u64 close_base;
+
+struct n42_ct_ctx {
+	struct n42_wt_ctx wt;
+	struct n42_close_result r;
+	unsigned long deadline;
+};
+
+static bool n42_ct_stop(void *priv)
+{
+	struct n42_ct_ctx *c = priv;
+
+	return time_after(jiffies, c->deadline);
+}
+
+static int n42_ct_run_op(struct apple_sftl *ftl, void *priv)
+{
+	struct n42_ct_ctx *c = priv;
+	struct n42_wt_ctx *w = &c->wt;
+	struct apple_sftl_info before, after;
+	struct apple_sftl_inspect *insp;
+	u8 *batch = NULL, *rbuf = NULL;
+	unsigned long t0, t1, t2;
+	u32 matched = 0, bad = U32_MAX;
+	int ret, f0, fb, fa;
+
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	batch = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	rbuf = kmalloc(N42_WRITE_TEST_PAGE_BYTES, GFP_KERNEL);
+	if (!insp || !batch || !rbuf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	apple_sftl_get_info(ftl, &before);
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		goto out;
+	n42_wt_log(w, "before: ckpt=%llu seq=%llu jseq=%llu runs=%u vfl_deg=%d ctx_deg=%d torn=%u eq=%u append_block=%d\n",
+		   before.checkpoint_sequence, before.sequence, before.journal_sequence,
+		   before.nr_runs, insp->vfl_degraded, insp->context_degraded,
+		   insp->nr_torn, insp->nr_equal, (int)insp->append_block);
+	if (before.read_only || insp->vfl_degraded || insp->context_degraded ||
+	    before.sequence != before.journal_sequence || insp->nr_torn ||
+	    insp->append_block != U32_MAX) {
+		n42_wt_log(w, "pre-check: REFUSED (ro=%d vfl_deg=%d ctx_deg=%d seq_match=%d torn=%u append_block=%d)\n",
+			   before.read_only, insp->vfl_degraded, insp->context_degraded,
+			   before.sequence == before.journal_sequence, insp->nr_torn,
+			   (int)insp->append_block);
+		ret = -EROFS;
+		goto out;
+	}
+	ret = n42_wt_check_lwvm_chunk_free(ftl, (u64)before.disk_pages * N42_WRITE_TEST_PAGE_BYTES,
+					   N42_WRITE_TEST_CHUNK, w);
+	if (ret)
+		goto out;
+
+	apple_sftl_set_write_fence(ftl, w->fence_start, w->fence_end);
+	memset(batch, 0, N42_WRITE_TEST_PAGE_BYTES);
+	f0 = apple_sftl_write(ftl, 0, batch, 1);
+	fb = apple_sftl_write(ftl, w->fence_start - 1U, batch, 1);
+	fa = apple_sftl_write(ftl, w->fence_end, batch, 1);
+	n42_wt_log(w, "fence_self_check: lba0=%d before=%d after=%d (expect all -1/-EPERM)\n",
+		   f0, fb, fa);
+	if (f0 != -EPERM || fb != -EPERM || fa != -EPERM) {
+		ret = -EIO;
+		goto disarm;
+	}
+	t0 = jiffies;
+	c->deadline = t0 + N42_CT_WRITE_SECS * HZ;
+	ret = n42_close_fill(ftl, insp, batch, w->fence_start, w->fence_end, w->seed,
+			     n42_ct_stop, c, &c->r);
+	t1 = jiffies;
+	n42_wt_log(w, "fill: ret=%d block=%u lanes=0x%x slots=%u written=%u writes=%u nb=%u closed=%d timed_out=%d fail_lba=%d fail_err=%d seq=%llu->%llu ms=%u\n",
+		   ret, c->r.block, c->r.lanes, c->r.slots, c->r.written, c->r.writes,
+		   c->r.nb, c->r.closed, c->r.timed_out, (int)c->r.fail_lba, c->r.fail_err,
+		   c->r.seq_before, c->r.seq_after, jiffies_to_msecs(t1 - t0));
+disarm:
+	apple_sftl_set_write_fence(ftl, 0, 0);
+	/* Whatever happened, later verifies cover what was written. */
+	close_block = c->r.closed ? c->r.block : U32_MAX;
+	close_written = c->r.written;
+	close_base = c->r.seq_before + 1;
+	write_count = c->r.written;
+	verify_lba_start = w->fence_start;
+	if (ret) {
+		if (c->r.timed_out)
+			n42_wt_log(w, "RESULT: INCOMPLETE (deadline %us hit after %u pages; block %u left open, step-1 state)\n",
+				   N42_CT_WRITE_SECS, c->r.written, c->r.block);
+		goto out;
+	}
+	ret = apple_sftl_flush(ftl);
+	if (ret) {
+		n42_wt_log(w, "flush failed: %d\n", ret);
+		goto out;
+	}
+	ret = n42_close_verify(ftl, rbuf, w->fence_start, c->r.written, w->seed, &matched, &bad);
+	t2 = jiffies;
+	n42_wt_log(w, "readback: matched=%u/%u first_bad=%d ms=%u\n",
+		   matched, c->r.written, (int)bad, jiffies_to_msecs(t2 - t1));
+	if (ret)
+		goto out;
+	apple_sftl_get_info(ftl, &after);
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		goto out;
+	n42_wt_log(w, "after: ckpt=%llu seq=%llu jseq=%llu runs=%u append_block=%d torn=%u\n",
+		   after.checkpoint_sequence, after.sequence, after.journal_sequence,
+		   after.nr_runs, (int)insp->append_block, insp->nr_torn);
+	if (insp->append_block != U32_MAX || after.sequence != c->r.seq_after) {
+		ret = -EIO;
+		goto out;
+	}
+	n42_wt_log(w, "RESULT: PASS (close block=%u written=%u nb=%u base=%llu; fence disarmed)\n",
+		   c->r.block, c->r.written, c->r.nb, c->r.seq_before + 1);
+out:
+	kfree(rbuf);
+	kfree(batch);
+	kvfree(insp);
+	return ret;
+}
+
+static ssize_t close_test_write(struct file *file, const char __user *in,
+				size_t count, loff_t *pos)
+{
+	struct n42_ct_ctx *c;
+	char cmd[16];
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, in, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	strim(cmd);
+	if (strcmp(cmd, "run"))
+		return -EINVAL;
+	c = kvzalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+
+	mutex_lock(&n42_wt_lock);
+	c->wt.fence_start = write_fence_start;
+	c->wt.fence_end = write_fence_end;
+	c->wt.seed = write_seed;
+	c->wt.report = kvzalloc(N42_WT_REPORT_SIZE, GFP_KERNEL);
+	if (!c->wt.report) {
+		mutex_unlock(&n42_wt_lock);
+		kvfree(c);
+		return -ENOMEM;
+	}
+	c->wt.report_cap = N42_WT_REPORT_SIZE;
+	n42_wt_log(&c->wt, "close_test: chunk=%u fence=[%u,%u) seed=%#010x\n",
+		   N42_WRITE_TEST_CHUNK, c->wt.fence_start, c->wt.fence_end, c->wt.seed);
+	if (c->wt.fence_start >= c->wt.fence_end ||
+	    c->wt.fence_start < N42_WRITE_TEST_LBA_START ||
+	    c->wt.fence_end > N42_WRITE_TEST_LBA_END) {
+		n42_wt_log(&c->wt, "RESULT: REFUSED (-EPERM: fence [%u,%u) empty or outside chunk %u [%u,%u))\n",
+			   c->wt.fence_start, c->wt.fence_end, N42_WRITE_TEST_CHUNK,
+			   N42_WRITE_TEST_LBA_START, N42_WRITE_TEST_LBA_END);
+		ret = -EPERM;
+		goto store;
+	}
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = apple_sftl_block_exec(audit_child, n42_ct_run_op, c);
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+
+	mutex_lock(&audit_cache_lock);
+	kvfree(audit_cache);
+	audit_cache = NULL;
+	mutex_unlock(&audit_cache_lock);
+	if (ret && !c->r.timed_out)
+		n42_wt_log(&c->wt, "RESULT: FAIL (%d)\n", ret);
+store:
+	kvfree(n42_wt_report);
+	n42_wt_report = c->wt.report;
+	n42_wt_report_len = c->wt.report_len;
+	pr_info("n42_sftl close_test: %s (rc=%d)\n", ret ? "FAIL" : "PASS", ret);
+	mutex_unlock(&n42_wt_lock);
+	kvfree(c);
+	return ret ? ret : (ssize_t)count;
+}
+
+static const struct file_operations close_test_fops = {
+	.owner = THIS_MODULE,
+	.read = write_test_read,
+	.write = close_test_write,
+	.llseek = default_llseek,
+};
+
+static int n42_cv_live_info(struct apple_sftl *ftl, void *priv)
+{
+	apple_sftl_get_info(ftl, priv);
+	return 0;
+}
+
+/*
+ * Load a second, read-only SFTL instance straight from flash (as the next
+ * boot would) and check every written page plus the BTOC bytes of
+ * close_block. Compares its sequences with the live instance's.
+ */
+static int cold_verify_show(struct seq_file *m, void *unused)
+{
+	struct n42_wt_ctx w = {};
+	struct apple_ppn reader;
+	struct apple_ppn_ops ro_ops;
+	struct apple_sftl *cold = NULL;
+	struct apple_sftl_info ci, li;
+	struct apple_sftl_inspect *insp;
+	struct n42_btoc_info bi = {};
+	u8 *data, *rbuf;
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	u32 matched = 0, bad = U32_MAX, count = write_count, start = verify_lba_start;
+	unsigned long t0;
+	bool btoc_ok = false, btoc_checked = false;
+	int ret;
+
+	if (!count || start >= N42_DISK_PAGES || count > N42_DISK_PAGES - start)
+		return -EINVAL;
+	w.report = kvzalloc(N42_WT_REPORT_SIZE, GFP_KERNEL);
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	data = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	rbuf = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	if (!w.report || !insp || !data || !rbuf) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	w.report_cap = N42_WT_REPORT_SIZE;
+	n42_wt_log(&w, "cold_verify: start_lba=%u count=%u seed=%#010x close_block=%d close_written=%u close_base=%llu\n",
+		   start, count, write_seed, (int)close_block, close_written, close_base);
+
+	t0 = jiffies;
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = build_ro_reader(&reader, &ro_ops, NULL);
+	if (!ret)
+		ret = apple_sftl_load(&reader, &cold);
+	if (ret) {
+		n42_wt_log(&w, "cold load failed (%d)\n", ret);
+		goto unlock;
+	}
+	apple_sftl_get_info(cold, &ci);
+	ret = apple_sftl_inspect(cold, 0, insp, NULL);
+	if (ret)
+		goto unlock;
+	n42_wt_log(&w, "cold: ckpt=%llu seq=%llu jseq=%llu runs=%u vfl_deg=%d ctx_deg=%d native=%d torn=%u eq=%u append_block=%d load_ms=%u\n",
+		   ci.checkpoint_sequence, ci.sequence, ci.journal_sequence, ci.nr_runs,
+		   insp->vfl_degraded, insp->context_degraded, insp->native_context,
+		   insp->nr_torn, insp->nr_equal, (int)insp->append_block,
+		   jiffies_to_msecs(jiffies - t0));
+	/* The live instance's sequences, through the block driver. */
+	ret = apple_sftl_block_exec(audit_child, n42_cv_live_info, &li);
+	if (ret) {
+		n42_wt_log(&w, "live info failed (%d)\n", ret);
+		goto unlock;
+	}
+	n42_wt_log(&w, "live: ckpt=%llu seq=%llu jseq=%llu match=%d\n",
+		   li.checkpoint_sequence, li.sequence, li.journal_sequence,
+		   li.sequence == ci.sequence && li.journal_sequence == ci.journal_sequence &&
+		   li.checkpoint_sequence == ci.checkpoint_sequence);
+
+	t0 = jiffies;
+	ret = n42_close_verify(cold, rbuf, start, count, write_seed, &matched, &bad);
+	n42_wt_log(&w, "cold pages: matched=%u/%u first_bad=%d ms=%u\n",
+		   matched, count, (int)bad, jiffies_to_msecs(jiffies - t0));
+
+	if (close_block != U32_MAX && close_block < N42_SUBBLOCKS && close_written) {
+		u16 lanes = insp->block_lanes[close_block];
+		u32 slots = hweight16(lanes) * N42_NORMAL_PAGES * 4;
+
+		btoc_checked = true;
+		if (slots > close_written) {
+			int bret = n42_close_check_btoc(&reader, lanes, N42_NORMAL_PAGES,
+							close_block, start, close_written,
+							slots - close_written, close_base,
+							data, oob, &bi);
+			btoc_ok = !bret;
+			n42_wt_log(&w, "btoc: block=%u lanes=0x%x ret=%d type=0x%02x flags=0x%02x nb=%u span=%u base=%llu runs=%u run_total=%u pages=%u role_in_ckpt=%u\n",
+				   close_block, lanes, bret, bi.type, bi.flags, bi.nb, bi.span,
+				   bi.base, bi.runs, bi.run_total, bi.pages,
+				   insp->roles[close_block]);
+		}
+	}
+	n42_wt_log(&w, "RESULT: %s (matched=%u/%u torn=%d vfl_deg=%d ctx_deg=%d seq_match=%d btoc=%s)\n",
+		   (!ret && matched == count && !insp->nr_torn && !insp->vfl_degraded &&
+		    !insp->context_degraded && li.sequence == ci.sequence &&
+		    (!btoc_checked || btoc_ok)) ? "PASS" : "FAIL",
+		   matched, count, insp->nr_torn, insp->vfl_degraded, insp->context_degraded,
+		   li.sequence == ci.sequence,
+		   !btoc_checked ? "skipped" : btoc_ok ? "ok" : "BAD");
+	ret = 0;
+unlock:
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+	apple_sftl_free(cold);
+	if (ret)
+		n42_wt_log(&w, "RESULT: FAIL (%d)\n", ret);
+	seq_write(m, w.report, w.report_len);
+free:
+	kfree(rbuf);
+	kfree(data);
+	kvfree(insp);
+	kvfree(w.report);
+	return 0;
+}
+
+static int cold_verify_open(struct inode *inode, struct file *file)
+{
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	return single_open(file, cold_verify_show, NULL);
+}
+
+static const struct file_operations cold_verify_fops = {
+	.owner = THIS_MODULE,
+	.open = cold_verify_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+#endif /* CONFIG_MTD_APPLE_SFTL_N42_CLOSE_TEST */
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST */
 
 static int __init n42_map_audit_init(void)
@@ -2311,6 +2649,13 @@ static int __init n42_map_audit_init(void)
 	debugfs_create_u32("verify_lba_start", 0600, audit_dir, &verify_lba_start);
 	debugfs_create_file("write_test", 0600, audit_dir, NULL, &write_test_fops);
 	debugfs_create_file("verify_test", 0400, audit_dir, NULL, &verify_test_fops);
+#endif
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CLOSE_TEST)
+	debugfs_create_u32("close_block", 0600, audit_dir, &close_block);
+	debugfs_create_u32("close_written", 0600, audit_dir, &close_written);
+	debugfs_create_u64("close_base", 0600, audit_dir, &close_base);
+	debugfs_create_file("close_test", 0600, audit_dir, NULL, &close_test_fops);
+	debugfs_create_file("cold_verify", 0400, audit_dir, NULL, &cold_verify_fops);
 #endif
 	return 0;
 }
