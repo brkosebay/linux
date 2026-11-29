@@ -16,6 +16,7 @@
 / {
 	aliases {
 		bluetooth0 = &bluetooth;
+		touchscreen0 = &touchscreen;
 		wifi0 = &wifi;
 	};
 
@@ -302,11 +303,24 @@
 		#size-cells = <0>;
 		status = "okay";
 
-		touch@0 {
+		/*
+		 * The kernel boots it, as iOS 8.4.1's AppleMultitouchN1SPI does:
+		 * firmware-name is C1F57,1's Constructed Firmware out of
+		 * N42.mtprops (scripts/a6/n42-touch-fw.py), the calibration comes
+		 * from m1n1 (ADT multi-touch-calibration / prox-calibration, via
+		 * the touchscreen0 alias), and the clock values are the live
+		 * "AppleMultitouchSPI - C1,N41" personality's: fll-mval 6099,
+		 * ref-clk-div-val 2, clk32-clock-enable-val 1.
+		 */
+		touchscreen: touch@0 {
 			compatible = "apple,z2-multitouch";
 			reg = <0>;
 			spi-max-frequency = <5000000>;
 			generation = <1>;
+			firmware-name = "apple/z2-n42.bin";
+			apple,fll-mval = <0x17d3>;
+			apple,ref-clk-div-val = <2>;
+			apple,clk32-clock-enable-val = <1>;
 			hv-supply = <&touch_ana>;
 			core-supply = <&touch_ldo>;
 			reset-gpios = <&gpio 231 0>;
