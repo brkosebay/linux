@@ -1,0 +1,1849 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Read-only SFTL/VFL state audit and targeted PPNS capture for the iPhone 5
+ * (N42, S5L8950X, 16 GB SanDisk PPN 1.5.5, iOS 8.4.1 / 12H321).
+ *
+ * Ported and extended from OrchardLinux's P105 map-audit module
+ * (kernel/modules/p105/map-audit/p105_map_audit.c, Shayne Legault).
+ *
+ * Exposes read-only debugfs files under /sys/kernel/debug/n42_sftl/:
+ *   - audit:          full text report of VFL bootstrap/tables, SFTL context,
+ *                     statistics TLVs, 1046-block roles/flags/wear/reads/user_seq,
+ *                     normal+SLC survey of non-data/free blocks, special LBAs,
+ *                     13G36 planner comparison, and journal/summary inventory.
+ *   - vfl.ppns:       raw PPNS v1 SLC records for the VFL bootstrap banks.
+ *   - context.ppns:   raw PPNS v1 records for all SFTL context superblocks.
+ *   - summaries.ppns: raw PPNS v1 records (head + last data + BTOC pages) for
+ *                     a curated set of filled closed superblocks.
+ *   - journal.ppns:   raw PPNS v1 records for all post-checkpoint journal
+ *                     blocks (including DELETE token pages) plus LwVM/hidden
+ *                     LBA pages, windowed by journal_skip / journal_limit.
+ *
+ * Strictly read-only: every media read passes through a local apple_ppn copy
+ * whose ops table has only read_page populated (program_page and erase_block
+ * are NULL), and the bound H2FMI provider is required to expose neither.
+ */
+#include <linux/bitops.h>
+#include <linux/capability.h>
+#include <linux/completion.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/module.h>
+#include <linux/mtd/apple-ppn.h>
+#include <linux/mtd/apple-ppn-access.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/sched.h>
+#include <linux/seq_file.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+
+#include "apple-sftl.h"
+#include "apple-sftl-account.h"
+#include "apple-sftl-reclaim.h"
+#include "apple-sftl-vfl.h"
+
+#define N42_BUSES		2U
+#define N42_CAUS		2U
+#define N42_LANES		4U
+#define N42_BLOCKS		1056U
+#define N42_SUBBLOCKS		1046U
+#define N42_NORMAL_PAGES	256U
+#define N42_SLC_PAGES		128U
+#define N42_STRIDE		4096U
+#define N42_LPAGES		3906266U
+#define N42_DISK_PAGES		3906250U
+#define N42_VFL_GROUPS		2U
+#define N42_VFL_COPIES		4U
+#define N42_MAX_SUMMARY_PICKS	12U
+#define N42_MAX_STATS_TLVS	128U
+#define N42_MAX_PPNS_REQS	8192U
+#define N42_SFTL_TRIM		0xffff0001U
+
+enum n42_stream_kind {
+	N42_STREAM_VFL,
+	N42_STREAM_CONTEXT,
+	N42_STREAM_SUMMARIES,
+	N42_STREAM_JOURNAL,
+};
+
+static struct device *audit_parent, *audit_child;
+static struct dentry *audit_dir;
+static DEFINE_MUTEX(audit_cache_lock);
+static struct n42_audit_data *audit_cache;
+static u32 journal_skip;
+static u32 journal_limit;
+
+struct ppns_record {
+	u8 magic[4];
+	u8 version, bus, cau, status;
+	__le32 row, length;
+	u8 raw[APPLE_PPN_PAGE_SIZE + APPLE_PPN_OOB_SIZE];
+};
+
+struct n42_page_req {
+	u16 block;
+	u16 page;
+	u8 bus;
+	u8 cau;
+	u8 slc;
+	u8 pad;
+};
+
+struct n42_vfl_slot_info {
+	u8 copies;
+	u8 match;
+	u8 tag;
+	u8 meta2;
+	u32 age;
+};
+
+struct n42_ctx_block_info {
+	u32 block;
+	u8 role;
+	u16 lanes;
+	u32 pages;
+	u32 opaque;
+	u32 map;
+	u32 used_map;
+	u32 empty_map;
+	u32 tree_runs;
+	u32 sentinel;
+	u8 empty_head[16];
+	u32 empty_tail_ff;
+	u32 empty_tail_00;
+	u64 first_seq;
+	u64 last_seq;
+};
+
+struct n42_sb_audit {
+	u8 role;
+	u8 flags;
+	u16 saved;
+	u16 reserved;
+	u16 wear;
+	u16 mapped;
+	u16 lanes;
+	u32 read_count;
+	u32 user[4];
+	u8 head_status;
+	u8 tail_status;
+	bool head_blank;
+	bool tail_blank;
+	u8 head_meta[APPLE_SFTL_META];
+	u8 tail_meta[APPLE_SFTL_META];
+	bool surveyed;
+	u8 survey_lane;
+	u8 survey_status[2];
+	bool survey_nonblank[2];
+	u8 survey_meta[2][8];
+};
+
+struct n42_special_lba {
+	u32 lba;
+	u32 provider;
+	u16 block;
+	u16 offset;
+	u8 status;
+	bool mapped;
+	u8 meta[APPLE_SFTL_META];
+};
+
+struct n42_summary_pick {
+	u32 block;
+	const char *reason;
+	u16 lanes;
+	u16 nb;
+	u8 flags;
+	u32 span;
+	u32 capacity;
+};
+
+struct n42_journal_entry {
+	u32 block;
+	u8 role;
+	bool closed;
+	u16 lanes;
+	u64 head_seq;
+	u16 tail_nb;
+	u32 tail_span;
+	u32 est_pages;
+};
+
+struct n42_audit_data {
+	struct apple_sftl_inspect info;
+	u64 checkpoint_sequence;
+	u64 journal_sequence;
+	u64 sequence;
+	u32 nr_runs;
+	u32 nr_opaque;
+	bool drain_ok;
+
+	/* VFL details */
+	struct n42_vfl_slot_info vfl_slots[N42_VFL_GROUPS][N42_SLC_PAGES];
+	u32 vfl_header_words[4];
+	u16 vfl_u16_10, vfl_u16_12, vfl_u16_14;
+	u32 vfl_header_tail_nonzero;
+	u8 vfl_refs_raw[N42_LANES][32];
+	u16 vfl_tables[N42_LANES][N42_BLOCKS];
+	u32 vfl_table_tail_nonff[N42_LANES];
+	bool vfl_tables_valid;
+
+	/* Context opaque prefix (24 records on 16 GB) */
+	u8 opaque_meta[32][APPLE_SFTL_META];
+	u32 base_names;
+	u32 base_blocks[16];
+	u32 base_tail_word;
+	u32 base_extra_nonzero;
+	u8 stats_page[APPLE_SFTL_CHUNK];
+	u32 stats_tail_word;
+	u32 stats_r5_r7_nonzero;
+	struct n42_ctx_block_info ctx_blocks[16];
+	u32 nr_ctx_blocks;
+
+	/* 13G36 allocation planner comparison */
+	struct apple_sftl_allocation plan_13g36;
+	int plan_13g36_ret;
+	u32 plan_clean_count;
+	u32 plan_dirty_count;
+
+	/* All 1046 superblocks */
+	struct n42_sb_audit sb[N42_SUBBLOCKS];
+
+	/* Special LBAs: 0, 4095, and 3906250..3906265 */
+	struct n42_special_lba special[18];
+
+	/* Curated summary picks and journal inventory */
+	struct n42_summary_pick picks[N42_MAX_SUMMARY_PICKS];
+	u32 nr_picks;
+	struct n42_journal_entry journal[64];
+	u32 nr_journal;
+	u32 total_vfl_pages;
+	u32 total_ctx_pages;
+	u32 total_summary_pages;
+	u32 total_journal_pages;
+};
+
+struct n42_ppns_stream {
+	struct mutex lock;
+	struct n42_page_req *reqs;
+	u32 count;
+	u32 next;
+	size_t record_bytes;
+	loff_t offset;
+	int error;
+	struct ppns_record record;
+	u8 data[APPLE_PPN_PAGE_SIZE];
+	u8 oob[APPLE_PPN_OOB_SIZE];
+};
+
+static int match_controller(struct device *dev, const void *ignored)
+{
+	return of_device_is_compatible(dev->of_node, "apple,s5l8950x-fmi");
+}
+
+static int match_child(struct device *dev, const void *parent)
+{
+	return dev->parent == parent &&
+	       !strcmp(to_platform_device(dev)->name, "apple-sftl");
+}
+
+static bool is_erased(const u8 *buf, size_t len)
+{
+	return !memchr_inv(buf, 0xff, len);
+}
+
+static u64 meta_seq(const u8 *meta)
+{
+	return get_unaligned_le64(meta) >> 16;
+}
+
+static int n42_translate_pos(u16 lanes_mask, u32 pos, u8 *bus, u8 *cau, u16 *page)
+{
+	unsigned int count = hweight16(lanes_mask);
+	unsigned int wanted, lane;
+
+	if (!count || pos / count >= N42_NORMAL_PAGES)
+		return -ERANGE;
+	*page = pos / count;
+	wanted = pos % count;
+	for (lane = 0; lane < N42_LANES; lane++) {
+		if (!(lanes_mask & BIT(lane)))
+			continue;
+		if (!wanted--) {
+			*bus = lane & 1;
+			*cau = lane >> 1;
+			return 0;
+		}
+	}
+	return -ERANGE;
+}
+
+static int n42_translate_addr(const u16 *block_lanes, u32 address,
+			      u8 *bus, u8 *cau, u16 *block, u16 *page, u8 *chunk)
+{
+	u32 b = address / N42_STRIDE;
+	u32 pos = (address % N42_STRIDE) / 4;
+
+	if (b >= N42_SUBBLOCKS)
+		return -ERANGE;
+	*block = b;
+	*chunk = address & 3;
+	return n42_translate_pos(block_lanes[b], pos, bus, cau, page);
+}
+
+/*
+ * Caller holds device_lock(audit_parent) and device_lock(audit_child).
+ * Builds a strictly read-only apple_ppn wrapper with no write/erase callbacks.
+ */
+static int build_ro_reader(struct apple_ppn *reader, struct apple_ppn_ops *ro_ops,
+			   struct apple_ppn_access **access_out)
+{
+	struct apple_ppn *live = dev_get_platdata(audit_child);
+
+	if (!device_is_registered(audit_child) || !device_is_bound(audit_parent) ||
+	    strcmp(dev_driver_string(audit_parent), "apple-h2fmi") ||
+	    !device_is_bound(audit_child) ||
+	    strcmp(dev_driver_string(audit_child), "apple-sftl") ||
+	    !live || live->dev != audit_parent || !live->access || !live->ops ||
+	    !live->ops->read_page || live->ops->program_page || live->ops->erase_block ||
+	    live->buses != N42_BUSES || live->caus != N42_CAUS ||
+	    live->blocks != N42_BLOCKS || live->pages != N42_NORMAL_PAGES)
+		return -ENODEV;
+
+	memset(ro_ops, 0, sizeof(*ro_ops));
+	ro_ops->read_page = live->ops->read_page;
+	*reader = *live;
+	reader->ops = ro_ops;
+	reader->access = NULL;
+	if (access_out)
+		*access_out = live->access;
+	return 0;
+}
+
+struct claim_check {
+	struct work_struct work;
+	struct completion entered, finished;
+	struct apple_ppn_access *access;
+	int result;
+};
+
+static void attempt_claim(struct work_struct *work)
+{
+	struct claim_check *check = container_of(work, struct claim_check, work);
+
+	complete(&check->entered);
+	check->result = apple_ppn_claim_sftl(check->access);
+	complete(&check->finished);
+}
+
+/* From p105_map_audit.c: prove raw-write semaphore contention without I/O. */
+static int check_drain(struct apple_ppn_access *access)
+{
+	struct claim_check check = { .access = access };
+	unsigned long until;
+	bool queued;
+
+	INIT_WORK(&check.work, attempt_claim);
+	init_completion(&check.entered);
+	init_completion(&check.finished);
+	down_read(&access->lock);
+	if (rwsem_is_contended(&access->lock)) {
+		up_read(&access->lock);
+		return -EAGAIN;
+	}
+	queue_work(system_unbound_wq, &check.work);
+	queued = wait_for_completion_timeout(&check.entered, 2 * HZ) != 0;
+	until = jiffies + 2 * HZ;
+	while (queued && !rwsem_is_contended(&access->lock) &&
+	       !completion_done(&check.finished) && time_before(jiffies, until))
+		usleep_range(500, 1000);
+	queued = queued && rwsem_is_contended(&access->lock) &&
+		 !completion_done(&check.finished);
+	up_read(&access->lock);
+	flush_work(&check.work);
+	return queued && check.result == -EBUSY ? 0 : -EIO;
+}
+
+/* Generalized 13G36 free-block allocation planner for comparison on 1046 SBs. */
+static int plan_13g36_16gb(const struct n42_audit_data *d,
+			   struct apple_sftl_allocation *plan,
+			   u32 *clean_cnt, u32 *dirty_cnt)
+{
+	struct { u32 block, wear; } pool[APPLE_SFTL_CLEAN_POOL];
+	struct { u32 block, wear; } clean = { U32_MAX, U32_MAX }, least = clean;
+	struct apple_sftl_allocation res = {};
+	u32 i, nr_clean = 0, nr_dirty = 0;
+	bool erased = false;
+
+	for (i = 0; i < ARRAY_SIZE(pool); i++) {
+		pool[i].block = U32_MAX;
+		pool[i].wear = 0xffff;
+	}
+	for (i = 0; i < N42_SUBBLOCKS; i++) {
+		u8 role = d->sb[i].role;
+		u32 wear = d->sb[i].wear;
+
+		if (role != 1 && role != 2 && role != 9)
+			continue;
+		if (!i || d->sb[i].saved)
+			return -EBADMSG;
+		if (wear < least.wear) {
+			least.block = i;
+			least.wear = wear;
+		}
+		if (role == 1) {
+			nr_clean++;
+			if (wear < clean.wear) {
+				clean.block = i;
+				clean.wear = wear;
+			}
+		} else {
+			u32 j, replace = 0;
+
+			nr_dirty++;
+			for (j = 0; j < ARRAY_SIZE(pool); j++) {
+				if (pool[j].block == U32_MAX) {
+					replace = j;
+					break;
+				}
+				if (pool[j].wear > pool[replace].wear)
+					replace = j;
+			}
+			if (wear < pool[replace].wear) {
+				pool[replace].block = i;
+				pool[replace].wear = wear;
+			}
+		}
+	}
+	*clean_cnt = nr_clean;
+	*dirty_cnt = nr_dirty;
+	if (least.block == U32_MAX)
+		return -ENOSPC;
+	res.landing = least.wear + 1 < clean.wear ? least.block : clean.block;
+	for (i = 0; nr_clean < APPLE_SFTL_CLEAN_POOL && i < ARRAY_SIZE(pool); i++) {
+		if (pool[i].block == U32_MAX)
+			break;
+		res.erase[res.nr_erase++] = pool[i].block;
+		erased |= pool[i].block == res.landing;
+		nr_clean++;
+	}
+	if (!erased && d->sb[res.landing].role != 1)
+		res.erase[res.nr_erase++] = res.landing;
+	*plan = res;
+	return 0;
+}
+
+static bool add_summary_pick(struct n42_audit_data *d, u32 block, const char *reason)
+{
+	u32 i;
+	const struct n42_sb_audit *sb = &d->sb[block];
+	u16 nb;
+	u32 cap;
+
+	if (d->nr_picks >= N42_MAX_SUMMARY_PICKS)
+		return false;
+	for (i = 0; i < d->nr_picks; i++)
+		if (d->picks[i].block == block)
+			return false;
+	nb = get_unaligned_le16(sb->tail_meta + 12);
+	cap = hweight16(sb->lanes) * N42_NORMAL_PAGES * 4;
+	d->picks[d->nr_picks++] = (struct n42_summary_pick) {
+		.block = block,
+		.reason = reason,
+		.lanes = sb->lanes,
+		.nb = nb,
+		.flags = sb->tail_meta[1],
+		.span = get_unaligned_le32(sb->tail_meta + 8),
+		.capacity = cap,
+	};
+	return true;
+}
+
+static void select_summary_picks(struct n42_audit_data *d)
+{
+	u32 b;
+	u32 cnt_nb4 = 0, cnt_nb8 = 0, cnt_static = 0, cnt_partial = 0;
+	u32 cnt_gap = 0, cnt_post = 0;
+
+	for (b = 1; b < N42_SUBBLOCKS && d->nr_picks < N42_MAX_SUMMARY_PICKS; b++) {
+		const struct n42_sb_audit *sb = &d->sb[b];
+		u16 nb;
+		u32 span, cap;
+		u64 base;
+
+		if (!sb->lanes || sb->head_blank || sb->tail_blank ||
+		    (sb->head_meta[0] != 1 && sb->head_meta[0] != 2) ||
+		    sb->tail_meta[0] != 0x1c)
+			continue;
+		nb = get_unaligned_le16(sb->tail_meta + 12);
+		span = get_unaligned_le32(sb->tail_meta + 8);
+		base = meta_seq(sb->tail_meta);
+		cap = hweight16(sb->lanes) * N42_NORMAL_PAGES * 4;
+
+		if (base + span - 1 > d->checkpoint_sequence && cnt_post < 2) {
+			if (add_summary_pick(d, b, "post_ckpt"))
+				cnt_post++;
+		} else if (hweight16(sb->lanes) < N42_LANES && cnt_partial < 2) {
+			if (add_summary_pick(d, b, "partial_lane"))
+				cnt_partial++;
+		} else if ((sb->tail_meta[1] & 1) && cnt_static < 2) {
+			if (add_summary_pick(d, b, "static"))
+				cnt_static++;
+		} else if (span != cap - nb && cnt_gap < 2) {
+			if (add_summary_pick(d, b, span == cap ? "span_plus_nb" : "weave_gap"))
+				cnt_gap++;
+		} else if (nb == 8 && cnt_nb8 < 2) {
+			if (add_summary_pick(d, b, "nb8"))
+				cnt_nb8++;
+		} else if (nb == 4 && cnt_nb4 < 2) {
+			if (add_summary_pick(d, b, "nb4"))
+				cnt_nb4++;
+		}
+	}
+}
+
+static int collect_vfl_details(struct apple_ppn *reader, struct n42_audit_data *d,
+			       u8 *data, u8 *ref_data)
+{
+	const struct apple_sftl_vfl_source *src = &d->info.vfl_source;
+	u8 oob[APPLE_PPN_OOB_SIZE], ref_oob[APPLE_PPN_OOB_SIZE];
+	unsigned int g, p, c, lane;
+	int ret;
+
+	for (g = 0; g < N42_VFL_GROUPS; g++) {
+		for (p = 0; p < N42_SLC_PAGES; p++) {
+			struct n42_vfl_slot_info *slot = &d->vfl_slots[g][p];
+			bool have_ref = false;
+
+			slot->match = 1;
+			for (c = 0; c < N42_VFL_COPIES; c++) {
+				const struct apple_sftl_vfl_member *m =
+					&src->members[g * N42_VFL_COPIES + c];
+				u8 status = 0;
+
+				ret = reader->ops->read_page(reader->priv,
+							     m->lane & 1, m->lane >> 1,
+							     m->block, p, true,
+							     data, oob, &status);
+				if (ret)
+					return ret;
+				if (status == 0x49 && is_erased(oob, sizeof(oob)))
+					continue;
+				slot->copies |= BIT(c);
+				d->total_vfl_pages++;
+				if (!have_ref) {
+					memcpy(ref_data, data, APPLE_PPN_PAGE_SIZE);
+					memcpy(ref_oob, oob, sizeof(oob));
+					slot->tag = oob[1];
+					slot->meta2 = oob[2];
+					slot->age = get_unaligned_le32(oob + 4);
+					have_ref = true;
+				} else if (memcmp(ref_data, data, APPLE_PPN_PAGE_SIZE) ||
+					   memcmp(ref_oob, oob, sizeof(oob))) {
+					slot->match = 0;
+				}
+			}
+			cond_resched();
+		}
+	}
+
+	/* Read the active VFL header and its 4 referenced lane tables. */
+	{
+		const struct apple_sftl_vfl_member *m =
+			&src->members[src->group * N42_VFL_COPIES];
+		u8 status = 0;
+		u32 i;
+
+		ret = reader->ops->read_page(reader->priv, m->lane & 1, m->lane >> 1,
+					     m->block, src->page, true,
+					     ref_data, oob, &status);
+		if (ret || (status != 0x40 && status != 0x42))
+			return ret ? ret : -EIO;
+		for (i = 0; i < 4; i++)
+			d->vfl_header_words[i] = get_unaligned_le32(ref_data + i * 4);
+		d->vfl_u16_10 = get_unaligned_le16(ref_data + 10);
+		d->vfl_u16_12 = get_unaligned_le16(ref_data + 12);
+		d->vfl_u16_14 = get_unaligned_le16(ref_data + 14);
+		for (i = 0x400; i < APPLE_PPN_PAGE_SIZE; i++)
+			d->vfl_header_tail_nonzero += !!ref_data[i];
+		for (lane = 0; lane < N42_LANES; lane++) {
+			u16 ref, row;
+			u8 rg;
+			const struct apple_sftl_vfl_member *tm;
+
+			memcpy(d->vfl_refs_raw[lane], ref_data + 0x200 + 32 * lane, 32);
+			ref = get_unaligned_le16(d->vfl_refs_raw[lane]);
+			rg = ref >> 15;
+			row = ref & 0x7fff;
+			if (rg >= N42_VFL_GROUPS || row >= N42_SLC_PAGES)
+				return -EBADMSG;
+			tm = &src->members[rg * N42_VFL_COPIES];
+			ret = reader->ops->read_page(reader->priv,
+						     tm->lane & 1, tm->lane >> 1,
+						     tm->block, row, true,
+						     data, oob, &status);
+			if (ret || (status != 0x40 && status != 0x42))
+				return ret ? ret : -EIO;
+			for (i = 0; i < N42_BLOCKS; i++)
+				d->vfl_tables[lane][i] = get_unaligned_le16(data + i * 2);
+			for (i = N42_BLOCKS * 2; i < APPLE_PPN_PAGE_SIZE; i++)
+				d->vfl_table_tail_nonff[lane] += (data[i] != 0xff);
+		}
+		d->vfl_tables_valid = true;
+	}
+	return 0;
+}
+
+static int collect_context_blocks(struct apple_ppn *reader, struct n42_audit_data *d,
+				  u8 *data)
+{
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	u32 idx;
+
+	for (idx = 0; idx < d->info.nr_context_blocks && idx < ARRAY_SIZE(d->ctx_blocks); idx++) {
+		u32 b = d->info.context_blocks[idx];
+		u16 lanes = d->info.block_lanes[b];
+		u32 nlanes = hweight16(lanes);
+		u32 pages = nlanes * N42_NORMAL_PAGES;
+		struct n42_ctx_block_info *ci = &d->ctx_blocks[d->nr_ctx_blocks++];
+		u16 blank_lanes = 0;
+		u32 pos;
+		bool saw_empty = false;
+
+		ci->block = b;
+		ci->role = d->info.roles[b];
+		ci->lanes = lanes;
+		if (!nlanes)
+			continue;
+
+		for (pos = 0; pos < pages; pos++) {
+			u8 bus, cau, status = 0;
+			u16 pg;
+			u32 chunk;
+			int ret;
+
+			if (n42_translate_pos(lanes, pos, &bus, &cau, &pg))
+				break;
+			ret = reader->ops->read_page(reader->priv, bus, cau, b, pg,
+						     false, data, oob, &status);
+			if (ret)
+				break;
+			if (status == 0x49 && is_erased(oob, sizeof(oob))) {
+				blank_lanes |= BIT(pos % nlanes);
+				if (hweight16(blank_lanes) == nlanes)
+					break;
+				continue;
+			}
+			ci->pages++;
+			d->total_ctx_pages++;
+			for (chunk = 0; chunk < 4; chunk++) {
+				const u8 *m = oob + chunk * APPLE_SFTL_META;
+				const u8 *p = data + chunk * APPLE_SFTL_CHUNK;
+				u64 seq;
+
+				if (is_erased(m, APPLE_SFTL_META))
+					continue;
+				seq = meta_seq(m);
+				if (!ci->first_seq || seq < ci->first_seq)
+					ci->first_seq = seq;
+				if (seq > ci->last_seq)
+					ci->last_seq = seq;
+				if (m[0] == 0x1f && m[1] == 4) {
+					u32 w0 = get_unaligned_le32(p);
+					u32 w1 = get_unaligned_le32(p + 4);
+
+					ci->map++;
+					if (w0 == U32_MAX && w1 == U32_MAX) {
+						ci->empty_map++;
+						if (!saw_empty) {
+							u32 k;
+
+							saw_empty = true;
+							memcpy(ci->empty_head, p, 16);
+							for (k = 8; k < APPLE_SFTL_CHUNK; k++) {
+								ci->empty_tail_ff += (p[k] == 0xff);
+								ci->empty_tail_00 += (!p[k]);
+							}
+						}
+					} else if (w1 == 0xfffffff0U) {
+						u32 off;
+
+						ci->used_map++;
+						for (off = 8; off < APPLE_SFTL_CHUNK; off += 8) {
+							u32 v = get_unaligned_le32(p + off);
+
+							if (v == U32_MAX)
+								break;
+							ci->tree_runs++;
+							if (v >= N42_SUBBLOCKS * N42_STRIDE && !ci->sentinel)
+								ci->sentinel = v;
+						}
+					}
+				} else if (m[0] == 0x1f) {
+					ci->opaque++;
+				}
+			}
+			cond_resched();
+		}
+		/* Account for trailing blank sentinel pages in context.ppns */
+		d->total_ctx_pages += nlanes;
+	}
+	return 0;
+}
+
+static int collect_audit(struct n42_audit_data *d)
+{
+	struct apple_ppn reader;
+	struct apple_ppn_ops ro_ops;
+	struct apple_ppn_access *access;
+	struct apple_sftl *cold = NULL;
+	struct apple_sftl_snapshot *snap = NULL;
+	u8 *data = NULL, *ref_data = NULL;
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	u32 sb_recs, user_recs, read_recs, user_start, read_start, total_opaque;
+	u32 i, b;
+	int ret;
+
+	data = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	ref_data = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	if (!data || !ref_data) {
+		ret = -ENOMEM;
+		goto free_bufs;
+	}
+
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = build_ro_reader(&reader, &ro_ops, &access);
+	if (ret)
+		goto unlock;
+
+	/* Verify raw MTD writes are blocked while SFTL owns the disk. */
+	ret = apple_ppn_begin_raw_write(access);
+	if (!ret) {
+		apple_ppn_end_raw_write(access);
+		ret = -EPERM;
+		goto unlock;
+	}
+	if (ret != -EBUSY)
+		goto unlock;
+	ret = check_drain(access);
+	if (ret)
+		goto unlock;
+	d->drain_ok = true;
+
+	ret = apple_sftl_load(&reader, &cold);
+	if (ret)
+		goto unlock;
+	ret = apple_sftl_inspect(cold, 8 * SZ_1M, &d->info, &snap);
+	if (ret)
+		goto unlock;
+
+	d->checkpoint_sequence = snap->checkpoint_sequence;
+	d->journal_sequence = snap->journal_sequence;
+	d->sequence = snap->sequence;
+	d->nr_runs = snap->nr_runs;
+	d->nr_opaque = snap->nr_opaque;
+
+	for (i = 0; i < snap->nr_opaque && i < ARRAY_SIZE(d->opaque_meta); i++)
+		memcpy(d->opaque_meta[i], snap->opaque[i].meta, APPLE_SFTL_META);
+
+	sb_recs = round_up(DIV_ROUND_UP(N42_SUBBLOCKS, APPLE_SFTL_CHUNK / 8), 4);
+	user_recs = round_up(DIV_ROUND_UP(N42_SUBBLOCKS, APPLE_SFTL_CHUNK / 16), 4);
+	read_recs = round_up(DIV_ROUND_UP(N42_SUBBLOCKS, APPLE_SFTL_CHUNK / 4), 4);
+	user_start = 8 + sb_recs;
+	read_start = user_start + user_recs;
+	total_opaque = read_start + read_recs;
+
+	if (snap->nr_opaque >= total_opaque) {
+		const u8 *base0 = snap->opaque[0].data;
+
+		d->base_names = get_unaligned_le32(base0);
+		for (i = 0; i < d->base_names && i < ARRAY_SIZE(d->base_blocks); i++)
+			d->base_blocks[i] = get_unaligned_le32(base0 + 4 + i * 4);
+		d->base_tail_word = get_unaligned_le32(snap->opaque[3].data +
+						       APPLE_SFTL_CHUNK - 4);
+		for (i = 0; i < 4; i++) {
+			u32 off = (i == 0) ? 4 + min_t(u32, d->base_names, 16) * 4 : 0;
+			u32 lim = (i == 3) ? APPLE_SFTL_CHUNK - 4 : APPLE_SFTL_CHUNK;
+
+			for (; off < lim; off += 4)
+				if (get_unaligned_le32(snap->opaque[i].data + off))
+					d->base_extra_nonzero++;
+		}
+
+		memcpy(d->stats_page, snap->opaque[4].data, APPLE_SFTL_CHUNK);
+		d->stats_tail_word = get_unaligned_le32(snap->opaque[7].data +
+							APPLE_SFTL_CHUNK - 4);
+		for (i = 5; i < 8; i++) {
+			u32 off, lim = (i == 7) ? APPLE_SFTL_CHUNK - 4 : APPLE_SFTL_CHUNK;
+
+			for (off = 0; off < lim; off++)
+				d->stats_r5_r7_nonzero += !!snap->opaque[i].data[off];
+		}
+
+		for (b = 0; b < N42_SUBBLOCKS; b++) {
+			const u8 *e = snap->opaque[8 + b / 512].data + 8 * (b % 512);
+			const u8 *u = snap->opaque[user_start + b / 256].data + 16 * (b % 256);
+			const u8 *rc = snap->opaque[read_start + b / 1024].data + 4 * (b % 1024);
+
+			d->sb[b].role = e[0];
+			d->sb[b].flags = e[1];
+			d->sb[b].saved = get_unaligned_le16(e + 2);
+			d->sb[b].reserved = get_unaligned_le16(e + 4);
+			d->sb[b].wear = get_unaligned_le16(e + 6);
+			d->sb[b].lanes = d->info.block_lanes[b];
+			d->sb[b].read_count = get_unaligned_le32(rc);
+			d->sb[b].user[0] = get_unaligned_le32(u);
+			d->sb[b].user[1] = get_unaligned_le32(u + 4);
+			d->sb[b].user[2] = get_unaligned_le32(u + 8);
+			d->sb[b].user[3] = get_unaligned_le32(u + 12);
+		}
+	}
+
+	/* Count live post-replay mappings per superblock and locate special LBAs. */
+	d->special[0].lba = 0;
+	d->special[1].lba = 4095;
+	for (i = 0; i < 16; i++)
+		d->special[2 + i].lba = N42_DISK_PAGES + i;
+
+	for (i = 0; i < snap->nr_runs; i++) {
+		const struct apple_sftl_extent *run = &snap->runs[i];
+		u32 s;
+
+		if (run->provider == APPLE_SFTL_NO_ADDRESS)
+			continue;
+		if ((u64)run->provider + run->length <= (u64)N42_SUBBLOCKS * N42_STRIDE) {
+			u32 pos, end, lim = run->provider + run->length;
+
+			for (pos = run->provider; pos < lim; pos = end) {
+				u32 blk = pos / N42_STRIDE;
+
+				end = min((blk + 1) * N42_STRIDE, lim);
+				d->sb[blk].mapped += end - pos;
+			}
+		}
+		for (s = 0; s < ARRAY_SIZE(d->special); s++) {
+			u32 lba = d->special[s].lba;
+
+			if (lba >= run->logical && lba < run->logical + run->length) {
+				d->special[s].mapped = true;
+				d->special[s].provider = run->provider + (lba - run->logical);
+			}
+		}
+	}
+
+	/* Read metadata of each mapped special LBA. */
+	for (i = 0; i < ARRAY_SIZE(d->special); i++) {
+		u8 bus, cau, chunk, status = 0;
+		u16 blk, pg;
+
+		if (!d->special[i].mapped)
+			continue;
+		if (n42_translate_addr(d->info.block_lanes, d->special[i].provider,
+				       &bus, &cau, &blk, &pg, &chunk))
+			continue;
+		d->special[i].block = blk;
+		d->special[i].offset = d->special[i].provider % N42_STRIDE;
+		if (!reader.ops->read_page(reader.priv, bus, cau, blk, pg, false,
+					   data, oob, &status)) {
+			d->special[i].status = status;
+			memcpy(d->special[i].meta, oob + chunk * APPLE_SFTL_META,
+			       APPLE_SFTL_META);
+		}
+	}
+
+	d->plan_13g36_ret = plan_13g36_16gb(d, &d->plan_13g36,
+					    &d->plan_clean_count, &d->plan_dirty_count);
+
+	ret = collect_vfl_details(&reader, d, data, ref_data);
+	if (ret)
+		goto unlock;
+
+	ret = collect_context_blocks(&reader, d, data);
+	if (ret)
+		goto unlock;
+
+	/* Scan head (pos 0) and tail (last pos) of every listed superblock,
+	 * plus normal+SLC page-0 survey for all non-role-3 or 0-saved blocks.
+	 */
+	for (b = 1; b < N42_SUBBLOCKS; b++) {
+		struct n42_sb_audit *sb = &d->sb[b];
+		u32 nlanes = hweight16(sb->lanes);
+		u8 bus, cau, status = 0;
+		u16 pg;
+
+		if (!nlanes)
+			continue;
+		if (!n42_translate_pos(sb->lanes, 0, &bus, &cau, &pg)) {
+			if (!reader.ops->read_page(reader.priv, bus, cau, b, pg, false,
+						   data, oob, &status)) {
+				sb->head_status = status;
+				sb->head_blank = (status == 0x49 &&
+						  is_erased(oob, sizeof(oob)));
+				memcpy(sb->head_meta, oob, APPLE_SFTL_META);
+			}
+		}
+		if (!sb->head_blank && (sb->head_meta[0] == 1 || sb->head_meta[0] == 2)) {
+			u32 last_pos = nlanes * N42_NORMAL_PAGES - 1;
+
+			if (!n42_translate_pos(sb->lanes, last_pos, &bus, &cau, &pg)) {
+				status = 0;
+				if (!reader.ops->read_page(reader.priv, bus, cau, b, pg,
+							   false, data, oob, &status)) {
+					sb->tail_status = status;
+					sb->tail_blank = (status == 0x49 &&
+							  is_erased(oob, sizeof(oob)));
+					memcpy(sb->tail_meta, oob, APPLE_SFTL_META);
+				}
+			}
+		}
+
+		/* Physical normal+SLC page-0 survey on free/non-closed-data blocks. */
+		if (sb->role != 3 || !sb->saved || !sb->mapped) {
+			unsigned int lane = __ffs(sb->lanes);
+			unsigned int view;
+
+			sb->surveyed = true;
+			sb->survey_lane = lane;
+			for (view = 0; view < 2; view++) {
+				int r;
+
+				status = 0;
+				r = reader.ops->read_page(reader.priv, lane & 1, lane >> 1,
+							  b, 0, view != 0,
+							  data, oob, &status);
+				sb->survey_status[view] = status;
+				if (!r && (status == 0x40 || status == 0x42 ||
+					   status == 0x49)) {
+					sb->survey_nonblank[view] =
+						!is_erased(data, APPLE_PPN_PAGE_SIZE) ||
+						!is_erased(oob, sizeof(oob));
+					memcpy(sb->survey_meta[view], oob, 8);
+				}
+			}
+		}
+
+		/* Identify post-checkpoint journal blocks for inventory. */
+		if (!sb->head_blank && (sb->head_meta[0] == 1 || sb->head_meta[0] == 2)) {
+			bool closed = (!sb->tail_blank && sb->tail_meta[0] == 0x1c);
+			u16 nb = closed ? get_unaligned_le16(sb->tail_meta + 12) : 0;
+			u32 span = closed ? get_unaligned_le32(sb->tail_meta + 8) : 0;
+			u64 base = closed ? meta_seq(sb->tail_meta) : meta_seq(sb->head_meta);
+			bool in_journal = (sb->role == 4 || sb->role == 5 || !closed ||
+					   (closed && base + span - 1 > d->checkpoint_sequence));
+
+			if (in_journal && d->nr_journal < ARRAY_SIZE(d->journal)) {
+				u32 est = closed ? (1 + nb / 4) : (nlanes * N42_NORMAL_PAGES);
+
+				d->journal[d->nr_journal++] = (struct n42_journal_entry) {
+					.block = b,
+					.role = sb->role,
+					.closed = closed,
+					.lanes = sb->lanes,
+					.head_seq = meta_seq(sb->head_meta),
+					.tail_nb = nb,
+					.tail_span = span,
+					.est_pages = est,
+				};
+				d->total_journal_pages += est;
+			}
+		}
+		cond_resched();
+	}
+
+	select_summary_picks(d);
+	for (i = 0; i < d->nr_picks; i++)
+		d->total_summary_pages += 2 + d->picks[i].nb / 4;
+
+unlock:
+	apple_sftl_snapshot_free(snap);
+	apple_sftl_free(cold);
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+free_bufs:
+	kfree(ref_data);
+	kfree(data);
+	return ret;
+}
+
+static void seq_hex(struct seq_file *seq, const u8 *buf, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		seq_printf(seq, "%02x", buf[i]);
+}
+
+static int audit_show(struct seq_file *seq, void *ignored)
+{
+	const struct n42_audit_data *d = seq->private;
+	u32 i, b, g, p, lane;
+
+	seq_printf(seq,
+		   "geometry buses=%u caus=%u lanes=%u blocks=%u pages=%u subblocks=%u vfl_pages=%u vfl_first=%u map_batch=%u\n",
+		   d->info.buses, d->info.caus, d->info.lanes, d->info.blocks,
+		   d->info.pages, d->info.subblocks, d->info.vfl_pages,
+		   d->info.vfl_first, d->info.map_batch);
+	seq_printf(seq, "disk_pages %u\nlpages %u\nstride %u\n",
+		   d->info.disk_pages, d->info.lpages, d->info.stride);
+	seq_printf(seq,
+		   "checkpoint_start %llu\ncheckpoint_sequence %llu\njournal_sequence %llu\nsequence %llu\n",
+		   d->info.checkpoint_start, d->checkpoint_sequence,
+		   d->journal_sequence, d->sequence);
+	seq_printf(seq,
+		   "runs %u\nnr_opaque %u\nnr_equal %u\nnr_torn %u\nvfl_degraded %u\ncontext_degraded %u\nnative_context %u\n",
+		   d->nr_runs, d->nr_opaque, d->info.nr_equal, d->info.nr_torn,
+		   d->info.vfl_degraded, d->info.context_degraded,
+		   d->info.native_context);
+	seq_printf(seq,
+		   "raw_write_excluded 1\nbound_claim_waited_for_raw_semaphore %u\nprogram_callback 0\nerase_callback 0\n",
+		   d->drain_ok);
+
+	/* VFL bootstrap */
+	seq_printf(seq, "vfl_source group=%u page=%u age=0x%08x\n",
+		   d->info.vfl_source.group, d->info.vfl_source.page,
+		   d->info.vfl_source.age);
+	for (i = 0; i < 8; i++)
+		seq_printf(seq, "vfl_member %u block=%u lane=%u\n",
+			   i, d->info.vfl_source.members[i].block,
+			   d->info.vfl_source.members[i].lane);
+	for (g = 0; g < N42_VFL_GROUPS; g++) {
+		u32 non_erased = 0;
+		int first_erased = -1;
+
+		for (p = 0; p < N42_SLC_PAGES; p++) {
+			const struct n42_vfl_slot_info *s = &d->vfl_slots[g][p];
+
+			if (s->copies) {
+				non_erased++;
+				seq_printf(seq,
+					   "vfl_slot group=%u page=%u copies=0x%x match=%u tag=0x%02x meta2=0x%02x age=0x%08x\n",
+					   g, p, s->copies, s->match, s->tag,
+					   s->meta2, s->age);
+			} else if (first_erased < 0) {
+				first_erased = p;
+			}
+		}
+		seq_printf(seq, "vfl_group_summary group=%u non_erased=%u first_erased=%d\n",
+			   g, non_erased, first_erased);
+	}
+	seq_printf(seq,
+		   "vfl_header w0=0x%08x w1=0x%08x w2=0x%08x w3=0x%08x u16_10=%u u16_12=%u u16_14=%u tail_nonzero=%u\n",
+		   d->vfl_header_words[0], d->vfl_header_words[1],
+		   d->vfl_header_words[2], d->vfl_header_words[3],
+		   d->vfl_u16_10, d->vfl_u16_12, d->vfl_u16_14,
+		   d->vfl_header_tail_nonzero);
+	for (lane = 0; lane < N42_LANES; lane++) {
+		seq_printf(seq, "vfl_ref lane=%u u16=0x%04x u32=0x%08x raw=",
+			   lane, get_unaligned_le16(d->vfl_refs_raw[lane]),
+			   get_unaligned_le32(d->vfl_refs_raw[lane]));
+		seq_hex(seq, d->vfl_refs_raw[lane], 32);
+		seq_putc(seq, '\n');
+	}
+	if (d->vfl_tables_valid) {
+		for (lane = 0; lane < N42_LANES; lane++) {
+			u32 c0 = 0, cbff0 = 0, cbffd = 0, cbffe = 0, coth = 0;
+
+			for (b = 0; b < N42_BLOCKS; b++) {
+				u16 v = d->vfl_tables[lane][b];
+
+				if (!v)
+					c0++;
+				else if (v == 0xbff0)
+					cbff0++;
+				else if (v == 0xbffd)
+					cbffd++;
+				else if (v == 0xbffe)
+					cbffe++;
+				else
+					coth++;
+			}
+			seq_printf(seq,
+				   "vfl_table_counts lane=%u zero=%u bff0=%u bffd=%u bffe=%u other=%u tail_nonff=%u\n",
+				   lane, c0, cbff0, cbffd, cbffe, coth,
+				   d->vfl_table_tail_nonff[lane]);
+		}
+		for (b = 0; b < N42_BLOCKS; b++) {
+			if (d->vfl_tables[0][b] || d->vfl_tables[1][b] ||
+			    d->vfl_tables[2][b] || d->vfl_tables[3][b])
+				seq_printf(seq,
+					   "vfl_table block=%u l0=0x%04x l1=0x%04x l2=0x%04x l3=0x%04x\n",
+					   b, d->vfl_tables[0][b], d->vfl_tables[1][b],
+					   d->vfl_tables[2][b], d->vfl_tables[3][b]);
+		}
+	}
+
+	/* Context opaque metadata, base, and map blocks */
+	for (i = 0; i < d->nr_opaque && i < ARRAY_SIZE(d->opaque_meta); i++) {
+		seq_printf(seq, "opaque_meta %u ", i);
+		seq_hex(seq, d->opaque_meta[i], APPLE_SFTL_META);
+		seq_putc(seq, '\n');
+	}
+	seq_printf(seq, "context_base names=%u tail_word=%u extra_nonzero_u32=%u blocks=",
+		   d->base_names, d->base_tail_word, d->base_extra_nonzero);
+	for (i = 0; i < d->base_names && i < ARRAY_SIZE(d->base_blocks); i++)
+		seq_printf(seq, "%s%u", i ? "," : "", d->base_blocks[i]);
+	seq_putc(seq, '\n');
+
+	for (i = 0; i < d->nr_ctx_blocks; i++) {
+		const struct n42_ctx_block_info *ci = &d->ctx_blocks[i];
+
+		seq_printf(seq,
+			   "context_block %u role=%u lanes=0x%x pages=%u opaque=%u map=%u used_map=%u empty_map=%u tree_runs=%u sentinel=0x%x empty_tail_ff=%u empty_tail_00=%u seq=%llu..%llu empty_head=",
+			   ci->block, ci->role, ci->lanes, ci->pages, ci->opaque,
+			   ci->map, ci->used_map, ci->empty_map, ci->tree_runs,
+			   ci->sentinel, ci->empty_tail_ff, ci->empty_tail_00,
+			   ci->first_seq, ci->last_seq);
+		seq_hex(seq, ci->empty_head, sizeof(ci->empty_head));
+		seq_putc(seq, '\n');
+	}
+
+	/* Statistics TLV table (subtype 2, records 4..7) */
+	{
+		u32 count = get_unaligned_le32(d->stats_page);
+		u32 pos = 4;
+
+		seq_printf(seq, "stats_header count=%u tail_word=%u r5_r7_nonzero=%u\n",
+			   count, d->stats_tail_word, d->stats_r5_r7_nonzero);
+		for (i = 0; i < count && i < N42_MAX_STATS_TLVS &&
+			    pos <= APPLE_SFTL_CHUNK - 8; i++) {
+			u32 id = get_unaligned_le32(d->stats_page + pos);
+			u32 words = get_unaligned_le32(d->stats_page + pos + 4);
+
+			pos += 8;
+			if (words > (APPLE_SFTL_CHUNK - pos) / 4) {
+				seq_printf(seq, "stat_tlv %u id=%u words=%u TRUNCATED\n",
+					   i, id, words);
+				break;
+			}
+			if (words == 2) {
+				u64 val = get_unaligned_le64(d->stats_page + pos);
+
+				seq_printf(seq, "stat_tlv %u id=%u words=2 u64=%llu hex=0x%016llx\n",
+					   i, id, val, val);
+			} else {
+				seq_printf(seq, "stat_tlv %u id=%u words=%u hex=",
+					   i, id, words);
+				seq_hex(seq, d->stats_page + pos, words * 4);
+				seq_putc(seq, '\n');
+			}
+			pos += words * 4;
+		}
+		seq_printf(seq, "stats_end_offset %u\n", pos);
+	}
+
+	/* Role summary and 13G36 planner comparison */
+	for (i = 0; i < 16; i++) {
+		u32 cnt = 0, saved_sum = 0, mapped_sum = 0;
+		u32 min_w = U32_MAX, max_w = 0;
+
+		for (b = 0; b < N42_SUBBLOCKS; b++) {
+			if (d->sb[b].role != i)
+				continue;
+			cnt++;
+			saved_sum += d->sb[b].saved;
+			mapped_sum += d->sb[b].mapped;
+			min_w = min_t(u32, min_w, d->sb[b].wear);
+			max_w = max_t(u32, max_w, d->sb[b].wear);
+		}
+		if (cnt)
+			seq_printf(seq,
+				   "role_summary role=%u count=%u saved_sum=%u mapped_sum=%u wear=%u..%u\n",
+				   i, cnt, saved_sum, mapped_sum, min_w, max_w);
+	}
+	seq_printf(seq,
+		   "plan_13g36 ret=%d landing=%u role=%u wear=%u clean_count=%u dirty_count=%u nr_erase=%u\n",
+		   d->plan_13g36_ret, d->plan_13g36.landing,
+		   d->plan_13g36.landing < N42_SUBBLOCKS ? d->sb[d->plan_13g36.landing].role : 0,
+		   d->plan_13g36.landing < N42_SUBBLOCKS ? d->sb[d->plan_13g36.landing].wear : 0,
+		   d->plan_clean_count, d->plan_dirty_count, d->plan_13g36.nr_erase);
+	for (i = 0; i < d->plan_13g36.nr_erase; i++) {
+		u32 eb = d->plan_13g36.erase[i];
+
+		seq_printf(seq, "plan_13g36_erase %u block=%u role=%u wear=%u\n",
+			   i, eb, eb < N42_SUBBLOCKS ? d->sb[eb].role : 0,
+			   eb < N42_SUBBLOCKS ? d->sb[eb].wear : 0);
+	}
+
+	/* Special LBAs (LwVM primary/backup + hidden LBAs 3906250..3906265) */
+	for (i = 0; i < ARRAY_SIZE(d->special); i++) {
+		const struct n42_special_lba *sp = &d->special[i];
+
+		if (!sp->mapped) {
+			seq_printf(seq, "special_lba %u unmapped\n", sp->lba);
+		} else {
+			seq_printf(seq,
+				   "special_lba %u provider=0x%x block=%u off=%u status=0x%02x meta=",
+				   sp->lba, sp->provider, sp->block, sp->offset, sp->status);
+			seq_hex(seq, sp->meta, APPLE_SFTL_META);
+			seq_putc(seq, '\n');
+		}
+	}
+
+	/* Summary of physical normal+SLC survey by role */
+	for (i = 0; i < 16; i++) {
+		u32 n_total = 0, n_40 = 0, n_49 = 0, n_nb = 0;
+		u32 s_40 = 0, s_49 = 0, s_61 = 0, s_nb = 0;
+
+		for (b = 1; b < N42_SUBBLOCKS; b++) {
+			const struct n42_sb_audit *sb = &d->sb[b];
+
+			if (!sb->surveyed || sb->role != i)
+				continue;
+			n_total++;
+			n_40 += (sb->survey_status[0] == 0x40);
+			n_49 += (sb->survey_status[0] == 0x49);
+			n_nb += sb->survey_nonblank[0];
+			s_40 += (sb->survey_status[1] == 0x40);
+			s_49 += (sb->survey_status[1] == 0x49);
+			s_61 += (sb->survey_status[1] == 0x61);
+			s_nb += sb->survey_nonblank[1];
+		}
+		if (n_total)
+			seq_printf(seq,
+				   "survey_role role=%u sampled=%u norm_40=%u norm_49=%u norm_nonblank=%u slc_40=%u slc_49=%u slc_61=%u slc_nonblank=%u\n",
+				   i, n_total, n_40, n_49, n_nb, s_40, s_49, s_61, s_nb);
+	}
+
+	/* Journal & curated summary inventory */
+	for (i = 0; i < d->nr_journal; i++) {
+		const struct n42_journal_entry *je = &d->journal[i];
+
+		seq_printf(seq,
+			   "journal_block %u role=%u closed=%u lanes=0x%x head_seq=%llu tail_nb=%u tail_span=%u est_pages=%u\n",
+			   je->block, je->role, je->closed, je->lanes, je->head_seq,
+			   je->tail_nb, je->tail_span, je->est_pages);
+	}
+	for (i = 0; i < d->nr_picks; i++) {
+		const struct n42_summary_pick *pk = &d->picks[i];
+
+		seq_printf(seq,
+			   "summary_pick %u reason=%s lanes=0x%x nb=%u flags=0x%02x span=%u cap=%u\n",
+			   pk->block, pk->reason, pk->lanes, pk->nb, pk->flags,
+			   pk->span, pk->capacity);
+	}
+	seq_printf(seq,
+		   "totals vfl_pages=%u context_pages=%u summary_pages=%u journal_est_pages=%u\n",
+		   d->total_vfl_pages, d->total_ctx_pages,
+		   d->total_summary_pages, d->total_journal_pages);
+
+	/* Full 1046-superblock table */
+	for (b = 0; b < N42_SUBBLOCKS; b++) {
+		const struct n42_sb_audit *sb = &d->sb[b];
+
+		seq_printf(seq,
+			   "usage %u role=%u flags=0x%02x saved=%u res=%u wear=%u mapped=%u reads=%u lanes=0x%x user=%u,%u,%u,%u hst=0x%02x hmeta=",
+			   b, sb->role, sb->flags, sb->saved, sb->reserved, sb->wear,
+			   sb->mapped, sb->read_count, sb->lanes,
+			   sb->user[0], sb->user[1], sb->user[2], sb->user[3],
+			   sb->head_status);
+		if (sb->head_blank || !sb->lanes)
+			seq_putc(seq, '-');
+		else
+			seq_hex(seq, sb->head_meta, APPLE_SFTL_META);
+		seq_printf(seq, " tst=0x%02x tmeta=", sb->tail_status);
+		if (sb->tail_blank || !sb->tail_status)
+			seq_putc(seq, '-');
+		else
+			seq_hex(seq, sb->tail_meta, APPLE_SFTL_META);
+		seq_putc(seq, '\n');
+	}
+
+	/* Per-block survey details for non-role-3 / zero-saved blocks */
+	for (b = 1; b < N42_SUBBLOCKS; b++) {
+		const struct n42_sb_audit *sb = &d->sb[b];
+
+		if (!sb->surveyed)
+			continue;
+		seq_printf(seq, "survey %u role=%u lane=%u norm=0x%02x:%u:",
+			   b, sb->role, sb->survey_lane,
+			   sb->survey_status[0], sb->survey_nonblank[0]);
+		if (sb->survey_nonblank[0])
+			seq_hex(seq, sb->survey_meta[0], 8);
+		else
+			seq_putc(seq, '-');
+		seq_printf(seq, " slc=0x%02x:%u:",
+			   sb->survey_status[1], sb->survey_nonblank[1]);
+		if (sb->survey_nonblank[1])
+			seq_hex(seq, sb->survey_meta[1], 8);
+		else
+			seq_putc(seq, '-');
+		seq_putc(seq, '\n');
+	}
+	return 0;
+}
+
+static int get_cached_audit(struct n42_audit_data **out)
+{
+	struct n42_audit_data *d;
+	int ret = 0;
+
+	mutex_lock(&audit_cache_lock);
+	if (!audit_cache) {
+		d = kvzalloc(sizeof(*d), GFP_KERNEL);
+		if (!d) {
+			ret = -ENOMEM;
+		} else {
+			ret = collect_audit(d);
+			if (ret)
+				kvfree(d);
+			else
+				audit_cache = d;
+		}
+	}
+	*out = audit_cache;
+	mutex_unlock(&audit_cache_lock);
+	return ret;
+}
+
+static int audit_open(struct inode *inode, struct file *file)
+{
+	struct n42_audit_data *d;
+	int ret;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (file->f_mode & FMODE_WRITE)
+		return -EROFS;
+	ret = get_cached_audit(&d);
+	if (ret)
+		return ret;
+	return single_open(file, audit_show, d);
+}
+
+static const struct file_operations audit_fops = {
+	.owner = THIS_MODULE,
+	.open = audit_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/* --- Streaming binary PPNS endpoints (vfl, context, summaries, journal) --- */
+
+static int push_req(struct n42_ppns_stream *s, u32 *cap, u8 bus, u8 cau,
+		    u16 block, u16 page, u8 slc)
+{
+	u32 i;
+
+	if (!block || block >= N42_BLOCKS)
+		return 0;
+	for (i = 0; i < s->count; i++) {
+		if (s->reqs[i].bus == bus && s->reqs[i].cau == cau &&
+		    s->reqs[i].block == block && s->reqs[i].page == page &&
+		    s->reqs[i].slc == slc)
+			return 0;
+	}
+	if (s->count >= N42_MAX_PPNS_REQS)
+		return -E2BIG;
+	if (s->count == *cap) {
+		u32 ncap = max_t(u32, 256, *cap * 2);
+		struct n42_page_req *nreqs;
+
+		ncap = min_t(u32, ncap, N42_MAX_PPNS_REQS);
+		nreqs = kvzalloc(ncap * sizeof(*nreqs), GFP_KERNEL);
+		if (!nreqs)
+			return -ENOMEM;
+		if (s->reqs) {
+			memcpy(nreqs, s->reqs, s->count * sizeof(*nreqs));
+			kvfree(s->reqs);
+		}
+		s->reqs = nreqs;
+		*cap = ncap;
+	}
+	s->reqs[s->count++] = (struct n42_page_req) {
+		.block = block,
+		.page = page,
+		.bus = bus,
+		.cau = cau,
+		.slc = slc,
+	};
+	return 0;
+}
+
+static int build_vfl_reqs(struct apple_ppn *reader, const struct apple_sftl_vfl_source *src,
+			  struct n42_ppns_stream *s, u32 *cap, u8 *data)
+{
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	unsigned int g, c, p;
+	int ret;
+
+	for (g = 0; g < N42_VFL_GROUPS; g++) {
+		for (c = 0; c < N42_VFL_COPIES; c++) {
+			const struct apple_sftl_vfl_member *m =
+				&src->members[g * N42_VFL_COPIES + c];
+			bool saw_erased = false;
+
+			for (p = 0; p < N42_SLC_PAGES; p++) {
+				u8 status = 0;
+
+				ret = reader->ops->read_page(reader->priv,
+							     m->lane & 1, m->lane >> 1,
+							     m->block, p, true,
+							     data, oob, &status);
+				if (ret)
+					return ret;
+				if (status == 0x49 && is_erased(oob, sizeof(oob))) {
+					if (!saw_erased) {
+						saw_erased = true;
+						ret = push_req(s, cap, m->lane & 1,
+							       m->lane >> 1, m->block,
+							       p, 1);
+						if (ret)
+							return ret;
+					}
+					continue;
+				}
+				saw_erased = false;
+				ret = push_req(s, cap, m->lane & 1, m->lane >> 1,
+					       m->block, p, 1);
+				if (ret)
+					return ret;
+			}
+			cond_resched();
+		}
+	}
+	return 0;
+}
+
+static int build_context_reqs(struct apple_ppn *reader, const struct apple_sftl_inspect *info,
+			      struct n42_ppns_stream *s, u32 *cap, u8 *data)
+{
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	u32 idx;
+
+	for (idx = 0; idx < info->nr_context_blocks; idx++) {
+		u32 b = info->context_blocks[idx];
+		u16 lanes = info->block_lanes[b];
+		u32 nlanes = hweight16(lanes);
+		u32 pages = nlanes * N42_NORMAL_PAGES;
+		u16 blank_lanes = 0;
+		u32 pos;
+
+		if (!nlanes)
+			continue;
+		for (pos = 0; pos < pages; pos++) {
+			u8 bus, cau, status = 0;
+			u16 pg;
+			int ret;
+
+			if (n42_translate_pos(lanes, pos, &bus, &cau, &pg))
+				break;
+			ret = reader->ops->read_page(reader->priv, bus, cau, b, pg,
+						     false, data, oob, &status);
+			if (ret)
+				return ret;
+			ret = push_req(s, cap, bus, cau, b, pg, 0);
+			if (ret)
+				return ret;
+			if (status == 0x49 && is_erased(oob, sizeof(oob))) {
+				blank_lanes |= BIT(pos % nlanes);
+				if (hweight16(blank_lanes) == nlanes)
+					break;
+			}
+			cond_resched();
+		}
+	}
+	return 0;
+}
+
+static int build_summary_reqs(struct apple_ppn *reader, const struct n42_audit_data *d,
+			      struct n42_ppns_stream *s, u32 *cap)
+{
+	u32 i;
+
+	for (i = 0; i < d->nr_picks; i++) {
+		const struct n42_summary_pick *pk = &d->picks[i];
+		u32 nlanes = hweight16(pk->lanes);
+		u32 total_pages = nlanes * N42_NORMAL_PAGES;
+		u32 btoc_pages = pk->nb / 4;
+		u32 pos, start;
+		u8 bus, cau;
+		u16 pg;
+		int ret;
+
+		if (!nlanes || !btoc_pages || btoc_pages >= total_pages)
+			continue;
+		/* Head page (pos 0) */
+		if (!n42_translate_pos(pk->lanes, 0, &bus, &cau, &pg)) {
+			ret = push_req(s, cap, bus, cau, pk->block, pg, 0);
+			if (ret)
+				return ret;
+		}
+		/* Last data page before BTOC + all BTOC summary pages */
+		start = total_pages - btoc_pages - 1;
+		for (pos = start; pos < total_pages; pos++) {
+			if (!n42_translate_pos(pk->lanes, pos, &bus, &cau, &pg)) {
+				ret = push_req(s, cap, bus, cau, pk->block, pg, 0);
+				if (ret)
+					return ret;
+			}
+		}
+	}
+	return 0;
+}
+
+static int build_journal_reqs(struct apple_ppn *reader, const struct n42_audit_data *d,
+			      struct n42_ppns_stream *s, u32 *cap, u8 *data)
+{
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	u32 i;
+	int ret;
+
+	/* First include the physical pages backing LwVM (0, 4095) and hidden LBAs. */
+	for (i = 0; i < ARRAY_SIZE(d->special); i++) {
+		u8 bus, cau, chunk;
+		u16 blk, pg;
+
+		if (!d->special[i].mapped)
+			continue;
+		if (!n42_translate_addr(d->info.block_lanes, d->special[i].provider,
+					&bus, &cau, &blk, &pg, &chunk)) {
+			ret = push_req(s, cap, bus, cau, blk, pg, 0);
+			if (ret)
+				return ret;
+		}
+	}
+
+	for (i = 0; i < d->nr_journal; i++) {
+		const struct n42_journal_entry *je = &d->journal[i];
+		u32 nlanes = hweight16(je->lanes);
+		u32 total_pages = nlanes * N42_NORMAL_PAGES;
+		u8 bus, cau, status = 0;
+		u16 pg;
+
+		if (!nlanes)
+			continue;
+
+		if (je->closed && je->tail_nb >= 4 && je->tail_nb <= 32 &&
+		    je->tail_nb % 4 == 0) {
+			u32 btoc_pages = je->tail_nb / 4;
+			u32 p, vba_pos = 0;
+
+			/* Head page (pos 0) */
+			if (!n42_translate_pos(je->lanes, 0, &bus, &cau, &pg)) {
+				ret = push_req(s, cap, bus, cau, je->block, pg, 0);
+				if (ret)
+					return ret;
+			}
+			/* BTOC pages + scan for DELETE token pages (0xffff0001) */
+			for (p = 0; p < btoc_pages; p++) {
+				u32 pos = total_pages - btoc_pages + p;
+				u32 off;
+
+				if (n42_translate_pos(je->lanes, pos, &bus, &cau, &pg))
+					break;
+				ret = push_req(s, cap, bus, cau, je->block, pg, 0);
+				if (ret)
+					return ret;
+				status = 0;
+				if (reader->ops->read_page(reader->priv, bus, cau,
+							   je->block, pg, false,
+							   data, oob, &status) ||
+				    (status != 0x40 && status != 0x42))
+					continue;
+				for (off = 0; off < APPLE_PPN_PAGE_SIZE; off += 16) {
+					u32 lba = get_unaligned_le32(data + off + 8);
+					u32 cnt = get_unaligned_le32(data + off + 12);
+					u32 k;
+
+					if (!cnt)
+						break;
+					if (lba == N42_SFTL_TRIM) {
+						for (k = 0; k < cnt; k++) {
+							u8 tbus, tcau;
+							u16 tpg;
+
+							if (!n42_translate_pos(je->lanes,
+									       (vba_pos + k) / 4,
+									       &tbus, &tcau, &tpg)) {
+								ret = push_req(s, cap, tbus, tcau,
+									       je->block, tpg, 0);
+								if (ret)
+									return ret;
+							}
+						}
+					}
+					vba_pos += cnt;
+				}
+			}
+		} else {
+			/* Open / type-4 / type-5 block: walk programmed pages until all lanes hit blank. */
+			u16 blank_lanes = 0;
+			u32 pos;
+
+			for (pos = 0; pos < total_pages; pos++) {
+				if (n42_translate_pos(je->lanes, pos, &bus, &cau, &pg))
+					break;
+				status = 0;
+				ret = reader->ops->read_page(reader->priv, bus, cau,
+							     je->block, pg, false,
+							     data, oob, &status);
+				if (ret)
+					break;
+				ret = push_req(s, cap, bus, cau, je->block, pg, 0);
+				if (ret)
+					return ret;
+				if (status == 0x49 && is_erased(oob, sizeof(oob))) {
+					blank_lanes |= BIT(pos % nlanes);
+					if (hweight16(blank_lanes) == nlanes)
+						break;
+				}
+				cond_resched();
+			}
+			/* Also include the last page of the block as non-closed proof. */
+			if (!n42_translate_pos(je->lanes, total_pages - 1, &bus, &cau, &pg)) {
+				ret = push_req(s, cap, bus, cau, je->block, pg, 0);
+				if (ret)
+					return ret;
+			}
+		}
+	}
+
+	/* Apply optional skip / limit windowing for multi-flight serial pulls. */
+	{
+		u32 skip = READ_ONCE(journal_skip);
+		u32 lim = READ_ONCE(journal_limit);
+
+		if (skip >= s->count) {
+			s->count = 0;
+		} else {
+			if (skip) {
+				memmove(s->reqs, s->reqs + skip,
+					(s->count - skip) * sizeof(*s->reqs));
+				s->count -= skip;
+			}
+			if (lim && lim < s->count)
+				s->count = lim;
+		}
+	}
+	return 0;
+}
+
+static int ppns_stream_open(struct inode *inode, struct file *file)
+{
+	enum n42_stream_kind kind = (uintptr_t)inode->i_private;
+	struct n42_ppns_stream *s;
+	struct n42_audit_data *d;
+	struct apple_ppn reader;
+	struct apple_ppn_ops ro_ops;
+	u8 *data = NULL;
+	u32 cap = 0;
+	int ret;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (file->f_mode & FMODE_WRITE)
+		return -EROFS;
+
+	ret = get_cached_audit(&d);
+	if (ret)
+		return ret;
+
+	s = kvzalloc(sizeof(*s), GFP_KERNEL);
+	data = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	if (!s || !data) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	mutex_init(&s->lock);
+
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = build_ro_reader(&reader, &ro_ops, NULL);
+	if (!ret) {
+		switch (kind) {
+		case N42_STREAM_VFL:
+			ret = build_vfl_reqs(&reader, &d->info.vfl_source, s, &cap, data);
+			break;
+		case N42_STREAM_CONTEXT:
+			ret = build_context_reqs(&reader, &d->info, s, &cap, data);
+			break;
+		case N42_STREAM_SUMMARIES:
+			ret = build_summary_reqs(&reader, d, s, &cap);
+			break;
+		case N42_STREAM_JOURNAL:
+			ret = build_journal_reqs(&reader, d, s, &cap, data);
+			break;
+		default:
+			ret = -EINVAL;
+			break;
+		}
+	}
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+
+	kfree(data);
+	if (ret) {
+		kvfree(s->reqs);
+		kvfree(s);
+		return ret;
+	}
+	file->private_data = s;
+	return stream_open(inode, file);
+
+fail:
+	kfree(data);
+	kvfree(s);
+	return ret;
+}
+
+static int ppns_stream_next(struct n42_ppns_stream *s)
+{
+	const struct n42_page_req *req = &s->reqs[s->next];
+	struct ppns_record *r = &s->record;
+	struct apple_ppn reader;
+	struct apple_ppn_ops ro_ops;
+	int ret, i;
+
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = build_ro_reader(&reader, &ro_ops, NULL);
+	if (!ret) {
+		r->status = 0;
+		ret = reader.ops->read_page(reader.priv, req->bus, req->cau,
+					    req->block, req->page, req->slc != 0,
+					    s->data, s->oob, &r->status);
+	}
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+
+	memcpy(r->magic, "PPNS", 4);
+	r->version = 1;
+	r->bus = req->bus;
+	r->cau = req->cau;
+	r->row = cpu_to_le32((req->slc ? BIT(23) : 0) | ((u32)req->cau << 19) |
+			     ((u32)req->block << 8) | req->page);
+
+	if ((!ret && r->status == 0x45) ||
+	    (ret == -EIO && req->slc && r->status == 0x61)) {
+		r->length = cpu_to_le32(0);
+		s->record_bytes = offsetof(struct ppns_record, raw);
+		return 0;
+	}
+	if (ret)
+		return ret;
+	if (r->status != 0x40 && r->status != 0x42 && r->status != 0x49)
+		return -EIO;
+
+	r->length = cpu_to_le32(sizeof(r->raw));
+	for (i = 0; i < 4; i++) {
+		u8 *dst = r->raw + 4112 * i;
+		const u8 *src = s->data + 4096 * i;
+
+		memcpy(dst, src, 1024);
+		memcpy(dst + 1024, s->oob + 16 * i, 16);
+		memcpy(dst + 1040, src + 1024, 3072);
+	}
+	s->record_bytes = sizeof(s->record);
+	return 0;
+}
+
+static ssize_t ppns_stream_read(struct file *file, char __user *out,
+				size_t count, loff_t *pos)
+{
+	struct n42_ppns_stream *s = file->private_data;
+	ssize_t ret;
+
+	if (!count)
+		return 0;
+	if (mutex_lock_interruptible(&s->lock))
+		return -ERESTARTSYS;
+	ret = s->error;
+	if (ret)
+		goto out;
+	if (s->offset == s->record_bytes) {
+		if (s->next >= s->count)
+			goto out;
+		ret = ppns_stream_next(s);
+		if (ret) {
+			s->error = ret;
+			goto out;
+		}
+		s->next++;
+		s->offset = 0;
+	}
+	ret = simple_read_from_buffer(out, count, &s->offset,
+				      &s->record, s->record_bytes);
+out:
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
+static int ppns_stream_release(struct inode *inode, struct file *file)
+{
+	struct n42_ppns_stream *s = file->private_data;
+
+	if (s) {
+		kvfree(s->reqs);
+		kvfree(s);
+	}
+	return 0;
+}
+
+static const struct file_operations ppns_stream_fops = {
+	.owner = THIS_MODULE,
+	.open = ppns_stream_open,
+	.read = ppns_stream_read,
+	.release = ppns_stream_release,
+};
+
+static int __init n42_map_audit_init(void)
+{
+	static_assert(sizeof(struct ppns_record) == 16 + 16448);
+	if (!of_machine_is_compatible("apple,n42ap"))
+		return 0;
+	audit_parent = bus_find_device(&platform_bus_type, NULL, NULL, match_controller);
+	if (!audit_parent)
+		return 0;
+	audit_child = bus_find_device(&platform_bus_type, NULL, audit_parent, match_child);
+	if (!audit_child) {
+		put_device(audit_parent);
+		audit_parent = NULL;
+		return 0;
+	}
+	audit_dir = debugfs_create_dir("n42_sftl", NULL);
+	if (IS_ERR_OR_NULL(audit_dir)) {
+		put_device(audit_child);
+		put_device(audit_parent);
+		audit_child = NULL;
+		audit_parent = NULL;
+		return PTR_ERR_OR_ZERO(audit_dir);
+	}
+	debugfs_create_file("audit", 0400, audit_dir, NULL, &audit_fops);
+	debugfs_create_file("vfl.ppns", 0400, audit_dir,
+			    (void *)(uintptr_t)N42_STREAM_VFL, &ppns_stream_fops);
+	debugfs_create_file("context.ppns", 0400, audit_dir,
+			    (void *)(uintptr_t)N42_STREAM_CONTEXT, &ppns_stream_fops);
+	debugfs_create_file("summaries.ppns", 0400, audit_dir,
+			    (void *)(uintptr_t)N42_STREAM_SUMMARIES, &ppns_stream_fops);
+	debugfs_create_file("journal.ppns", 0400, audit_dir,
+			    (void *)(uintptr_t)N42_STREAM_JOURNAL, &ppns_stream_fops);
+	debugfs_create_u32("journal_skip", 0600, audit_dir, &journal_skip);
+	debugfs_create_u32("journal_limit", 0600, audit_dir, &journal_limit);
+	return 0;
+}
+
+static void __exit n42_map_audit_exit(void)
+{
+	if (!audit_child)
+		return;
+	debugfs_remove_recursive(audit_dir);
+	mutex_lock(&audit_cache_lock);
+	kvfree(audit_cache);
+	audit_cache = NULL;
+	mutex_unlock(&audit_cache_lock);
+	put_device(audit_child);
+	put_device(audit_parent);
+}
+
+late_initcall(n42_map_audit_init);
+module_exit(n42_map_audit_exit);
+MODULE_DESCRIPTION("Read-only iPhone 5 (N42) SFTL/VFL state audit and PPNS capture");
+MODULE_LICENSE("GPL");

@@ -230,6 +230,17 @@ config MTD_APPLE_SFTL
 	  the LwVM partition parser, becomes a read-only disk of its own,
 	  applesftl<N>lwvm<P>. The other layouts are unchanged.
 
+config MTD_APPLE_SFTL_N42_CAPTURE
+	tristate "Read-only iPhone 5 (N42) SFTL/VFL capture and map audit"
+	depends on MTD_APPLE_SFTL && DEBUG_FS
+	default n
+	help
+	  Diagnostic read-only capture and audit drivers for the iPhone 5
+	  (N42, S5L8950X) 16 GB 12H321 PPN NAND, ported from Orchard's P105
+	  capture and map-audit modules. Exposes /dev/n42-capture and
+	  /sys/kernel/debug/n42_sftl/* using only the read_page provider
+	  callback; no program or erase operations are reachable.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL
