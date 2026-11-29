@@ -1272,11 +1272,24 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 		}
 		if (ended & lane)
 			return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u position %u: data after an ended lane", block, pos);
+		/*
+		 * 12H321 types every superblock from its own pages
+		 * (s_cxt_scan_diff, 0x80dd010c), not from the saved table: a
+		 * former context site that iOS erased at boot (it erases every
+		 * type-7 block the loaded base does not name) and then filled
+		 * with user data is a data block, and the journal replays it.
+		 * Only the saved role still says context.
+		 */
+		if (!pos && (sftl->oob[0] == 1 || sftl->oob[0] == 2)) {
+			sftl_trace(sftl, "context remnant block %u: saved as context, holds data (meta %16ph), left to the journal",
+				   block, sftl->oob);
+			return 0;
+		}
 		if (!pos && (!get_unaligned_le32(sftl->page) ||
 		    get_unaligned_le32(sftl->page) > SFTL_MAX_CONTEXTS ||
 		    get_unaligned_le32(sftl->page + 4) != block ||
 		    get_unaligned_le32(sftl->page + APPLE_PPN_PAGE_SIZE - 4) != sftl->geo->subblocks))
-			return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u: base %8ph, last word %u, superblocks %u", block, sftl->page, get_unaligned_le32(sftl->page + APPLE_PPN_PAGE_SIZE - 4), sftl->geo->subblocks);
+			return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u: base %8ph, last word %u, superblocks %u, meta %16ph", block, sftl->page, get_unaligned_le32(sftl->page + APPLE_PPN_PAGE_SIZE - 4), sftl->geo->subblocks, sftl->oob);
 		for (j = 0; j < 4; j++) {
 			const u8 *meta = sftl->oob + SFTL_META * j;
 			u32 offset = 4 * pos + j;
