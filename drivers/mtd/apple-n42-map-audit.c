@@ -29,6 +29,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mtd/apple-ppn.h>
 #include <linux/mtd/apple-ppn-access.h>
@@ -57,6 +58,9 @@
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
 #include <crypto/sha2.h>
 #include "apple-n42-lwvm-alloc.h"
+#endif
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+#include "apple-n42-reclaim-test.h"
 #endif
 
 #define N42_BUSES		2U
@@ -324,7 +328,7 @@ static int build_ro_reader(struct apple_ppn *reader, struct apple_ppn_ops *ro_op
 	    !live || live->dev != audit_parent || !live->access || !live->ops ||
 	    !live->ops->read_page ||
 	    (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) && live->ops->program_page) ||
-	    live->ops->erase_block ||
+	    (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST) && live->ops->erase_block) ||
 	    live->buses != N42_BUSES || live->caus != N42_CAUS ||
 	    live->blocks != N42_BLOCKS || live->pages != N42_NORMAL_PAGES)
 		return -ENODEV;
@@ -2917,6 +2921,270 @@ static const struct file_operations lwvm_create_fops = {
 	.llseek = default_llseek,
 };
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_FS_TEST */
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+/*
+ * Rung 5: erase and dirty-free reuse. Each command runs with the block
+ * device held, the SFTL write fence moved to the free LwVM root run
+ * (chunks 372..952) and put back afterwards:
+ *
+ *   show <block>                saved role, flags, wear and lanes
+ *   plan                        the block the next claim would erase
+ *   probe <lba> <seed>          one block: neighbour CRCs, claim (erase +
+ *                               verify), fill to its footer, neighbours
+ *                               unchanged, checkpoint, verify
+ *   write <lba> <count> <seed>  pattern pages
+ *   pad <lba> <seed>            rewrite the pattern from <lba> until the
+ *                               open block closes (same bytes)
+ *   checkpoint                  native checkpoint (at most 8 per boot)
+ *   verify <lba> <count> <seed> read back
+ */
+struct n42_rt_cmd {
+	struct n42_wt_ctx *w;
+	char op[12];
+	u32 a, b, c;
+};
+
+static u32 n42_rt_checkpoints;
+
+static void n42_rt_log_claims(struct n42_wt_ctx *w, struct apple_sftl *ftl,
+			      const struct n42_rt_write_result *r)
+{
+	u32 i;
+
+	n42_wt_log(w, "claims=%u reused %u->%u:", r->nr_claims, r->reused_before,
+		   r->reused_after);
+	for (i = 0; i < r->nr_claims; i++)
+		n42_wt_log(w, " %u", r->claims[i]);
+	n42_wt_log(w, "\n");
+}
+
+static int n42_rt_checkpoint(struct apple_sftl *ftl, struct n42_wt_ctx *w)
+{
+	struct apple_sftl_checkpoint_report rep;
+	int ret;
+
+	if (n42_rt_checkpoints >= N42_RT_MAX_CHECKPOINTS) {
+		n42_wt_log(w, "checkpoint: refused, %u already this boot\n", n42_rt_checkpoints);
+		return -EMLINK;
+	}
+	ret = apple_sftl_write_checkpoint(ftl, &rep);
+	if (!ret)
+		n42_rt_checkpoints++;
+	n42_wt_log(w, "checkpoint: ret=%d ctx %u -> %u records=%u pages=%u runs=%u reconciled closed=%u open=%u ckpt %llu -> %llu (#%u this boot)\n",
+		   ret, rep.old_ctx, rep.new_ctx, rep.nr_records, rep.nr_pages, rep.nr_runs,
+		   rep.reconciled_closed, rep.reconciled_open, rep.old_ckpt_seq,
+		   rep.new_ckpt_seq, n42_rt_checkpoints);
+	return ret;
+}
+
+static int n42_rt_probe(struct apple_sftl *ftl, struct n42_rt_cmd *c,
+			struct apple_sftl_inspect *insp, u8 *batch)
+{
+	struct n42_wt_ctx *w = c->w;
+	struct n42_rt_write_result r;
+	struct n42_rt_verify_result v;
+	u32 block, open, pos, reused, i, lane, count, nb[2], before[2][4], after[2][4];
+	u16 lanes, wear;
+	int ret;
+
+	apple_sftl_append_state(ftl, &open, &pos, &reused);
+	if (open != U32_MAX)
+		return -EBUSY;
+	ret = apple_sftl_reuse_plan(ftl, &block, &lanes, &wear);
+	n42_wt_log(w, "probe: plan ret=%d block=%u lanes=%#x wear=%u\n", ret, block, lanes, wear);
+	if (ret)
+		return ret;
+	nb[0] = block - 1;
+	nb[1] = block + 1 < 1046 ? block + 1 : 0;
+	for (i = 0; i < 2; i++)
+		if (nb[i] && apple_sftl_block_crc(ftl, nb[i], before[i]))
+			return -EIO;
+	count = hweight16(lanes) * 256 * 4 - 4;
+	ret = n42_rt_write(ftl, batch, c->a, count, c->b, false, &r);
+	n42_rt_log_claims(w, ftl, &r);
+	apple_sftl_append_state(ftl, &open, &pos, &reused);
+	n42_wt_log(w, "probe: wrote %u pages ret=%d fail_lba=%d err=%d open_after=%d\n",
+		   r.written, ret, (int)r.fail_lba, r.fail_err, (int)open);
+	if (ret)
+		return ret;
+	if (r.nr_claims != 1 || r.claims[0] != block || open != U32_MAX ||
+	    r.reused_after != r.reused_before + 1)
+		return -EBADMSG;
+	for (i = 0; i < 2; i++) {
+		if (!nb[i])
+			continue;
+		if (apple_sftl_block_crc(ftl, nb[i], after[i]))
+			return -EIO;
+		for (lane = 0; lane < 4; lane++) {
+			n42_wt_log(w, "footprint: block %u lane %u crc %08x -> %08x %s\n", nb[i], lane,
+				   before[i][lane], after[i][lane],
+				   before[i][lane] == after[i][lane] ? "same" : "CHANGED");
+			if (before[i][lane] != after[i][lane])
+				return -EBADMSG;
+		}
+	}
+	ret = n42_rt_checkpoint(ftl, w);
+	if (ret)
+		return ret;
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		return ret;
+	n42_wt_log(w, "probe: saved block %u role=%u flags=%#x wear %u -> %u\n", block,
+		   insp->roles[block], insp->block_flags[block], wear, insp->wear[block]);
+	if (insp->roles[block] != 3 || insp->wear[block] != wear + 1)
+		return -EBADMSG;
+	ret = n42_rt_verify(ftl, batch, c->a, count, c->b, &v);
+	n42_wt_log(w, "probe: verify %u/%u first_bad=%d ret=%d\n", v.matched, count,
+		   (int)v.first_bad, ret);
+	return ret;
+}
+
+static int n42_rt_op(struct apple_sftl *ftl, void *priv)
+{
+	struct n42_rt_cmd *c = priv;
+	struct n42_wt_ctx *w = c->w;
+	struct apple_sftl_info info;
+	struct apple_sftl_inspect *insp;
+	struct apple_sftl_lwvm *lw;
+	struct n42_rt_write_result r;
+	struct n42_rt_verify_result v;
+	u32 fs, fe, block, pos, reused;
+	u16 lanes, wear;
+	u8 *p, *b, *batch;
+	u64 t0 = ktime_get_ns();
+	int ret;
+
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	lw = kvzalloc(sizeof(*lw), GFP_KERNEL);
+	p = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	b = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	batch = kmalloc(4 * N42_WRITE_TEST_PAGE_BYTES, GFP_KERNEL);
+	if (!insp || !lw || !p || !b || !batch) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	apple_sftl_get_info(ftl, &info);
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		goto free;
+	if (info.read_only || insp->nr_torn || insp->vfl_degraded || insp->context_degraded) {
+		n42_wt_log(w, "RESULT: REFUSED (writer not clean)\n");
+		ret = -EROFS;
+		goto free;
+	}
+	ret = apple_sftl_read(ftl, N42_LWVM_PRIMARY_LBA, p);
+	if (!ret)
+		ret = apple_sftl_read(ftl, N42_LWVM_BACKUP_LBA, b);
+	if (!ret)
+		ret = n42_rt_root_free(p, b, (u64)info.disk_pages * N42_WRITE_TEST_PAGE_BYTES, lw);
+	if (ret) {
+		n42_wt_log(w, "RESULT: REFUSED (LwVM root run 372..952 not free in both copies, %d)\n", ret);
+		goto free;
+	}
+	ret = apple_sftl_set_reuse_dirty(ftl, true);
+	if (ret) {
+		n42_wt_log(w, "RESULT: REFUSED (dirty-free reuse unavailable, %d)\n", ret);
+		goto free;
+	}
+	apple_sftl_get_write_fence(ftl, &fs, &fe);
+	apple_sftl_set_write_fence(ftl, N42_RT_LBA_START, N42_RT_LBA_END);
+	if (!strcmp(c->op, "show")) {
+		block = c->a;
+		ret = block && block < insp->subblocks ? 0 : -EINVAL;
+		if (!ret)
+			n42_wt_log(w, "show: block %u role=%u flags=%#x wear=%u lanes=%#x ckpt_start=%llu\n",
+				   block, insp->roles[block], insp->block_flags[block],
+				   insp->wear[block], insp->block_lanes[block], insp->checkpoint_start);
+	} else if (!strcmp(c->op, "plan")) {
+		ret = apple_sftl_reuse_plan(ftl, &block, &lanes, &wear);
+		n42_wt_log(w, "plan: ret=%d block=%u lanes=%#x wear=%u\n", ret, block, lanes, wear);
+	} else if (!strcmp(c->op, "probe")) {
+		ret = n42_rt_probe(ftl, c, insp, batch);
+	} else if (!strcmp(c->op, "write")) {
+		ret = n42_rt_write(ftl, batch, c->a, c->b, c->c, false, &r);
+		n42_rt_log_claims(w, ftl, &r);
+		n42_wt_log(w, "write: [%u,+%u) seed=%#x wrote=%u ret=%d fail_lba=%d err=%d\n",
+			   c->a, c->b, c->c, r.written, ret, (int)r.fail_lba, r.fail_err);
+	} else if (!strcmp(c->op, "pad")) {
+		ret = n42_rt_pad_close(ftl, batch, c->a, c->b, &r);
+		n42_wt_log(w, "pad: from %u seed=%#x rewrote=%u closed=%d ret=%d\n",
+			   c->a, c->b, r.written, r.closed, ret);
+	} else if (!strcmp(c->op, "checkpoint")) {
+		ret = n42_rt_checkpoint(ftl, w);
+	} else if (!strcmp(c->op, "verify")) {
+		ret = n42_rt_verify(ftl, batch, c->a, c->b, c->c, &v);
+		n42_wt_log(w, "verify: [%u,+%u) seed=%#x matched=%u first_bad=%d ret=%d\n",
+			   c->a, c->b, c->c, v.matched, (int)v.first_bad, ret);
+	} else {
+		ret = -EINVAL;
+	}
+	apple_sftl_set_write_fence(ftl, fs, fe);
+	apple_sftl_append_state(ftl, &block, &pos, &reused);
+	apple_sftl_get_info(ftl, &info);
+	n42_wt_log(w, "state: open=%d pos=%u reused=%u seq=%llu ckpt=%llu ms=%llu fence back [%u,%u)\n",
+		   (int)block, pos, reused, info.sequence, info.checkpoint_sequence,
+		   div_u64(ktime_get_ns() - t0, NSEC_PER_MSEC), fs, fe);
+	n42_wt_log(w, "RESULT: %s (%s %d)\n", ret ? "FAIL" : "PASS", c->op, ret);
+free:
+	kfree(batch);
+	kfree(b);
+	kfree(p);
+	kvfree(lw);
+	kvfree(insp);
+	return ret;
+}
+
+static ssize_t reclaim_test_write(struct file *file, const char __user *in,
+				  size_t count, loff_t *pos)
+{
+	struct n42_wt_ctx ctx = {};
+	struct n42_rt_cmd c = { .w = &ctx };
+	char cmd[80];
+	int ret, n;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, in, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	n = sscanf(strim(cmd), "%11s %i %i %i", c.op, &c.a, &c.b, &c.c);
+	if (n < 1 ||
+	    (!strcmp(c.op, "probe") && n != 3) || (!strcmp(c.op, "pad") && n != 3) ||
+	    (!strcmp(c.op, "show") && n != 2) ||
+	    ((!strcmp(c.op, "write") || !strcmp(c.op, "verify")) && n != 4))
+		return -EINVAL;
+	mutex_lock(&n42_wt_lock);
+	ctx.report = kvzalloc(N42_WT_REPORT_SIZE, GFP_KERNEL);
+	if (!ctx.report) {
+		mutex_unlock(&n42_wt_lock);
+		return -ENOMEM;
+	}
+	ctx.report_cap = N42_WT_REPORT_SIZE;
+	n42_wt_log(&ctx, "reclaim_test: %s %u %u %#x (root run [%u,%u))\n", c.op, c.a, c.b,
+		   c.c, N42_RT_LBA_START, N42_RT_LBA_END);
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = apple_sftl_block_exec(audit_child, n42_rt_op, &c);
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+	kvfree(n42_wt_report);
+	n42_wt_report = ctx.report;
+	n42_wt_report_len = ctx.report_len;
+	pr_info("n42_sftl reclaim_test %s: %s (rc=%d)\n", c.op, ret ? "FAIL" : "PASS", ret);
+	mutex_unlock(&n42_wt_lock);
+	return ret ? ret : (ssize_t)count;
+}
+
+static const struct file_operations reclaim_test_fops = {
+	.owner = THIS_MODULE,
+	.read = write_test_read,
+	.write = reclaim_test_write,
+	.llseek = default_llseek,
+};
+#endif /* CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST */
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST */
 
 static int __init n42_map_audit_init(void)
@@ -2973,6 +3241,9 @@ static int __init n42_map_audit_init(void)
 #endif
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
 	debugfs_create_file("lwvm_create", 0600, audit_dir, NULL, &lwvm_create_fops);
+#endif
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+	debugfs_create_file("reclaim_test", 0600, audit_dir, NULL, &reclaim_test_fops);
 #endif
 	return 0;
 }

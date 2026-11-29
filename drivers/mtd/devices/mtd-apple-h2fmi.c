@@ -1761,13 +1761,16 @@ static int h2fmi_probe(struct platform_device *pdev)
 	if (!h2fmi_geometry_writable(&fmi->bus[0].geometry))
 		fmi->read_only = true;
 	/*
-	 * Step-1 N42 write test: program-only through SFTL debugfs; keep erase
-	 * commands and raw /dev/mtd* writes physically disabled.
+	 * N42 write tests: SFTL only, raw /dev/mtd* writes stay disabled. Erase
+	 * stays physically disabled too, except under the rung-5 reclaim test,
+	 * where SFTL erases blank dirty-free blocks below block 1046. The
+	 * single-row erase is the one the 12H321 iBEC queues for its last row
+	 * (6A D7; 67 D7 for the rows before it, iBEC 0xbff08106).
 	 */
 	if (IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) &&
 	    fmi->bus[0].geometry.caus == 2 &&
 	    fmi->bus[0].geometry.blocks == H2FMI_N42_BLOCKS) {
-		fmi->no_erase = true;
+		fmi->no_erase = !IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST);
 		fmi->raw_mtd_ro = true;
 	}
 	fmi->ndies = H2FMI_BUSES * fmi->bus[0].geometry.caus;

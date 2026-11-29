@@ -302,6 +302,21 @@ config MTD_APPLE_SFTL_N42_FS_TEST
 
 	  Leave disabled in all normal builds.
 
+config MTD_APPLE_SFTL_N42_RECLAIM_TEST
+	bool "Fenced iPhone 5 (N42) rung-5 erase and dirty-free reuse test"
+	depends on MTD_APPLE_SFTL_N42_FS_TEST && MTD_APPLE_SFTL_N42_CHECKPOINT_TEST
+	default n
+	help
+	  Enable the Phase-3 Rung-5 test. The H2FMI driver offers its
+	  single-row erase on N42 (blocks 1..1045 only, as before), and
+	  /sys/kernel/debug/n42_sftl/reclaim_test writes, pads, checkpoints
+	  and verifies patterns in the free LwVM root run 372..952 with the
+	  writer taking only blank dirty-free blocks, erased and verified
+	  first. The native clean pool and every block with live data are
+	  left alone; live data is never moved.
+
+	  Leave disabled in all normal builds.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL
