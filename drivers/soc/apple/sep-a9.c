@@ -1143,6 +1143,7 @@ struct sep_a9 {
 	/* Raw OOL exchange (debugfs rawx), one request at a time, under cfg_lock. */
 	struct completion raw_done;
 	bool raw_waiting;
+	bool raw_busy;			/* one rawx request at a time, under cfg_lock */
 	int raw_ep;
 	u8 raw_tag;
 	u8 raw_seq;
@@ -2029,7 +2030,7 @@ static void sep_xart_work(struct work_struct *work)
 		return;
 	}
 
-	mutex_lock(&sep->cfg_lock);
+	/* No cfg_lock here: SBIO and keystore senders hold it while sepOS calls xART. */
 	mutex_lock(&sep->lock);
 	if (!sep->xart_pending || sep->xart_stopped) {
 		goto out_locked;
@@ -2184,7 +2185,6 @@ static void sep_xart_work(struct work_struct *work)
 		dev_warn(sep->dev,
 			 "xart-ram: stopped; request not acknowledged (%d, committed=%u)\n",
 			 ret, committed);
-	mutex_unlock(&sep->cfg_lock);
 	memzero_explicit(&request, sizeof(request));
 	memzero_explicit(&raw, sizeof(raw));
 	memzero_explicit(scratch, SEP_XART_OOL_SIZE);
@@ -3520,7 +3520,7 @@ static const struct file_operations sep_dbg_arts_start_fops = {
  * many bytes from offset 0 of the SEP->AP buffer.  The SEP status is the
  * param byte of the reply message.
  */
-#define SEP_RAW_TIMEOUT_MS	6000
+#define SEP_RAW_TIMEOUT_MS	20000
 
 static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 				  size_t count, loff_t *ppos)
@@ -3541,6 +3541,11 @@ static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);
+	if (sep->raw_busy) {
+		mutex_unlock(&sep->cfg_lock);
+		return -EBUSY;
+	}
+	sep->raw_busy = true;
 	sep->raw_len = 0;
 	sep->raw_reply = 0;
 	if (!sep->running) {
@@ -3580,9 +3585,17 @@ static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 	if (!ret)
 		ret = sep_tx_drain(sep, before, "rawx ep %#04x tag %#04x",
 				   hdr[0], hdr[1]);
-	if (!ret && !wait_for_completion_timeout(&sep->raw_done,
-				msecs_to_jiffies(SEP_RAW_TIMEOUT_MS)))
-		ret = -ETIMEDOUT;
+	if (!ret) {
+		/*
+		 * sepOS may call back into the AP (xART) before it answers, and
+		 * that responder takes cfg_lock: do not hold it while waiting.
+		 */
+		mutex_unlock(&sep->cfg_lock);
+		if (!wait_for_completion_timeout(&sep->raw_done,
+					msecs_to_jiffies(SEP_RAW_TIMEOUT_MS)))
+			ret = -ETIMEDOUT;
+		mutex_lock(&sep->cfg_lock);
+	}
 	mutex_lock(&sep->lock);
 	sep->raw_waiting = false;
 	mutex_unlock(&sep->lock);
@@ -3598,6 +3611,7 @@ static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 		 hdr[0], hdr[1], sep->raw_seq, len, ret, sep->raw_reply);
 out:
 	sep->raw_ret = ret;
+	sep->raw_busy = false;
 	mutex_unlock(&sep->cfg_lock);
 	return ret ? ret : count;
 }
@@ -3634,6 +3648,165 @@ static const struct file_operations sep_dbg_rawx_fops = {
 	.open = simple_open,
 	.read = sep_dbg_rawx_read,
 	.write = sep_dbg_rawx_write,
+};
+
+/*
+ * xart-store: the responder's whole volatile store as one binary image, so
+ * userspace can keep it on disk and put it back on the next boot.
+ *	read:  the current image
+ *	write: load an image; only before the xart-ram opt-in of this boot
+ * Layout, little-endian: "XAS1"; for USER then SEP: u32 valid, u32 len, data;
+ * u32 locker count; per locker: u32 namespace, 16-byte UUID, u32 len, data.
+ * The image holds sepOS anti-replay state: root only, never logged.
+ */
+static ssize_t sep_dbg_xart_store_read(struct file *file, char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	size_t cap = 16 + 2 * (8 + SEP_XART_MAX_PAYLOAD) +
+		     ARRAY_SIZE(sep->xart_locker) * (24 + SEP_XART_MAX_PAYLOAD);
+	unsigned int i, lockers = 0;
+	size_t n = 0;
+	ssize_t ret;
+	u8 *out;
+
+	out = kvzalloc(cap, GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	mutex_lock(&sep->lock);
+	memcpy(out, "XAS1", 4);
+	n = 4;
+	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
+		size_t len = sep->xart_record_valid[i] ? sep->xart_record_len[i] : 0;
+
+		put_unaligned_le32(sep->xart_record_valid[i], out + n);
+		put_unaligned_le32(len, out + n + 4);
+		memcpy(out + n + 8, sep->xart_record[i], len);
+		n += 8 + len;
+	}
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++)
+		lockers += sep->xart_locker[i].used;
+	put_unaligned_le32(lockers, out + n);
+	n += 4;
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
+		if (!sep->xart_locker[i].used)
+			continue;
+		put_unaligned_le32(sep->xart_locker[i].ns, out + n);
+		memcpy(out + n + 4, sep->xart_locker[i].uuid, 16);
+		put_unaligned_le32(sep->xart_locker[i].len, out + n + 20);
+		memcpy(out + n + 24, sep->xart_locker[i].data,
+		       sep->xart_locker[i].len);
+		n += 24 + sep->xart_locker[i].len;
+	}
+	mutex_unlock(&sep->lock);
+	ret = simple_read_from_buffer(ubuf, count, ppos, out, n);
+	memzero_explicit(out, cap);
+	kvfree(out);
+	return ret;
+}
+
+static ssize_t sep_dbg_xart_store_write(struct file *file,
+					const char __user *ubuf, size_t count,
+					loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	unsigned int i, lockers;
+	size_t n = 4;
+	int ret = -EINVAL;
+	u8 *in;
+
+	if (*ppos || count < 24 || count > SZ_1M)
+		return -EINVAL;
+	in = vmemdup_user(ubuf, count);
+	if (IS_ERR(in))
+		return PTR_ERR(in);
+	mutex_lock(&sep->cfg_lock);
+	mutex_lock(&sep->lock);
+	if (sep->xart_ran) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (memcmp(in, "XAS1", 4))
+		goto out;
+	/* Validate the whole image before changing anything. */
+	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
+		u32 len;
+
+		if (n + 8 > count)
+			goto out;
+		len = get_unaligned_le32(in + n + 4);
+		if (len > SEP_XART_MAX_PAYLOAD || n + 8 + len > count)
+			goto out;
+		n += 8 + len;
+	}
+	if (n + 4 > count)
+		goto out;
+	lockers = get_unaligned_le32(in + n);
+	n += 4;
+	if (lockers > ARRAY_SIZE(sep->xart_locker))
+		goto out;
+	for (i = 0; i < lockers; i++) {
+		u32 len;
+
+		if (n + 24 > count)
+			goto out;
+		len = get_unaligned_le32(in + n + 20);
+		if (get_unaligned_le32(in + n) > 1 ||
+		    len > SEP_XART_MAX_PAYLOAD || n + 24 + len > count)
+			goto out;
+		n += 24 + len;
+	}
+	if (n != count)
+		goto out;
+
+	n = 4;
+	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
+		u32 valid = get_unaligned_le32(in + n);
+		u32 len = get_unaligned_le32(in + n + 4);
+
+		memzero_explicit(sep->xart_record[i], SEP_XART_MAX_PAYLOAD);
+		memcpy(sep->xart_record[i], in + n + 8, len);
+		sep->xart_record_len[i] = len;
+		sep->xart_record_valid[i] = valid && len;
+		n += 8 + len;
+	}
+	n += 4;
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
+		kfree_sensitive(sep->xart_locker[i].data);
+		memset(&sep->xart_locker[i], 0, sizeof(sep->xart_locker[i]));
+	}
+	ret = 0;
+	for (i = 0; i < lockers; i++) {
+		u32 len = get_unaligned_le32(in + n + 20);
+		u8 *copy = kmemdup(in + n + 24, len ?: 1, GFP_KERNEL);
+
+		if (!copy) {
+			ret = -ENOMEM;
+			break;
+		}
+		sep->xart_locker[i].data = copy;
+		sep->xart_locker[i].len = len;
+		sep->xart_locker[i].ns = get_unaligned_le32(in + n);
+		memcpy(sep->xart_locker[i].uuid, in + n + 4, 16);
+		sep->xart_locker[i].used = true;
+		n += 24 + len;
+	}
+	dev_info(sep->dev, "xart-store: loaded user=%u sep=%u lockers=%u (%d)\n",
+		 sep->xart_record_valid[0], sep->xart_record_valid[1], lockers,
+		 ret);
+out:
+	mutex_unlock(&sep->lock);
+	mutex_unlock(&sep->cfg_lock);
+	memzero_explicit(in, count);
+	kvfree(in);
+	return ret ? ret : count;
+}
+
+static const struct file_operations sep_dbg_xart_store_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sep_dbg_xart_store_read,
+	.write = sep_dbg_xart_store_write,
 };
 
 static int sep_pwrstate_read(u32 *val);
@@ -4648,6 +4821,8 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 	debugfs_create_file("arts-manifest", 0200, sep->dbg, sep,
 			    &sep_dbg_arts_manifest_fops);
 	debugfs_create_file("rawx", 0600, sep->dbg, sep, &sep_dbg_rawx_fops);
+	debugfs_create_file("xart-store", 0600, sep->dbg, sep,
+			    &sep_dbg_xart_store_fops);
 	debugfs_create_file("arts-start", 0600, sep->dbg, sep,
 			    &sep_dbg_arts_start_fops);
 	debugfs_create_file("start", 0200, sep->dbg, sep, &sep_dbg_start_fops);
