@@ -40,6 +40,11 @@
  *  - Above 45 C on the battery gauge it drops to 100 mA, and stays there
  *    until below 40 C. Missing/failed temperature also selects this fallback.
  *    iBEC's charge table ends at 45 C. This is derating, not charge inhibition.
+ *    On the D1972 a reading outside -20..+70 C counts as missing, and it
+ *    takes three cool readings in a row to leave the fallback.
+ *
+ * The temperature is the battery gauge's ("battery", POWER_SUPPLY_PROP_TEMP),
+ * on every chip; this driver reads no PMU ADC channel.
  */
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -65,6 +70,16 @@
 #define HOT_DECI_C		450
 #define COOL_DECI_C		400
 
+/*
+ * temp_guard (D1972 / iPhone 5): the battery temperature is the gauge's, over
+ * HDQ.  A reading outside -20..+70 C is no reading at all, and leaving the
+ * 100 mA fallback takes COOL_SAMPLES cool readings in a row, so neither a
+ * corrupt word nor a single good one between failures moves the limit up.
+ */
+#define GUARD_MIN_DECI_C	(-200)
+#define GUARD_MAX_DECI_C	700
+#define COOL_SAMPLES		3
+
 struct pmu_chg_chip {
 	const char *name;
 	u8 status_reg;
@@ -75,6 +90,7 @@ struct pmu_chg_chip {
 	unsigned int max_ma;
 	u8 (*ma_to_code)(unsigned int ma);
 	unsigned int (*code_to_ma)(u8 code);
+	bool temp_guard;
 };
 
 /* D1946: iBEC's encoding, 0x9ff0c618..0x9ff0c662 (register 0x3d) */
@@ -144,6 +160,7 @@ static const struct pmu_chg_chip pmu_chg_d1972 = {
 	.max_ma     = ILIM_HARD_MAX_MA,
 	.ma_to_code = d1972_ma_to_code,
 	.code_to_ma = d1972_code_to_ma,
+	.temp_guard = true,
 };
 
 static bool armed;
@@ -168,6 +185,7 @@ struct pmu_chg {
 	bool online;
 	bool was_armed;
 	bool hot;
+	u8 cool_samples;		/* temp_guard: cool readings in a row */
 	u8 logged_code;			/* last "would set" logged, to say it once */
 };
 
@@ -229,11 +247,59 @@ static void pmu_chg_ramp(struct pmu_chg *c, u8 cur, u8 target)
 	}
 }
 
+static bool pmu_chg_battery_hot_guarded(struct pmu_chg *c)
+{
+	union power_supply_propval t = {};
+	struct power_supply *bat = power_supply_get_by_name("battery");
+	int ret = -ENODEV;
+
+	if (bat) {
+		ret = power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &t);
+		power_supply_put(bat);
+		if (!ret && (t.intval < GUARD_MIN_DECI_C || t.intval > GUARD_MAX_DECI_C))
+			ret = -ERANGE;
+	}
+
+	if (ret) {
+		/* no reading: the 100 mA fallback, and the cool count starts over */
+		if (!c->hot)
+			dev_warn(c->dev, "battery temperature unavailable (%d%s): input limited to 100 mA\n",
+				 ret == -ERANGE ? t.intval : ret,
+				 ret == -ERANGE ? " deci-C, out of range" : "");
+		c->hot = true;
+		c->cool_samples = 0;
+		return true;
+	}
+
+	if (t.intval > HOT_DECI_C) {
+		if (!c->hot)
+			dev_warn(c->dev, "battery at %s%d.%d C: input limited to 100 mA\n",
+				 t.intval < 0 ? "-" : "", abs(t.intval) / 10, abs(t.intval) % 10);
+		c->hot = true;
+		c->cool_samples = 0;
+	} else if (c->hot) {
+		if (t.intval < COOL_DECI_C && ++c->cool_samples >= COOL_SAMPLES) {
+			c->hot = false;
+			c->cool_samples = 0;
+			dev_info(c->dev, "battery back to %s%d.%d C (%d readings in a row)\n",
+				 t.intval < 0 ? "-" : "", abs(t.intval) / 10,
+				 abs(t.intval) % 10, COOL_SAMPLES);
+		} else if (t.intval >= COOL_DECI_C) {
+			c->cool_samples = 0;
+		}
+	}
+	return c->hot;
+}
+
 static bool pmu_chg_battery_hot(struct pmu_chg *c)
 {
 	union power_supply_propval t;
-	struct power_supply *bat = power_supply_get_by_name("battery");
+	struct power_supply *bat;
 
+	if (c->chip->temp_guard)
+		return pmu_chg_battery_hot_guarded(c);
+
+	bat = power_supply_get_by_name("battery");
 	if (!bat) {
 		c->hot = true;
 		return true;
