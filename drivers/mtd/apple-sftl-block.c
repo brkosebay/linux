@@ -34,6 +34,7 @@ struct sftl_disk {
 	unsigned int id;
 	bool dead;
 	bool writable;
+	bool n42_install;	/* header writes checked as Orchard's receiver makes them */
 	struct sftl_piece *pieces[APPLE_SFTL_LWVM_MAX_PARTS];
 };
 
@@ -97,6 +98,78 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+/*
+ * N42 install: Orchard's USB receiver writes the host's new LwVM header
+ * through this disk, the copy at LBA 4095 first, then the primary at LBA 0.
+ * The write fence never covers those pages; such a write passes only when
+ * n42_lwvm_header_write_ok() takes it, behind a one-page fence of its own.
+ * After the primary the fence becomes the entries of the new header.
+ */
+static int sftl_n42_header_write(struct sftl_disk *sftl, u32 lba)
+{
+	struct device *dev = disk_to_dev(sftl->disk);
+	u32 ranges[N42_INSTALL_MAX_RANGES][2], slots[N42_INSTALL_MAX_RANGES], nr, keep[4][2], nr_keep, i;
+	struct apple_sftl_lwvm *lw;
+	struct apple_sftl_info info;
+	u8 *p, *b;
+	u64 media;
+	int ret;
+
+	apple_sftl_get_info(sftl->ftl, &info);
+	media = (u64)info.disk_pages * SFTL_LOGICAL_BYTES;
+	lw = kvzalloc(sizeof(*lw), GFP_NOIO);
+	p = kmalloc(SFTL_LOGICAL_BYTES, GFP_NOIO);
+	b = kmalloc(SFTL_LOGICAL_BYTES, GFP_NOIO);
+	ret = lw && p && b ? 0 : -ENOMEM;
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, N42_LWVM_PRIMARY_LBA, p);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, N42_LWVM_BACKUP_LBA, b);
+	if (!ret)
+		ret = n42_lwvm_header_write_ok(p, b, sftl->buffer, lba, media, lw);
+	if (ret) {
+		dev_warn(dev, "N42 install: LwVM header write to LBA %u refused (%d)\n", lba, ret);
+		ret = -EPERM;
+		goto out;
+	}
+	nr_keep = apple_sftl_get_write_fences(sftl->ftl, keep);
+	if (!keep[0][0] && !keep[0][1])
+		nr_keep = 0;
+	if (nr_keep == 4)
+		nr_keep = 3;	/* the header page takes the last slot for this write */
+	keep[nr_keep][0] = lba;
+	keep[nr_keep][1] = lba + 1;
+	apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])keep, nr_keep + 1);
+	ret = apple_sftl_write(sftl->ftl, lba, sftl->buffer, 1);
+	apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])keep, nr_keep);
+	dev_info(dev, "N42 install: LwVM header %s (LBA %u) written: %d\n",
+		 lba ? "copy" : "primary", lba, ret);
+	if (ret || lba)
+		goto out;
+	ret = n42_lwvm_install_ranges(sftl->buffer, media, lw, ranges, slots, &nr);
+	if (!ret)
+		ret = apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])ranges, nr);
+	for (i = 0; !ret && i < nr; i++)
+		dev_info(dev, "N42 fs-test: write fence [%u,%u) = LwVM partition %u\n",
+			 ranges[i][0], ranges[i][1], slots[i]);
+out:
+	kfree(b);
+	kfree(p);
+	kvfree(lw);
+	return ret;
+}
+#endif
+
+static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int count)
+{
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+	if (sftl->n42_install && (first == 0 || (first <= 4095 && first + count > 4095)))
+		return count == 1 ? sftl_n42_header_write(sftl, first) : -EPERM;
+#endif
+	return apple_sftl_write(sftl->ftl, first, sftl->buffer, count);
+}
+
 /* Preserve untouched sectors at both ends and collect up to four 4 KiB
  * pages per physical program. Request segments can split a logical page.
  */
@@ -126,8 +199,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 
 			if (logical != cached) {
 				if (count == 4) {
-					ret = apple_sftl_write(sftl->ftl, first,
-							       sftl->buffer, count);
+					ret = sftl_write_pages(sftl, first, count);
 					if (ret)
 						return ret;
 					count = 0;
@@ -150,7 +222,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 		}
 	}
 	if (count) {
-		ret = apple_sftl_write(sftl->ftl, first, sftl->buffer, count);
+		ret = sftl_write_pages(sftl, first, count);
 		if (ret)
 			return ret;
 	}
@@ -456,6 +528,10 @@ static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk 
 	dev_info(&pdev->dev, "N42 fs-test: dirty-free reuse %s (%d)\n", ret ? "off" : "on", ret);
 #endif
 out:
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+	/* Header writes from the installer are checked, with or without an entry yet. */
+	sftl->n42_install = ok;
+#endif
 	kfree(header);
 	kvfree(lw);
 	kvfree(insp);

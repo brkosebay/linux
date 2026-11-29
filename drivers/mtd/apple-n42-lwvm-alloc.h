@@ -411,4 +411,45 @@ static inline int n42_lwvm_install_ranges(const u8 *header, u64 media, struct ap
 	return *nr ? 0 : -ENOENT;
 }
 
+
+/*
+ * A header write through the block device, as Orchard's USB receiver makes
+ * it: the copy at the end of chunk 0 (LBA 4095) first, then the primary
+ * (LBA 0), each the host's new header. Allowed only when the pair now on the
+ * medium is sound and NEXT only adds Linux or XBOOTLDR entries over free
+ * chunks inside the install windows (the receiver's own rule, with the N42
+ * windows on top), and, for the primary, NEXT is the copy just written.
+ * Rewriting the bytes already there is allowed too.
+ */
+static inline int n42_lwvm_header_write_ok(const u8 *primary, const u8 *backup, const u8 *next,
+					   u32 lba, u64 media, struct apple_sftl_lwvm *lw)
+{
+	u32 ranges[N42_INSTALL_MAX_RANGES][2], slots[N42_INSTALL_MAX_RANGES], nr, had, have, i;
+	int ret;
+
+	if (lba != N42_LWVM_PRIMARY_LBA && lba != N42_LWVM_BACKUP_LBA)
+		return -EINVAL;
+	if (!memcmp(lba ? backup : primary, next, N42_LWVM_BYTES))
+		return 0;
+	if (lba == N42_LWVM_PRIMARY_LBA ? memcmp(backup, next, N42_LWVM_BYTES) :
+					  memcmp(primary, backup, N42_LWVM_BYTES))
+		return -EPERM;
+	ret = n42_lwvm_check(primary, primary, media, lw);
+	if (ret)
+		return ret;
+	if (!n42_lwvm_only_adds(primary, next, &had, &have) ||
+	    get_unaligned_le64(next + N42_LWVM_MEDIA) != media)
+		return -EPERM;
+	for (i = had; i < have; i++) {
+		const u8 *e = next + N42_LWVM_PARTS + i * N42_LWVM_PART_BYTES;
+
+		if (memcmp(e, n42_lwvm_linux_type, 16) && memcmp(e, n42_lwvm_xbootldr_type, 16))
+			return -EPERM;
+	}
+	ret = n42_lwvm_check(next, next, media, lw);
+	if (ret)
+		return ret;
+	return n42_lwvm_install_ranges(next, media, lw, ranges, slots, &nr);
+}
+
 #endif
