@@ -325,8 +325,13 @@
 	 */
 	/delete-node/ serial@2a00000;
 
+	/*
+	 * s5l8950x: the driver runs Apple's own HDQ transaction here (iBEC
+	 * and AppleHDQGasGaugeControl): 0xC0 for a 0, an echo check, 0xF9
+	 * threshold, hi-lo-hi 16-bit reads.
+	 */
 	battery: hdq@2a00000 {
-		compatible = "apple,s5l8940x-hdq-battery";
+		compatible = "apple,s5l8950x-hdq-battery", "apple,s5l8940x-hdq-battery";
 		reg = <0x2a00000 0x1000>;
 		clocks = <&uart5_ps>;
 		status = "okay";
