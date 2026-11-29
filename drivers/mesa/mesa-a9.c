@@ -1,0 +1,3002 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Apple A9 Mesa (Touch ID) sensor: AP-side power, patch and capture transport.
+ *
+ * The normal iOS path was recovered from libBKDM1, AppleMesa and
+ * AppleMesaSEPDriver.  biometrickitd's initSensor first resets the sensor:
+ * reset type 2, the sensor's 16-byte status record as SBIO 0x17, then for
+ * command mode 1 / sensor type 0x6e the paired session 0x15 -> sensor 0x72 ->
+ * 0x16 and 0x42 -> sensor 0x73 -> 0x18, the SensorID-0x3350 patch from 0x5f,
+ * the two encrypted parameter records 0x5d/0x5c, 0x01 and 0x1f.  Only then
+ * does it load this unit's signed FDR calibration: 0x5b, the 28-byte 0x63
+ * reply, the parameters again, and the 12-byte platform serial with 0x48
+ * last.  One prepare write runs that order as a single state machine (the
+ * flow core below) and stops at the first failure it does not recognize.
+ * This driver keeps calibration and session material volatile, uploads the
+ * patch as one SPI transfer, and can then acquire one volatile 19,668-byte
+ * frame with the proven StartCapture/readSensorData/Pause sequence.  A
+ * normal match continues through Apple's 0x09 result fetch, 0x1f
+ * operation-state query and observed asynchronous SBIO notifications before
+ * the bounded cancel. The frame and all opaque result buffers are never
+ * exposed by debugfs, logged, hashed or retained after the transfer.
+ *
+ * No provisioning, persistent-key, sensor-NVM write, reset or HV-boost command
+ * exists here. Calibration, session material and patch bytes remain in kernel
+ * memory and are explicitly erased. The calibration input must be the signed
+ * blob pulled read-only from this same unit's iOS FDR service.
+ *
+ * The driver is inert unless loaded with mesa_a9.enable=1. Even then probe
+ * only acquires resources: it does not enable a rail, request a transfer or
+ * touch the bus. Bring-up goes through /sys/kernel/debug/mesa-a9:
+ *
+ *   arm        write 1 once per boot, or 0 for a safe disarm
+ *   power      write "on" or "off"
+ *   status     read one legacy status poll (requires arm and power)
+ *   calibration write the same-unit signed FDR blob (binary, write-only)
+ *              while the sensor is off; it is sent only from inside prepare
+ *   prepare    write "run" once: reset/status/0x17 -> session -> patch ->
+ *              parameters -> commit -> calibration
+ *   patch-hex  write the hex reply bytes from SBIO 0x5f
+ *   patch      write "apply" once, keeping power on after success
+ *   capture    write "once"; acquire and immediately erase one frame
+ *   state      read-only snapshot
+ *   irq-count  read-only interrupt counter
+ *
+ * Every mutating operation requires CAP_SYS_RAWIO; status does too, because
+ * it is the only operation that transacts with the sensor. The IRQ handler
+ * never transacts and never takes the driver mutex.
+ *
+ * The device tree is deliberately not part of this change. The driver needs
+ * only standard SPI-child resources: a "vdd-1v8" and a "vdd-3v0" supply, an
+ * optional interrupt whose trigger comes from firmware, and spi-max-frequency.
+ * See docs/sep/workstreams/mesa-driver-implementation.md for the gate list.
+ */
+
+#include <linux/atomic.h>
+#include <linux/capability.h>
+#include <linux/ctype.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/errno.h>
+#include <linux/fs.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/kstrtox.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/overflow.h>
+#include <linux/property.h>
+#include <linux/regulator/consumer.h>
+#include <linux/spi/spi.h>
+#include <linux/string.h>
+#include <linux/types.h>
+#include <linux/uaccess.h>
+#include <linux/unaligned.h>
+#include <linux/vmalloc.h>
+
+#include <linux/apple-sep-a9.h>
+
+/* >>> MESA_A9_STATUS_CORE_BEGIN (host-testable: tools/sep/mesa_test.py) */
+/*
+ * Host-testable half of the driver: the only sensor frame that exists in this
+ * slice, and its parser. tools/sep/mesa_test.py lifts this block, compiles it
+ * with a small prelude and runs tools/sep/mesa_status_test.c against it, so
+ * the tests drive this code and not a copy of it. Nothing here may use a
+ * kernel API, or the block stops compiling on the host.
+ */
+#define MESA_A9_STATUS_XFER_LEN	23
+#define MESA_A9_STATUS_ECHO_LEN	7
+#define MESA_A9_STATUS_DATA_LEN	16
+
+/* Response header at rx[7..10]; rx[9] is the one "??" byte. */
+#define MESA_A9_STATUS_HDR0	0x80
+#define MESA_A9_STATUS_HDR1	0x20
+#define MESA_A9_STATUS_HDR3	0x10
+
+/* Volatile session-transform sizes and the proven j71t sensor class. */
+#define MESA_A9_KX_LEN			40
+#define MESA_A9_COUNTER_RESPONSE_LEN	64
+#define MESA_A9_SENSOR_REPLY_OVERHEAD	11
+#define MESA_A9_SENSOR_PAYLOAD_OFFSET	9
+#define MESA_A9_MODE1_SENSOR_TYPE	0x6e
+
+/* Status payload offsets, relative to rx[7]. */
+#define MESA_A9_STATUS_ST_STATE		7
+#define MESA_A9_STATUS_ST_STATUS	8
+#define MESA_A9_STATUS_ST_FLAGS9	9
+#define MESA_A9_STATUS_ST_FLAGS11	11
+#define MESA_A9_STATUS_ST_CONTEXT	12
+
+/*
+ * The whole request: tx[0..6] = 80 10 00 07 00 00 00 (opcode 0x10, total
+ * length 7 as a little-endian u32, then three zero bytes). Bytes 7..22 are
+ * 0xff, as in AppleSamsungSPI PIO: the sensor answers with 16 status bytes
+ * after seven echo/dummy bytes.
+ */
+static const u8 mesa_a9_status_tx[MESA_A9_STATUS_XFER_LEN] = {
+	0x80, 0x10, 0x00, 0x07, 0x00, 0x00, 0x00,
+	/* AppleSamsungSPI PIO pads the 7-byte TX to 23 clocks with 0xff. */
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
+struct mesa_a9_status {
+	u8 raw[MESA_A9_STATUS_DATA_LEN];	/* rx[7..22], untouched */
+	u8 state;				/* raw[7] */
+	u8 status;				/* raw[8], state-machine status */
+	u8 flags9;				/* raw[9] */
+	u8 flags11;				/* raw[11] */
+	u32 context;				/* raw[12..15], LE */
+};
+
+#define MESA_A9_IMAGE_RESULT_LEN	192
+
+/* Scalar fields AppleMesaSEPDriver consumes from SBIO 0x07's 192-byte reply. */
+struct mesa_a9_image_result {
+	u16 error_raw;
+	u32 assessment;
+	u8 image_for_enroll;
+	u8 image_for_match;
+	u8 result_flags;
+	u32 purpose;
+	u32 feedback;
+	u32 contrast_bits;
+	u32 brightness_bits;
+	u32 feature_strength_bits;
+	u32 pixel_outliers;
+	u8 dirt_on_sensor;
+	u8 notification_selector;
+	u64 processing_start;
+	u64 processing_end;
+};
+
+static inline u32 mesa_a9_le32(const u8 *p)
+{
+	return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 |
+	       (u32)p[3] << 24;
+}
+
+static inline u64 mesa_a9_le64(const u8 *p)
+{
+	return (u64)mesa_a9_le32(p) | (u64)mesa_a9_le32(p + 4) << 32;
+}
+
+static inline int mesa_a9_image_result_parse(const u8 *raw, size_t len,
+					      struct mesa_a9_image_result *result)
+{
+	if (!raw || !result || len != MESA_A9_IMAGE_RESULT_LEN)
+		return -EPROTO;
+
+	memset(result, 0, sizeof(*result));
+	result->error_raw = (u16)raw[0] | (u16)raw[1] << 8;
+	result->assessment = mesa_a9_le32(raw + 2);
+	result->image_for_enroll = raw[6];
+	result->image_for_match = raw[7];
+	result->result_flags = raw[8];
+	result->purpose = mesa_a9_le32(raw + 0x0e);
+	result->feedback = mesa_a9_le32(raw + 0x12);
+	result->contrast_bits = mesa_a9_le32(raw + 0x18);
+	result->brightness_bits = mesa_a9_le32(raw + 0x1c);
+	result->feature_strength_bits = mesa_a9_le32(raw + 0x20);
+	result->pixel_outliers = mesa_a9_le32(raw + 0x24);
+	result->dirt_on_sensor = raw[0x40];
+	result->notification_selector = raw[0x51];
+	result->processing_start = mesa_a9_le64(raw + 0x75);
+	result->processing_end = mesa_a9_le64(raw + 0x7d);
+	return 0;
+}
+
+static inline bool mesa_a9_status_valid(const u8 *rx, size_t len)
+{
+	if (len != MESA_A9_STATUS_XFER_LEN)
+		return false;
+
+	return rx[MESA_A9_STATUS_ECHO_LEN + 0] == MESA_A9_STATUS_HDR0 &&
+	       rx[MESA_A9_STATUS_ECHO_LEN + 1] == MESA_A9_STATUS_HDR1 &&
+	       rx[MESA_A9_STATUS_ECHO_LEN + 3] == MESA_A9_STATUS_HDR3;
+}
+
+/*
+ * Validate first, then copy. On failure the caller's structure is not touched,
+ * so a stale status can never be mistaken for a fresh one.
+ */
+static inline int mesa_a9_status_parse(const u8 *rx, size_t len,
+				       struct mesa_a9_status *st)
+{
+	const u8 *raw;
+
+	if (!mesa_a9_status_valid(rx, len))
+		return -EPROTO;
+
+	raw = rx + MESA_A9_STATUS_ECHO_LEN;
+	memcpy(st->raw, raw, MESA_A9_STATUS_DATA_LEN);
+	st->state = raw[MESA_A9_STATUS_ST_STATE];
+	st->status = raw[MESA_A9_STATUS_ST_STATUS];
+	st->flags9 = raw[MESA_A9_STATUS_ST_FLAGS9];
+	st->flags11 = raw[MESA_A9_STATUS_ST_FLAGS11];
+	st->context = (u32)raw[MESA_A9_STATUS_ST_CONTEXT + 0] |
+		      (u32)raw[MESA_A9_STATUS_ST_CONTEXT + 1] << 8 |
+		      (u32)raw[MESA_A9_STATUS_ST_CONTEXT + 2] << 16 |
+		      (u32)raw[MESA_A9_STATUS_ST_CONTEXT + 3] << 24;
+
+	return 0;
+}
+
+/* Reflected CRC-16/IBM, polynomial 0xa001 and initial value zero. */
+static inline u16 mesa_a9_crc16(const u8 *data, size_t len)
+{
+	u16 crc = 0;
+	size_t i;
+	unsigned int bit;
+
+	for (i = 0; i < len; i++) {
+		crc ^= data[i];
+		for (bit = 0; bit < 8; bit++)
+			crc = (crc & 1) ? (crc >> 1) ^ 0xa001 : crc >> 1;
+	}
+
+	return crc;
+}
+
+/*
+ * AppleMesa accepts a transform reply only after validating the trailing
+ * little-endian CRC over every preceding byte.  The 40 or 64 opaque result
+ * bytes are copied verbatim from offset nine; no word swap or other transform
+ * occurs between the sensor and SBIO.
+ */
+static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
+						   u8 *output,
+						   size_t output_len)
+{
+	u16 expected;
+
+	if (!rx || !output || !output_len ||
+	    len != output_len + MESA_A9_SENSOR_REPLY_OVERHEAD)
+		return -EPROTO;
+
+	expected = (u16)rx[len - 2] | (u16)rx[len - 1] << 8;
+	if (mesa_a9_crc16(rx, len - 2) != expected)
+		return -EBADMSG;
+
+	memcpy(output, rx + MESA_A9_SENSOR_PAYLOAD_OFFSET, output_len);
+	return 0;
+}
+
+/* <<< MESA_A9_STATUS_CORE_END */
+
+/* >>> MESA_A9_FLOW_CORE_BEGIN (host-testable: tools/sep/test-mesa-full4.py) */
+/*
+ * Apple's cold command-mode-1 order as one deterministic state machine.  The
+ * kernel runs one step at a time and reports only its errno, the command that
+ * failed and the SEP application status; this block picks the next step.  It
+ * never sees a payload, so tools/sep/test-mesa-full4.py replays sanitized
+ * transcripts against the code that ships.  No kernel API may appear here.
+ *
+ * biometrickitd initSensor (libBKDM1 0x20a1dbbc0):
+ *   cachePatch         no user command unless MesaCustomPatch.binary exists
+ *   resetSensor        user cmd 2 -> resetSensorAndCheckProvisioning:
+ *                      reset type 2, status, 0x17, type-1 0x15/0x72/0x16,
+ *                      0x42/0x73/0x18, 0x5f + patch, 0x5d/0x5c, 0x01, 0x1f
+ *   cacheSensorInfo    user cmd 0x35, a local copy
+ *   loadCalibrationData -> setCalibrationData(setSensorParams=1, FDR):
+ *                      0x5b, 0x63 (28 bytes), 0x5d/0x5c, 0x48 last
+ *
+ * initSensor reaches loadCalibrationData even when all three resetSensor
+ * calls failed.  This port makes one reset attempt.  It continues to the
+ * calibration only after the one session failure already observed on this
+ * unit, the type-1 0x16 rejected with SEP status 0x16 (Apple's failcode 8).
+ * Apple's failcode-8 type-3 retry and the two further resetSensor calls are
+ * not run: Mesa8 got 0x2d and Mesa-full1 0x16 on that branch.  Any other
+ * failure stops before 0x5b.  j71t has no modulation-ratio, so no 0x61.
+ */
+#define MESA_A9_FAILCODE_COLD		4
+#define MESA_A9_FAILCODE_TYPE1		8
+#define MESA_A9_SEP_RELOAD_REQUIRED	0x12d
+#define MESA_A9_SEP_CAL_SIGNATURE	0x12e
+#define MESA_A9_SEP_CAL_SERIAL		0x12f
+
+enum mesa_a9_step {
+	MESA_A9_STEP_NONE,
+	MESA_A9_STEP_RESET,		/* reset type 2: full rail cycle */
+	MESA_A9_STEP_STATUS,		/* physical status: generation, type */
+	MESA_A9_STEP_REPORT,		/* SBIO 0x17 */
+	MESA_A9_STEP_PAIR,		/* 0x15(type 1), sensor 0x72, 0x16 */
+	MESA_A9_STEP_COUNTER,		/* 0x42, sensor 0x73, 0x18 */
+	MESA_A9_STEP_PATCH_FETCH,	/* SBIO 0x5f(type 2) */
+	MESA_A9_STEP_PATCH_LOAD,	/* sensor 0x06, raw upload, 0x29 */
+	MESA_A9_STEP_PARAMS,		/* 0x5d/0x5c, sensor 0x50 carriers */
+	MESA_A9_STEP_COMMIT,		/* SBIO 0x01 */
+	MESA_A9_STEP_OPSTATE,		/* SBIO 0x1f */
+	MESA_A9_STEP_CAL_LOAD,		/* SBIO 0x5b */
+	MESA_A9_STEP_CAL_INFO,		/* SBIO 0x63 */
+	MESA_A9_STEP_CAL_PARAMS,	/* 0x5d/0x5c, sensor 0x50 carriers */
+	MESA_A9_STEP_CAL_SERIAL,	/* SBIO 0x48 */
+	MESA_A9_STEP_DONE,
+	MESA_A9_STEP_STOP,
+	MESA_A9_STEP_COUNT,
+};
+
+enum mesa_a9_stop {
+	MESA_A9_STOP_NONE,
+	MESA_A9_STOP_TRANSPORT,		/* SPI, rail or GenericTransfer failure */
+	MESA_A9_STOP_PROTOCOL,		/* length, CRC or sensor invariant */
+	MESA_A9_STOP_SEP_STATUS,	/* unrecognized SEP application status */
+	MESA_A9_STOP_UNSUPPORTED,	/* not generation 1 / type 0x6e */
+	MESA_A9_STOP_RELOAD,		/* 0x12d: Apple reloads; not implemented */
+	MESA_A9_STOP_CAL_SIGNATURE,	/* 0x5b -> 0x12e */
+	MESA_A9_STOP_CAL_SERIAL,	/* 0x5b -> 0x12f */
+	MESA_A9_STOP_SESSION_FAILED,	/* calibrated after the recognized failure */
+	MESA_A9_STOP_GATE,		/* a step was requested before its gate */
+	MESA_A9_STOP_COUNT,
+};
+
+static const char *const mesa_a9_step_names[MESA_A9_STEP_COUNT] = {
+	"none", "reset", "status", "report", "pair", "counter",
+	"patch_fetch", "patch_load", "params", "commit", "opstate",
+	"cal_load", "cal_info", "cal_params", "cal_serial", "done", "stop",
+};
+
+static const char *const mesa_a9_stop_names[MESA_A9_STOP_COUNT] = {
+	"none", "transport", "protocol", "sep_status", "unsupported",
+	"reload_branch", "cal_signature", "cal_serial", "session_failed",
+	"gate",
+};
+
+struct mesa_a9_flow_result {
+	int ret;			/* 0 or a negative errno */
+	u8 failed_cmd;			/* SBIO or sensor command, else 0 */
+	u32 sep_status;			/* SEP application status, else 0 */
+	u8 command_mode;		/* STATUS: 1..4 from status byte 12 */
+	u8 sensor_type;			/* STATUS: composite sensor type */
+};
+
+struct mesa_a9_flow {
+	enum mesa_a9_step step;		/* issued, result pending; or terminal */
+	enum mesa_a9_step stop_step;
+	enum mesa_a9_stop stop_reason;
+	int stop_ret;
+	u8 stop_cmd;
+	u32 stop_sep_status;
+	unsigned int steps;		/* steps issued, terminal excluded */
+	u32 failcode;			/* AppleMesaSEPDriver this+0x1f4 */
+	bool status_parsed;		/* handleSensorStatus set generation */
+	bool status_reported;		/* 0x17 accepted */
+	bool session_complete;		/* 0x1f accepted */
+	bool session_failed;		/* the recognized type-1 failure */
+	bool calibration_loaded;	/* 0x5b accepted */
+	bool calibration_complete;	/* 0x48 sent, rejected or skipped */
+	bool serial_rejected;		/* 0x48 answered with an SEP status */
+};
+
+static inline const char *mesa_a9_step_name(enum mesa_a9_step step)
+{
+	return step < MESA_A9_STEP_COUNT ? mesa_a9_step_names[step] : "invalid";
+}
+
+static inline const char *mesa_a9_stop_name(enum mesa_a9_stop stop)
+{
+	return stop < MESA_A9_STOP_COUNT ? mesa_a9_stop_names[stop] : "invalid";
+}
+
+/* The only (command, SEP status) pair after which calibration may follow. */
+static inline bool mesa_a9_flow_recognized_failure(
+		const struct mesa_a9_flow_result *r)
+{
+	return r->failed_cmd == 0x16 && r->ret == -EIO &&
+	       r->sep_status == 0x16;
+}
+
+/*
+ * setCalibrationData refuses without a parsed generation (this+0x204), and
+ * initSensor reaches it only after resetSensor has returned: with the session
+ * complete or, here, after the one recognized failure.  0x5b is sent once.
+ */
+static inline bool mesa_a9_flow_calibration_gate(const struct mesa_a9_flow *flow)
+{
+	return flow->status_parsed && flow->status_reported &&
+	       (flow->session_complete || flow->session_failed) &&
+	       !flow->calibration_loaded;
+}
+
+/* Defence in depth for the executor: may this step be run now? */
+static inline bool mesa_a9_flow_step_allowed(const struct mesa_a9_flow *flow,
+					     enum mesa_a9_step step)
+{
+	if (flow->step != step)
+		return false;
+	switch (step) {
+	case MESA_A9_STEP_RESET:
+		return flow->steps == 1;
+	case MESA_A9_STEP_CAL_LOAD:
+		return mesa_a9_flow_calibration_gate(flow);
+	case MESA_A9_STEP_CAL_INFO:
+	case MESA_A9_STEP_CAL_PARAMS:
+	case MESA_A9_STEP_CAL_SERIAL:
+		return flow->calibration_loaded;
+	case MESA_A9_STEP_NONE:
+	case MESA_A9_STEP_DONE:
+	case MESA_A9_STEP_STOP:
+	case MESA_A9_STEP_COUNT:
+		return false;
+	default:
+		return flow->status_parsed || step == MESA_A9_STEP_STATUS;
+	}
+}
+
+static inline enum mesa_a9_stop mesa_a9_flow_classify(
+		const struct mesa_a9_flow_result *r)
+{
+	if (r->ret == -EIO && r->sep_status == MESA_A9_SEP_RELOAD_REQUIRED)
+		return MESA_A9_STOP_RELOAD;
+	if (r->ret == -EIO && r->sep_status)
+		return MESA_A9_STOP_SEP_STATUS;
+	if (r->ret == -EPROTO || r->ret == -EBADMSG || r->ret == -ENODEV)
+		return MESA_A9_STOP_PROTOCOL;
+	if (r->ret == -EOPNOTSUPP)
+		return MESA_A9_STOP_UNSUPPORTED;
+	if (r->ret == -EPERM)
+		return MESA_A9_STOP_GATE;
+	return MESA_A9_STOP_TRANSPORT;
+}
+
+static inline enum mesa_a9_step mesa_a9_flow_stop(
+		struct mesa_a9_flow *flow, enum mesa_a9_stop reason,
+		const struct mesa_a9_flow_result *r)
+{
+	flow->stop_step = flow->step;
+	flow->stop_reason = reason;
+	flow->stop_ret = r ? r->ret : 0;
+	flow->stop_cmd = r ? r->failed_cmd : 0;
+	flow->stop_sep_status = r ? r->sep_status : 0;
+	flow->step = MESA_A9_STEP_STOP;
+	return flow->step;
+}
+
+static inline enum mesa_a9_step mesa_a9_flow_begin(struct mesa_a9_flow *flow)
+{
+	memset(flow, 0, sizeof(*flow));
+	/* resetSensorAndCheckProvisioning stores failcode 4 before the reset. */
+	flow->failcode = MESA_A9_FAILCODE_COLD;
+	flow->step = MESA_A9_STEP_RESET;
+	flow->steps = 1;
+	return flow->step;
+}
+
+/* Consume the pending step's result and issue the next step exactly once. */
+static inline enum mesa_a9_step mesa_a9_flow_next(
+		struct mesa_a9_flow *flow, const struct mesa_a9_flow_result *r)
+{
+	enum mesa_a9_step next;
+
+	if (flow->step == MESA_A9_STEP_DONE || flow->step == MESA_A9_STEP_STOP)
+		return flow->step;	/* terminal: no retry */
+	if (flow->step == MESA_A9_STEP_NONE || flow->step >= MESA_A9_STEP_COUNT ||
+	    flow->steps >= MESA_A9_STEP_COUNT)
+		return mesa_a9_flow_stop(flow, MESA_A9_STOP_GATE, r);
+
+	switch (flow->step) {
+	case MESA_A9_STEP_STATUS:
+		if (r->ret)
+			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
+		if (r->command_mode < 1 || r->command_mode > 4)
+			return mesa_a9_flow_stop(flow, MESA_A9_STOP_PROTOCOL, r);
+		flow->status_parsed = true;
+		if (r->command_mode != 1 ||
+		    r->sensor_type != MESA_A9_MODE1_SENSOR_TYPE)
+			return mesa_a9_flow_stop(flow, MESA_A9_STOP_UNSUPPORTED, r);
+		next = MESA_A9_STEP_REPORT;
+		break;
+	case MESA_A9_STEP_PAIR:
+		if (!r->ret) {
+			next = MESA_A9_STEP_COUNTER;
+			break;
+		}
+		if (!mesa_a9_flow_recognized_failure(r))
+			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
+		/* performKeyExchange: mode 1, type 0x6e, session type 1. */
+		flow->failcode = MESA_A9_FAILCODE_TYPE1;
+		flow->session_failed = true;
+		next = MESA_A9_STEP_CAL_LOAD;
+		break;
+	case MESA_A9_STEP_CAL_LOAD:
+		if (r->ret == -EIO && r->sep_status == MESA_A9_SEP_CAL_SIGNATURE)
+			return mesa_a9_flow_stop(flow, MESA_A9_STOP_CAL_SIGNATURE, r);
+		if (r->ret == -EIO && r->sep_status == MESA_A9_SEP_CAL_SERIAL)
+			return mesa_a9_flow_stop(flow, MESA_A9_STOP_CAL_SERIAL, r);
+		if (r->ret)
+			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
+		flow->calibration_loaded = true;
+		next = MESA_A9_STEP_CAL_INFO;
+		break;
+	case MESA_A9_STEP_CAL_SERIAL:
+		/*
+		 * Apple logs and ignores a rejected 0x48.  An SEP application
+		 * status is that case; any other failure means the mailbox is
+		 * no longer trustworthy and the flow stops.
+		 */
+		if (r->ret && !(r->ret == -EIO && r->sep_status))
+			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
+		flow->serial_rejected = r->ret != 0;
+		flow->calibration_complete = true;
+		if (flow->session_failed)
+			return mesa_a9_flow_stop(flow, MESA_A9_STOP_SESSION_FAILED,
+						 NULL);
+		flow->step = MESA_A9_STEP_DONE;
+		return flow->step;
+	default:
+		if (r->ret)
+			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
+		if (flow->step == MESA_A9_STEP_REPORT)
+			flow->status_reported = true;
+		if (flow->step == MESA_A9_STEP_OPSTATE)
+			flow->session_complete = true;
+		next = flow->step + 1;
+		break;
+	}
+
+	if (next == MESA_A9_STEP_CAL_LOAD && !mesa_a9_flow_calibration_gate(flow))
+		return mesa_a9_flow_stop(flow, MESA_A9_STOP_GATE, NULL);
+	flow->step = next;
+	flow->steps++;
+	return next;
+}
+/* <<< MESA_A9_FLOW_CORE_END */
+
+/* Never ask the bus for more than the ADT's spi-frequency. */
+#define MESA_A9_XFER_HZ_MAX	8000000
+
+/* Apple startup allows three sanity checks; this experiment takes only one. */
+#define MESA_A9_STATUS_MAX_ATTEMPTS 1
+
+/* Proven AppleMesa command frames and bounds. */
+#define MESA_A9_PATCH_MAX		(64 * 1024)
+#define MESA_A9_PATCH_POLL_MS		1000
+#define MESA_A9_CAPTURE_WAIT_MS		30000
+#define MESA_A9_POLL_INTERVAL_MS	10
+#define MESA_A9_FRAME_LEN		19668
+#define MESA_A9_SENSOR_ID		0x3350
+#define MESA_A9_PATCH_DONE_STATUS	0x29
+#define MESA_A9_MATCH_FLAGS		9
+#define MESA_A9_USER_ID			501
+#define MESA_A9_MATCH_MODE_LEN		68
+#define MESA_A9_IMAGE_INIT_LEN		151
+#define MESA_A9_MATCH_RESULT_LEN		3234
+#define MESA_A9_BACKGROUND_RESULT_LEN	3214
+#define MESA_A9_OPERATION_STATE_LEN	2
+#define MESA_A9_NOTIFY_SETTLE_MS	50
+#define MESA_A9_SESSION_WAIT_MS		1000
+#define MESA_A9_COUNTER_CHALLENGE_LEN	12
+#define MESA_A9_ENCRYPTED_PARAM_MAX	54
+#define MESA_A9_ENCRYPTED_FRAME_LEN	64
+#define MESA_A9_ENCRYPTED_CRC_OFFSET	62
+#define MESA_A9_CALIBRATION_MAX		0xfffc
+#define MESA_A9_CALIBRATION_INFO_LEN	28
+#define MESA_A9_CALIBRATION_SOURCE_FDR	3
+
+static const u8 mesa_a9_patch_setup_tx[] = {
+	0x80, 0x06, 0x00, 0x07, 0x00, 0x00, 0x00,
+};
+
+static const u8 mesa_a9_capture_start_tx[] = {
+	0x80, 0x40, 0x00, 0x07, 0x00, 0x00, 0x00,
+};
+
+static const u8 mesa_a9_capture_pause_tx[] = {
+	0x80, 0x41, 0x00, 0x07, 0x00, 0x00, 0x00,
+};
+
+/* Power sequencing delays from AppleMesa_setSensorPower (static analysis). */
+#define MESA_A9_ON_1V8_US	1000
+#define MESA_A9_ON_3V0_MS	100
+#define MESA_A9_OFF_3V0_US	1000
+#define MESA_A9_OFF_DEFAULT_MS	1000
+#define MESA_A9_OFF_MAX_MS	5000
+
+struct mesa_a9 {
+	struct device *dev;
+	struct spi_device *spi;
+	struct regulator *vdd_1v8;
+	struct regulator *vdd_3v0;
+
+	/*
+	 * One mutex for power sequencing and the status transfer. The IRQ
+	 * handler does not take it, so disable_irq() under this lock cannot
+	 * deadlock against the handler.
+	 */
+	struct mutex lock;
+
+	struct dentry *dbg;
+
+	bool armed;
+	bool arm_used;			/* arm is one-way per boot */
+	bool powered;
+	bool vdd_1v8_on;
+	bool vdd_3v0_on;
+	bool irq_requested;
+	bool irq_enabled;
+	bool mode_supported;
+	bool configured;		/* spi_setup() done at first transfer */
+
+	u32 bus_hz;			/* DT spi-max-frequency */
+	u32 xfer_hz;			/* clamped to MESA_A9_XFER_HZ_MAX */
+	u32 power_off_ms;
+
+	atomic_t irq_count;
+	unsigned long last_irq;
+
+	unsigned int status_attempts;
+	int last_status_err;
+	bool last_status_valid;
+	u8 last_rx[MESA_A9_STATUS_XFER_LEN];
+	struct mesa_a9_status last_status;
+
+	/*
+	 * Formatted output of the last status poll. A read that starts at
+	 * offset 0 performs exactly one poll and fills this; later chunks of
+	 * the same read sequence are served from here, so a short userspace
+	 * buffer cannot turn one read into several transfers.
+	 */
+	char status_text[768];
+	size_t status_text_len;
+
+	u8 *patch_buf;
+	size_t patch_len;
+	int patch_half;
+	bool patch_attempted;
+	bool patch_loaded;
+	u16 patch_version;
+	int patch_result;
+	u8 *calibration_buf;
+	size_t calibration_len;
+	bool calibration_attempted;
+	bool calibration_applied;
+	int calibration_result;
+	u32 calibration_sep_status;
+	size_t calibration_info_len;
+	bool calibration_device_serial_sent;
+	bool calibration_device_serial_skipped;
+	bool calibration_gate_met;
+	bool calibration_params_complete;
+	struct mesa_a9_flow flow;
+	bool session_attempted;
+	bool session_ready;
+	bool session_exchange_complete;
+	bool session_counter_complete;
+	bool session_pairing_skipped;
+	bool session_params_complete;
+	bool session_commit_complete;
+	bool session_fallback_attempted;
+	bool session_fallback_complete;
+	bool session_teardown_attempted;
+	bool session_teardown_complete;
+	int session_result;
+	u8 session_failed_cmd;
+	u32 session_sep_status;
+	u32 session_initial_sep_status;
+	u32 session_teardown_sep_status;
+	u32 session_exchange_type;
+	u32 session_prepare_failcode;
+	unsigned int session_sensor_crc_ok;
+	unsigned int session_status_reports;
+	unsigned int session_status_samples;
+	unsigned int session_sensor_power_cycles;
+	size_t session_patch_len;
+	u8 session_command_mode;
+	u8 session_sensor_type;
+	u16 session_commit_value;
+
+	bool capture_attempted;
+	bool capture_complete;
+	size_t capture_len;
+	int capture_result;
+	unsigned int capture_polls;
+
+	bool relay_attempted;
+	bool relay_complete;
+	int relay_result;
+	u8 relay_failed_cmd;
+	u32 relay_sep_status;
+	size_t relay_reply_len;
+	bool match_result_fetched;
+	bool match_identity_found;
+	u16 match_operation_state;
+	u16 match_processing_error;
+	u32 match_assessment;
+	u32 match_feedback;
+	u32 match_purpose;
+	u8 match_image_eligible;
+	u8 match_dirt_on_sensor;
+	unsigned int match_notifications;
+	unsigned int match_background_fetches;
+};
+
+/*
+ * Every debugfs write and the status read pass through these two helpers.
+ * Both run with mesa->lock held. The mutating entry points (arm, power) are
+ * additionally write-only debugfs files (0200); state and irq-count are pure
+ * memory reads and need no capability.
+ */
+static int mesa_a9_may_mutate(void)
+{
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+
+	return 0;
+}
+
+static int mesa_a9_guard(struct mesa_a9 *mesa, bool require_power)
+{
+	int ret = mesa_a9_may_mutate();
+
+	if (ret)
+		return ret;
+	if (!mesa->armed)
+		return -EACCES;
+	if (require_power && !mesa->powered)
+		return -ENODEV;
+
+	return 0;
+}
+
+static void mesa_a9_hex(char *out, size_t out_size, const u8 *data, size_t len)
+{
+	size_t i, used = 0;
+
+	if (!out_size)
+		return;
+
+	out[0] = '\0';
+	for (i = 0; i < len; i++) {
+		int n = scnprintf(out + used, out_size - used, "%s%02x",
+				  i ? " " : "", data[i]);
+
+		if (!n)
+			break;
+		used += n;
+	}
+}
+
+static void mesa_a9_irq_enable_locked(struct mesa_a9 *mesa);
+static void mesa_a9_irq_disable_locked(struct mesa_a9 *mesa);
+
+/*
+ * Power on: 1V8, 1 ms, 3V0, 100 ms. If 3V0 fails, 1V8 goes back off before
+ * the error is returned. The per-rail flags make a partial state explicit and
+ * keep regulator_disable() balanced (the regulator core warns on unbalanced
+ * disables).
+ */
+static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
+{
+	bool enabled_1v8 = false;
+	int ret;
+
+	if (mesa->powered) {
+		mesa_a9_irq_enable_locked(mesa);
+		return 0;
+	}
+
+	if (!mesa->vdd_1v8_on) {
+		ret = regulator_enable(mesa->vdd_1v8);
+		if (ret) {
+			dev_err(mesa->dev, "1v8 enable failed: %d\n", ret);
+			return ret;
+		}
+		mesa->vdd_1v8_on = true;
+		enabled_1v8 = true;
+	}
+
+	usleep_range(MESA_A9_ON_1V8_US, MESA_A9_ON_1V8_US + 250);
+
+	if (!mesa->vdd_3v0_on) {
+		ret = regulator_enable(mesa->vdd_3v0);
+		if (ret) {
+			dev_err(mesa->dev,
+				"3v0 enable failed: %d; rolling 1v8 back off\n",
+				ret);
+			if (enabled_1v8 && !regulator_disable(mesa->vdd_1v8))
+				mesa->vdd_1v8_on = false;
+			return ret;
+		}
+		mesa->vdd_3v0_on = true;
+	}
+
+	msleep(MESA_A9_ON_3V0_MS);
+	mesa->powered = true;
+	/* Keep a potentially floating sensor IRQ disabled until both rails have
+	 * settled. Firmware owns its trigger type; this only controls delivery.
+	 */
+	mesa_a9_irq_enable_locked(mesa);
+	dev_info(mesa->dev, "power on: 1v8 then 3v0 (%u ms settle)\n",
+		 MESA_A9_ON_3V0_MS);
+
+	return 0;
+}
+
+/*
+ * Power off: 3V0, 1 ms, 1V8, configured delay (default 1000 ms). Handles a
+ * partial state: each rail is only disabled if this driver enabled it.
+ */
+static void mesa_a9_power_off_locked(struct mesa_a9 *mesa)
+{
+	bool any = mesa->vdd_1v8_on || mesa->vdd_3v0_on;
+
+	/* Stop new sensor events before removing either rail. */
+	mesa_a9_irq_disable_locked(mesa);
+
+	if (mesa->vdd_3v0_on) {
+		if (regulator_disable(mesa->vdd_3v0))
+			dev_err(mesa->dev, "3v0 disable failed\n");
+		else
+			mesa->vdd_3v0_on = false;
+	}
+
+	if (any)
+		usleep_range(MESA_A9_OFF_3V0_US, MESA_A9_OFF_3V0_US + 250);
+
+	if (mesa->vdd_1v8_on) {
+		if (regulator_disable(mesa->vdd_1v8))
+			dev_err(mesa->dev, "1v8 disable failed\n");
+		else
+			mesa->vdd_1v8_on = false;
+	}
+
+	mesa->powered = false;
+	mesa->last_status_valid = false;
+	/* The Mesa patch is RAM-only and disappears with either rail. */
+	mesa->patch_loaded = false;
+	mesa->patch_version = 0;
+
+	if (any) {
+		msleep(mesa->power_off_ms);
+		dev_info(mesa->dev, "power off: 3v0 then 1v8 (%u ms)\n",
+			 mesa->power_off_ms);
+	}
+}
+
+/*
+ * AppleMesaSEPDriver::resetSensor always asks the physical Mesa provider for
+ * reset type 2 before resetSensorAndLoadPatch/prepareSession.  AppleMesa maps
+ * that selector to command 0x15, "Power cycle the sensor": on j71t this is a
+ * complete 3V0/1V8 rail cycle using the board delays above, not the short
+ * 0x14 SPI reset.  A failed UID exchange is retried only after this boundary.
+ */
+static int mesa_a9_session_power_cycle_locked(struct mesa_a9 *mesa)
+{
+	int ret;
+
+	mesa_a9_power_off_locked(mesa);
+	if (mesa->vdd_1v8_on || mesa->vdd_3v0_on)
+		return -EIO;
+
+	ret = mesa_a9_power_on_locked(mesa);
+	if (!ret)
+		mesa->session_sensor_power_cycles++;
+
+	return ret;
+}
+
+static void mesa_a9_irq_enable_locked(struct mesa_a9 *mesa)
+{
+	if (mesa->irq_requested && !mesa->irq_enabled) {
+		enable_irq(mesa->spi->irq);
+		mesa->irq_enabled = true;
+	}
+}
+
+static void mesa_a9_irq_disable_locked(struct mesa_a9 *mesa)
+{
+	if (mesa->irq_enabled) {
+		disable_irq(mesa->spi->irq);
+		mesa->irq_enabled = false;
+	}
+}
+
+/*
+ * The handler counts and times the edge. It never powers a rail, never talks
+ * to the sensor, never logs per interrupt and never takes mesa->lock, so it
+ * cannot deadlock with disable_irq() or with the status path. Trigger type is
+ * whatever firmware put on the interrupt; no IRQF_TRIGGER_* flag is passed.
+ */
+static irqreturn_t mesa_a9_irq(int irq, void *data)
+{
+	struct mesa_a9 *mesa = data;
+
+	atomic_inc(&mesa->irq_count);
+	WRITE_ONCE(mesa->last_irq, jiffies);
+
+	return IRQ_HANDLED;
+}
+
+static int mesa_a9_configure_locked(struct mesa_a9 *mesa)
+{
+	int ret;
+
+	if (!mesa->powered)
+		return -ENODEV;
+	if (!mesa->mode_supported)
+		return -EOPNOTSUPP;
+	if (mesa->configured)
+		return 0;
+
+	mesa->spi->max_speed_hz = mesa->xfer_hz;
+	mesa->spi->bits_per_word = 8;
+	ret = spi_setup(mesa->spi);
+	if (!ret)
+		mesa->configured = true;
+	return ret;
+}
+
+static int mesa_a9_spi_locked(struct mesa_a9 *mesa, const void *tx,
+			      void *rx, size_t len)
+{
+	struct spi_transfer xfer = {
+		.tx_buf = tx,
+		.rx_buf = rx,
+		.len = len,
+		.speed_hz = mesa->xfer_hz,
+		.bits_per_word = 8,
+	};
+	int ret;
+
+	ret = mesa_a9_configure_locked(mesa);
+	if (ret)
+		return ret;
+	if (!len || len > spi_max_transfer_size(mesa->spi))
+		return -EMSGSIZE;
+
+	return spi_sync_transfer(mesa->spi, &xfer, 1);
+}
+
+/* Internal status polls are not constrained by the legacy one-shot counter. */
+static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
+				      struct mesa_a9_status *status)
+{
+	u8 rx[MESA_A9_STATUS_XFER_LEN] = { 0 };
+	int ret;
+
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
+	if (ret)
+		return ret;
+
+	return mesa_a9_status_parse(rx, sizeof(rx), status);
+}
+
+/*
+ * Exactly one bounded full-duplex transfer, exactly once per call. Nothing
+ * retries: a caller either gets a validated status or the raw bytes and an
+ * error. The transfer is 23 bytes at no more than 8 MHz.
+ */
+static int mesa_a9_status_locked(struct mesa_a9 *mesa)
+{
+	int ret;
+
+	if (mesa->status_attempts >= MESA_A9_STATUS_MAX_ATTEMPTS)
+		return -EALREADY;
+
+	/* Never expose a previous reply as if it were the current one. */
+	memset(mesa->last_rx, 0, sizeof(mesa->last_rx));
+	memset(&mesa->last_status, 0, sizeof(mesa->last_status));
+	mesa->last_status_valid = false;
+	mesa->last_status_err = 0;
+
+	mesa->status_attempts++;
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, mesa->last_rx,
+				 sizeof(mesa->last_rx));
+	if (ret) {
+		mesa->last_status_err = ret;
+		mesa->last_status_valid = false;
+		dev_err(mesa->dev, "status transfer failed: %d\n", ret);
+		return ret;
+	}
+
+	ret = mesa_a9_status_parse(mesa->last_rx, sizeof(mesa->last_rx),
+				   &mesa->last_status);
+	mesa->last_status_err = ret;
+	mesa->last_status_valid = !ret;
+	if (ret)
+		dev_warn(mesa->dev, "status reply failed validation: %d\n", ret);
+
+	return ret;
+}
+
+static void mesa_a9_patch_clear_locked(struct mesa_a9 *mesa)
+{
+	if (mesa->patch_buf) {
+		memzero_explicit(mesa->patch_buf, MESA_A9_PATCH_MAX);
+		kvfree(mesa->patch_buf);
+	}
+	mesa->patch_buf = NULL;
+	mesa->patch_len = 0;
+	mesa->patch_half = -1;
+}
+
+static void mesa_a9_calibration_clear_locked(struct mesa_a9 *mesa)
+{
+	if (mesa->calibration_buf) {
+		memzero_explicit(mesa->calibration_buf, MESA_A9_CALIBRATION_MAX);
+		kvfree(mesa->calibration_buf);
+	}
+	mesa->calibration_buf = NULL;
+	mesa->calibration_len = 0;
+}
+
+static int mesa_a9_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -EINVAL;
+}
+
+/*
+ * Stage a SEP 0x5f reply as hexadecimal text. A new open starts at ppos zero
+ * and replaces any previous staging. Arbitrary VFS write chunking is accepted;
+ * whitespace is ignored and a half-byte is carried across writes.
+ */
+static ssize_t mesa_a9_patch_hex_write(struct file *file,
+				       const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char tmp[512];
+	size_t done = 0;
+	int ret;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_guard(mesa, false);
+	if (ret)
+		goto out;
+	if (mesa->patch_attempted) {
+		ret = -EALREADY;
+		goto out;
+	}
+	if (!*ppos) {
+		mesa_a9_patch_clear_locked(mesa);
+		mesa->patch_buf = kvzalloc(MESA_A9_PATCH_MAX, GFP_KERNEL);
+		if (!mesa->patch_buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	if (!mesa->patch_buf) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	while (done < count) {
+		size_t i, n = min(sizeof(tmp), count - done);
+
+		if (copy_from_user(tmp, ubuf + done, n)) {
+			ret = -EFAULT;
+			goto bad;
+		}
+		for (i = 0; i < n; i++) {
+			int nibble;
+
+			if (isspace(tmp[i]))
+				continue;
+			nibble = mesa_a9_hex_nibble(tmp[i]);
+			if (nibble < 0) {
+				ret = -EINVAL;
+				goto bad;
+			}
+			if (mesa->patch_half < 0) {
+				mesa->patch_half = nibble;
+				continue;
+			}
+			if (mesa->patch_len >= MESA_A9_PATCH_MAX) {
+				ret = -EFBIG;
+				goto bad;
+			}
+			mesa->patch_buf[mesa->patch_len++] =
+				(mesa->patch_half << 4) | nibble;
+			mesa->patch_half = -1;
+		}
+		done += n;
+	}
+
+	*ppos += count;
+	ret = count;
+	goto out;
+bad:
+	mesa_a9_patch_clear_locked(mesa);
+out:
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
+static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_status st = { };
+	unsigned int polls, max_polls;
+	int ret;
+
+	ret = mesa_a9_guard(mesa, true);
+	if (ret)
+		return ret;
+	if (mesa->patch_attempted)
+		return -EALREADY;
+	if (!mesa->patch_buf || !mesa->patch_len || mesa->patch_half >= 0)
+		return -EINVAL;
+
+	mesa->patch_attempted = true;
+	mesa->patch_result = -EINPROGRESS;
+
+	ret = mesa_a9_status_once_locked(mesa, &st);
+	if (ret)
+		goto done;
+	if (st.state != 0 || (st.context & 0xffff) != MESA_A9_SENSOR_ID) {
+		ret = -ENODEV;
+		goto done;
+	}
+
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_patch_setup_tx, NULL,
+				 sizeof(mesa_a9_patch_setup_tx));
+	if (ret)
+		goto done;
+
+	/* Apple waits up to one second for kCMDSetupPatchEnable to reach idle. */
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_status_once_locked(mesa, &st);
+		if (ret)
+			goto done;
+		if (st.state == 0)
+			break;
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls) {
+		ret = -ETIMEDOUT;
+		goto done;
+	}
+
+	/* The SEP-provided blob is the exact raw transfer used by AppleMesa. */
+	ret = mesa_a9_spi_locked(mesa, mesa->patch_buf, NULL,
+				 mesa->patch_len);
+	if (ret)
+		goto done;
+
+	max_polls = DIV_ROUND_UP(MESA_A9_PATCH_POLL_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_status_once_locked(mesa, &st);
+		if (ret)
+			goto done;
+		/* AppleMesa case 0x19 gates completion only on status 0x29. */
+		if (st.raw[MESA_A9_STATUS_ST_STATUS] ==
+					MESA_A9_PATCH_DONE_STATUS) {
+			mesa->patch_loaded = true;
+			mesa->patch_version = st.raw[15] |
+				((st.flags9 & BIT(1)) ? BIT(8) : 0);
+			ret = 0;
+			break;
+		}
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls)
+		ret = -ETIMEDOUT;
+
+done:
+	mesa->last_status = st;
+	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
+	mesa->patch_result = ret;
+	mesa_a9_patch_clear_locked(mesa);
+	return ret;
+}
+
+static int mesa_a9_sbio_xfer(u8 command, const void *input, size_t input_len,
+			     void *output, size_t output_capacity,
+			     size_t *output_len, u32 *sep_status)
+{
+	int ret;
+
+	ret = apple_sep_a9_sbio_transfer(command, input, input_len, output,
+					 output_capacity, output_len, sep_status);
+	return ret;
+}
+
+/*
+ * sendDeviceSerialNumberToSbio (0xfffffff0066ad7a4) sends
+ * IOPlatformSerialNumber only when it is exactly 12 characters; otherwise it
+ * skips 0x48 and returns success.  The device tree property may be a bare 12
+ * bytes, a NUL-terminated 13 or zero padded; the string length decides, not
+ * the property length.  Returns 1 with the serial copied, 0 when Apple would
+ * skip the command.  The value never leaves this function except as the
+ * 0x48 payload.
+ */
+static int mesa_a9_platform_serial(u8 serial[12])
+{
+	struct device_node *root;
+	const char *property;
+	int len, ret = 0;
+
+	root = of_find_node_by_path("/");
+	if (!root)
+		return 0;
+	property = of_get_property(root, "serial-number", &len);
+	if (property && len >= 12 && strnlen(property, len) == 12) {
+		memcpy(serial, property, 12);
+		ret = 1;
+	}
+	of_node_put(root);
+	return ret;
+}
+
+/*
+ * AppleMesaSEPDriver::setCalibrationData (0xfffffff0066aa548) prefixes the
+ * signed blob with a little-endian u32 source and sends the whole record as
+ * SBIO 0x5b; 0x12e is "signature is not valid", 0x12f "serial number in
+ * calibration doesn't match sensor serial number".  The live registry names
+ * this unit's accepted source as FDR (3).  Only the flow may issue this step,
+ * and the single-use staging is wiped whatever the outcome.
+ */
+static int mesa_a9_calibration_load_locked(struct mesa_a9 *mesa,
+					   struct mesa_a9_flow_result *r)
+{
+	u8 *request = NULL;
+	size_t request_len, out_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x5b;
+	if (!mesa_a9_flow_step_allowed(&mesa->flow, MESA_A9_STEP_CAL_LOAD) ||
+	    !mesa->powered || mesa->calibration_attempted) {
+		ret = -EPERM;
+		goto done;
+	}
+	if (!mesa->calibration_buf || !mesa->calibration_len) {
+		ret = -ENODATA;
+		goto done;
+	}
+	if (check_add_overflow(mesa->calibration_len, sizeof(u32),
+			       &request_len)) {
+		ret = -EOVERFLOW;
+		goto done;
+	}
+
+	mesa->calibration_gate_met = true;
+	mesa->calibration_attempted = true;
+	mesa->calibration_result = -EINPROGRESS;
+	request = kvzalloc(request_len, GFP_KERNEL);
+	if (!request) {
+		ret = -ENOMEM;
+		goto done;
+	}
+	put_unaligned_le32(MESA_A9_CALIBRATION_SOURCE_FDR, request);
+	memcpy(request + sizeof(u32), mesa->calibration_buf,
+	       mesa->calibration_len);
+
+	ret = mesa_a9_sbio_xfer(0x5b, request, request_len, NULL, 0,
+				&out_len, &r->sep_status);
+	if (!ret && out_len)
+		ret = -EPROTO;
+done:
+	if (request) {
+		memzero_explicit(request, request_len);
+		kvfree(request);
+	}
+	/* The same-unit FDR blob is single-use staging, even on failure. */
+	mesa_a9_calibration_clear_locked(mesa);
+	return ret;
+}
+
+/* 0x63 takes no input and must return exactly the 28-byte info record. */
+static int mesa_a9_calibration_info_locked(struct mesa_a9 *mesa,
+					   struct mesa_a9_flow_result *r)
+{
+	u8 info[MESA_A9_CALIBRATION_INFO_LEN] = { };
+	size_t out_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x63;
+	ret = mesa_a9_sbio_xfer(0x63, NULL, 0, info, sizeof(info),
+				&out_len, &r->sep_status);
+	if (!ret && out_len != sizeof(info))
+		ret = -EPROTO;
+	if (!ret)
+		mesa->calibration_info_len = out_len;
+	memzero_explicit(info, sizeof(info));
+	return ret;
+}
+
+/*
+ * Last step of setCalibrationData.  Apple logs and ignores a 0x48 failure,
+ * and so does the flow for an SEP application status; a transport or
+ * protocol failure leaves the mailbox unusable and stops it.  An absent or
+ * non-12-character serial is Apple's skip, not a failure.
+ */
+static int mesa_a9_calibration_serial_locked(struct mesa_a9 *mesa,
+					     struct mesa_a9_flow_result *r)
+{
+	u8 device_serial[12] = { };
+	size_t out_len = 0;
+	int ret = 0;
+
+	r->failed_cmd = 0x48;
+	if (!mesa_a9_platform_serial(device_serial)) {
+		mesa->calibration_device_serial_skipped = true;
+		goto done;
+	}
+	ret = mesa_a9_sbio_xfer(0x48, device_serial, sizeof(device_serial),
+				NULL, 0, &out_len, &r->sep_status);
+	if (!ret && out_len)
+		ret = -EPROTO;
+	if (!ret)
+		mesa->calibration_device_serial_sent = true;
+done:
+	memzero_explicit(device_serial, sizeof(device_serial));
+	return ret;
+}
+
+/*
+ * Carry one opaque SEP parameter record to Mesa exactly as AppleMesa's
+ * command 0x16 does: fixed 64-byte 0x50 frame, payload at byte seven, zero
+ * fill and a little-endian CRC over bytes 0..61.  The reply is asynchronous;
+ * Apple accepts sensor status byte 8 equal to either zero or 0x29.
+ */
+static int mesa_a9_send_encrypted_params_locked(struct mesa_a9 *mesa,
+						 const u8 *payload,
+						 size_t payload_len)
+{
+	struct mesa_a9_status st = { };
+	u8 frame[MESA_A9_ENCRYPTED_FRAME_LEN] = { };
+	unsigned int max_polls, polls;
+	int ret;
+
+	if (!payload || !payload_len ||
+	    payload_len > MESA_A9_ENCRYPTED_PARAM_MAX)
+		return -EINVAL;
+
+	frame[0] = 0x80;
+	frame[1] = 0x50;
+	frame[2] = 0x00;
+	frame[3] = MESA_A9_ENCRYPTED_FRAME_LEN;
+	memcpy(frame + 7, payload, payload_len);
+	put_unaligned_le16(mesa_a9_crc16(frame, MESA_A9_ENCRYPTED_CRC_OFFSET),
+			     frame + MESA_A9_ENCRYPTED_CRC_OFFSET);
+
+	ret = mesa_a9_spi_locked(mesa, frame, NULL, sizeof(frame));
+	if (ret)
+		goto done;
+
+	/*
+	 * XNU waits for the Mesa IRQ before reading status.  GPIO44 is not yet
+	 * described to Linux, so wait the complete Apple command budget before
+	 * the first read; otherwise the just-completed patch's status 0x29 can be
+	 * accepted as a stale result immediately.  Once GPIO44 is described, the
+	 * IRQ edge becomes the exact completion gate and this conservative delay
+	 * can go away.
+	 */
+	msleep(MESA_A9_SESSION_WAIT_MS);
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_status_once_locked(mesa, &st);
+		if (ret)
+			goto done;
+		if (st.state == 0 &&
+		    (st.status == 0 || st.status == MESA_A9_PATCH_DONE_STATUS)) {
+			ret = 0;
+			goto done;
+		}
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	ret = -ETIMEDOUT;
+done:
+	memzero_explicit(frame, sizeof(frame));
+	return ret;
+}
+
+/*
+ * AppleMesaSEPDriver::applySensorParams(coverageParamsOnly=0) for command
+ * mode 1 on this j71t sensor applies exactly two encrypted records: SBIO 0x5d
+ * with the LE32 signal-quality level, then SBIO 0x5c with four zero bytes.
+ * The level ivar (this+0x1d28) is written only by the "SignalQuality"
+ * property setter, which libBKDM1 never calls, so it is zero on this cold
+ * path.  Each non-empty reply goes to the physical sensor in the 0x50
+ * carrier above.  idleSensor first has no physical effect from session
+ * state 2.  Apple answers SEP status 0x12d with a full reload, which this
+ * port does not implement; the flow stops on it.  The same routine runs after
+ * the patch and again inside setCalibrationData after 0x63.
+ */
+static int mesa_a9_apply_sensor_params_locked(struct mesa_a9 *mesa,
+					       struct mesa_a9_flow_result *r)
+{
+	u8 input[4] = { };
+	u8 output[MESA_A9_ENCRYPTED_PARAM_MAX] = { };
+	const u8 commands[] = { 0x5d, 0x5c };
+	size_t output_len;
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(commands); i++) {
+		output_len = 0;
+		r->sep_status = 0;
+		r->failed_cmd = commands[i];
+		ret = mesa_a9_sbio_xfer(commands[i], input, sizeof(input),
+					output, sizeof(output), &output_len,
+					&r->sep_status);
+		if (ret || !output_len || output_len > sizeof(output)) {
+			if (!ret)
+				ret = -EPROTO;
+			goto done;
+		}
+
+		r->failed_cmd = 0x50;
+		ret = mesa_a9_send_encrypted_params_locked(mesa, output,
+							 output_len);
+		memzero_explicit(output, sizeof(output));
+		if (ret)
+			goto done;
+	}
+	r->failed_cmd = 0;
+done:
+	memzero_explicit(input, sizeof(input));
+	memzero_explicit(output, sizeof(output));
+	return ret;
+}
+
+/*
+ * The rest of Apple's loadPatch path.  The 20-byte module-serial read is
+ * intentionally omitted: it is a read-only cache population in XNU and no
+ * byte from it is consumed by the SEP.  0x01 and 0x1f are unconditional in
+ * Apple's path; the two-byte 0x1f value is kept only as non-secret
+ * state-machine metadata.
+ */
+static int mesa_a9_commit_locked(struct mesa_a9_flow_result *r)
+{
+	size_t output_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x01;
+	ret = mesa_a9_sbio_xfer(0x01, NULL, 0, NULL, 0, &output_len,
+				&r->sep_status);
+	if (!ret && output_len)
+		ret = -EPROTO;
+	return ret;
+}
+
+static int mesa_a9_operation_state_locked(struct mesa_a9 *mesa,
+					  struct mesa_a9_flow_result *r)
+{
+	u8 commit_reply[2] = { };
+	size_t output_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x1f;
+	ret = mesa_a9_sbio_xfer(0x1f, NULL, 0, commit_reply,
+				sizeof(commit_reply), &output_len,
+				&r->sep_status);
+	if (!ret && output_len != sizeof(commit_reply))
+		ret = -EPROTO;
+	if (!ret) {
+		mesa->session_commit_value = get_unaligned_le16(commit_reply);
+		mesa->session_commit_complete = true;
+	}
+	memzero_explicit(commit_reply, sizeof(commit_reply));
+	return ret;
+}
+
+/*
+ * AppleMesa's command-mode-1 sensor transforms used during session setup.
+ * The request is one 0x80-framed command (0x72 or 0x73).  The sensor then
+ * reports state 7 and the complete response length in the normal status
+ * record.  Apple follows with readSensorData (0x13), clocks the response, and
+ * takes the transform bytes at offset 9.  Both exchanges are volatile: they
+ * neither address nor write sensor NVM.
+ */
+static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
+					   const u8 *input, size_t input_len,
+					   u8 *output, size_t output_len)
+{
+	struct mesa_a9_status st = { };
+	u8 tx[7 + MESA_A9_KX_LEN] = { };
+	u8 read_cmd[11] = { 0x80, 0x13, 0x00, 0x0b, 0, 0, 0 };
+	u8 rx[MESA_A9_SENSOR_REPLY_OVERHEAD +
+	      MESA_A9_COUNTER_RESPONSE_LEN] = { };
+	u8 zeros[sizeof(rx)] = { };
+	const size_t tx_len = 7 + input_len;
+	const size_t rx_len = MESA_A9_SENSOR_REPLY_OVERHEAD + output_len;
+	unsigned int max_polls, polls;
+	int ret;
+
+	if ((command != 0x72 && command != 0x73) || !input || !output ||
+	    !input_len || input_len > MESA_A9_KX_LEN ||
+	    !output_len || output_len > MESA_A9_COUNTER_RESPONSE_LEN)
+		return -EINVAL;
+
+	tx[0] = 0x80;
+	tx[1] = command;
+	put_unaligned_le32(tx_len, tx + 3);
+	memcpy(tx + 7, input, input_len);
+	ret = mesa_a9_spi_locked(mesa, tx, NULL, tx_len);
+	if (ret)
+		goto done;
+
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_status_once_locked(mesa, &st);
+		if (ret)
+			goto done;
+		if (st.state == 7) {
+			if (st.context != rx_len) {
+				ret = -EPROTO;
+				goto done;
+			}
+			break;
+		}
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls) {
+		ret = -ETIMEDOUT;
+		goto done;
+	}
+
+	put_unaligned_le32(rx_len, read_cmd + 7);
+	ret = mesa_a9_spi_locked(mesa, read_cmd, NULL, sizeof(read_cmd));
+	if (ret)
+		goto done;
+	ret = mesa_a9_spi_locked(mesa, zeros, rx, rx_len);
+	if (ret)
+		goto done;
+	ret = mesa_a9_sensor_response_extract(rx, rx_len, output, output_len);
+	if (ret)
+		goto done;
+	mesa->session_sensor_crc_ok++;
+
+	/* Apple performs one final validity poll but does not inspect its state. */
+	ret = mesa_a9_status_once_locked(mesa, &st);
+done:
+	memzero_explicit(tx, sizeof(tx));
+	memzero_explicit(rx, sizeof(rx));
+	memzero_explicit(zeros, sizeof(zeros));
+	return ret;
+}
+
+/* One complete, volatile 0x15 -> sensor 0x72 -> 0x16 exchange. */
+static int mesa_a9_key_exchange_locked(struct mesa_a9 *mesa, u32 session_type,
+					       u8 *failed_cmd,
+					       u32 *last_sep_status)
+{
+	u8 request[4] = { };
+	u8 challenge[MESA_A9_KX_LEN] = { };
+	u8 response[MESA_A9_KX_LEN] = { };
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	*failed_cmd = 0;
+	*last_sep_status = 0;
+	put_unaligned_le32(session_type, request);
+
+	ret = mesa_a9_sbio_xfer(0x15, request, sizeof(request), challenge,
+				sizeof(challenge), &out_len, &status);
+	*last_sep_status = status;
+	if (ret || out_len != sizeof(challenge)) {
+		if (!ret)
+			ret = -EPROTO;
+		*failed_cmd = 0x15;
+		goto done;
+	}
+
+	ret = mesa_a9_sensor_transform_locked(mesa, 0x72, challenge,
+					      sizeof(challenge), response,
+					      sizeof(response));
+	if (ret) {
+		*failed_cmd = 0x72;
+		goto done;
+	}
+
+	out_len = 0;
+	status = 0;
+	ret = mesa_a9_sbio_xfer(0x16, response, sizeof(response), NULL, 0,
+				&out_len, &status);
+	*last_sep_status = status;
+	if (ret || out_len) {
+		if (!ret)
+			ret = -EPROTO;
+		*failed_cmd = 0x16;
+	}
+
+done:
+	memzero_explicit(request, sizeof(request));
+	memzero_explicit(challenge, sizeof(challenge));
+	memzero_explicit(response, sizeof(response));
+	return ret;
+}
+
+/*
+ * The physical half of handleSensorStatus after reset type 2: one fresh
+ * status, SensorID 0x3350 in state 0, command mode from status byte 12 and
+ * the composite sensor type from bytes 8 and 10.  With no AP session yet
+ * there is no 0x19/0x1a teardown.  The record is kept for 0x17.
+ */
+static int mesa_a9_session_status_locked(struct mesa_a9 *mesa,
+					 struct mesa_a9_status *st,
+					 struct mesa_a9_flow_result *r)
+{
+	int ret;
+
+	ret = mesa_a9_status_once_locked(mesa, st);
+	if (ret)
+		return ret;
+	if (st->state != 0 || (st->context & 0xffff) != MESA_A9_SENSOR_ID)
+		return -ENODEV;
+	mesa->session_status_samples++;
+	switch (st->raw[12]) {
+	case 0x50:
+		r->command_mode = 1;
+		break;
+	case 0x51:
+		r->command_mode = 2;
+		break;
+	case 0x52:
+		r->command_mode = 3;
+		break;
+	case 0x54:
+		r->command_mode = 4;
+		break;
+	default:
+		return -EPROTO;
+	}
+	r->sensor_type = (st->raw[8] & 0x3f) | st->raw[10];
+	mesa->session_command_mode = r->command_mode;
+	mesa->session_sensor_type = r->sensor_type;
+	return 0;
+}
+
+/* prepareSession sends that same record unchanged as SBIO 0x17. */
+static int mesa_a9_session_report_locked(struct mesa_a9 *mesa,
+					 const struct mesa_a9_status *st,
+					 struct mesa_a9_flow_result *r)
+{
+	size_t out_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x17;
+	ret = mesa_a9_sbio_xfer(0x17, st->raw, sizeof(st->raw), NULL, 0,
+				&out_len, &r->sep_status);
+	if (!ret && out_len)
+		ret = -EPROTO;
+	if (!ret) {
+		mesa->session_status_reports++;
+		r->failed_cmd = 0;
+	}
+	return ret;
+}
+
+/* initializeSequenceCounter: 0x42 -> sensor 0x73 -> 0x18, all volatile. */
+static int mesa_a9_session_counter_locked(struct mesa_a9 *mesa,
+					  struct mesa_a9_flow_result *r)
+{
+	u8 counter_challenge[MESA_A9_COUNTER_CHALLENGE_LEN] = { };
+	u8 counter_response[MESA_A9_COUNTER_RESPONSE_LEN] = { };
+	size_t out_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x42;
+	ret = mesa_a9_sbio_xfer(0x42, NULL, 0, counter_challenge,
+				sizeof(counter_challenge), &out_len,
+				&r->sep_status);
+	if (!ret && out_len != sizeof(counter_challenge))
+		ret = -EPROTO;
+	if (ret)
+		goto done;
+	r->failed_cmd = 0x73;
+	ret = mesa_a9_sensor_transform_locked(mesa, 0x73, counter_challenge,
+					      sizeof(counter_challenge),
+					      counter_response,
+					      sizeof(counter_response));
+	if (ret)
+		goto done;
+	out_len = 0;
+	r->failed_cmd = 0x18;
+	ret = mesa_a9_sbio_xfer(0x18, counter_response,
+				sizeof(counter_response), NULL, 0,
+				&out_len, &r->sep_status);
+	if (!ret && out_len)
+		ret = -EPROTO;
+	if (!ret) {
+		mesa->session_counter_complete = true;
+		r->failed_cmd = 0;
+	}
+done:
+	memzero_explicit(counter_challenge, sizeof(counter_challenge));
+	memzero_explicit(counter_response, sizeof(counter_response));
+	return ret;
+}
+
+/* loadPatch normalizes automatic type 4 to LE16 2 for the 0x6e sensor. */
+static int mesa_a9_patch_fetch_locked(struct mesa_a9 *mesa,
+				      struct mesa_a9_flow_result *r)
+{
+	u8 patch_type[2] = { 2, 0 };
+	size_t out_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x5f;
+	mesa_a9_patch_clear_locked(mesa);
+	mesa->patch_buf = kvzalloc(MESA_A9_PATCH_MAX, GFP_KERNEL);
+	if (!mesa->patch_buf)
+		return -ENOMEM;
+	ret = mesa_a9_sbio_xfer(0x5f, patch_type, sizeof(patch_type),
+				mesa->patch_buf, MESA_A9_PATCH_MAX,
+				&out_len, &r->sep_status);
+	if (!ret && (!out_len || out_len > MESA_A9_PATCH_MAX))
+		ret = -EPROTO;
+	if (ret) {
+		mesa_a9_patch_clear_locked(mesa);
+		return ret;
+	}
+	mesa->patch_len = out_len;
+	mesa->session_patch_len = out_len;
+	mesa->patch_half = -1;
+	return 0;
+}
+
+/* Run exactly one flow step; every payload stays inside these helpers. */
+static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
+					enum mesa_a9_step step,
+					struct mesa_a9_status *st,
+					struct mesa_a9_flow_result *r)
+{
+	int ret;
+
+	if (!mesa_a9_flow_step_allowed(&mesa->flow, step))
+		return -EPERM;
+
+	switch (step) {
+	case MESA_A9_STEP_RESET:
+		/* resetSensorAndLoadPatch: reset type 2 is a full rail cycle. */
+		return mesa_a9_session_power_cycle_locked(mesa);
+	case MESA_A9_STEP_STATUS:
+		return mesa_a9_session_status_locked(mesa, st, r);
+	case MESA_A9_STEP_REPORT:
+		return mesa_a9_session_report_locked(mesa, st, r);
+	case MESA_A9_STEP_PAIR:
+		/*
+		 * prepareNotPairedSession leaves outEstablishPaired=true for
+		 * generation 1, type 0x6e and failcode 4, so prepareSession runs
+		 * performKeyExchange(type 1).
+		 */
+		mesa->session_exchange_type = 1;
+		ret = mesa_a9_key_exchange_locked(mesa, 1, &r->failed_cmd,
+						  &r->sep_status);
+		if (!ret)
+			mesa->session_exchange_complete = true;
+		return ret;
+	case MESA_A9_STEP_COUNTER:
+		return mesa_a9_session_counter_locked(mesa, r);
+	case MESA_A9_STEP_PATCH_FETCH:
+		return mesa_a9_patch_fetch_locked(mesa, r);
+	case MESA_A9_STEP_PATCH_LOAD:
+		r->failed_cmd = 0x06;
+		return mesa_a9_apply_patch_locked(mesa);
+	case MESA_A9_STEP_PARAMS:
+		ret = mesa_a9_apply_sensor_params_locked(mesa, r);
+		if (!ret)
+			mesa->session_params_complete = true;
+		return ret;
+	case MESA_A9_STEP_COMMIT:
+		return mesa_a9_commit_locked(r);
+	case MESA_A9_STEP_OPSTATE:
+		return mesa_a9_operation_state_locked(mesa, r);
+	case MESA_A9_STEP_CAL_LOAD:
+		return mesa_a9_calibration_load_locked(mesa, r);
+	case MESA_A9_STEP_CAL_INFO:
+		return mesa_a9_calibration_info_locked(mesa, r);
+	case MESA_A9_STEP_CAL_PARAMS:
+		ret = mesa_a9_apply_sensor_params_locked(mesa, r);
+		if (!ret)
+			mesa->calibration_params_complete = true;
+		return ret;
+	case MESA_A9_STEP_CAL_SERIAL:
+		return mesa_a9_calibration_serial_locked(mesa, r);
+	default:
+		return -EPERM;
+	}
+}
+
+/*
+ * One prepare write is Apple's initSensor up to AppleMesa initSensor: the
+ * first resetSensorAndCheckProvisioning, then setCalibrationData.  The flow
+ * core decides every transition; this loop only executes and records.  The
+ * calibration blob must already be staged so that 0x5b cannot be sent from
+ * anywhere else.  Any stop powers the sensor down and wipes all staging.
+ *
+ * Keep the complete transaction in kernel memory.  Neither the status-derived
+ * session material, the calibration nor the proprietary patch blob is
+ * exported or logged.
+ */
+static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_status st = { };
+	struct mesa_a9_flow_result r = { };
+	enum mesa_a9_step step, ran;
+	int ret;
+
+	ret = mesa_a9_guard(mesa, true);
+	if (ret)
+		return ret;
+	if (mesa->session_attempted || mesa->patch_attempted ||
+	    mesa->calibration_attempted)
+		return -EALREADY;
+	if (!mesa->calibration_buf || !mesa->calibration_len)
+		return -ENOKEY;
+
+	mesa->session_attempted = true;
+	mesa->session_ready = false;
+	mesa->session_exchange_complete = false;
+	mesa->session_counter_complete = false;
+	mesa->session_pairing_skipped = false;
+	mesa->session_params_complete = false;
+	mesa->session_commit_complete = false;
+	mesa->session_fallback_attempted = false;
+	mesa->session_fallback_complete = false;
+	mesa->session_teardown_attempted = false;
+	mesa->session_teardown_complete = false;
+	mesa->session_result = -EINPROGRESS;
+	mesa->session_failed_cmd = 0;
+	mesa->session_sep_status = 0;
+	mesa->session_initial_sep_status = 0;
+	mesa->session_teardown_sep_status = 0;
+	mesa->session_exchange_type = 0;
+	mesa->session_prepare_failcode = 4;
+	mesa->session_sensor_crc_ok = 0;
+	mesa->session_status_reports = 0;
+	mesa->session_status_samples = 0;
+	mesa->session_sensor_power_cycles = 0;
+	mesa->session_patch_len = 0;
+	mesa->session_command_mode = 0;
+	mesa->session_sensor_type = 0;
+	mesa->session_commit_value = 0;
+	mesa->calibration_applied = false;
+	mesa->calibration_sep_status = 0;
+	mesa->calibration_info_len = 0;
+	mesa->calibration_device_serial_sent = false;
+	mesa->calibration_device_serial_skipped = false;
+	mesa->calibration_gate_met = false;
+	mesa->calibration_params_complete = false;
+
+	for (step = mesa_a9_flow_begin(&mesa->flow);
+	     step != MESA_A9_STEP_DONE && step != MESA_A9_STEP_STOP;
+	     step = mesa_a9_flow_next(&mesa->flow, &r)) {
+		memset(&r, 0, sizeof(r));
+		ran = step;
+		r.ret = mesa_a9_flow_run_step_locked(mesa, step, &st, &r);
+		if (ran <= MESA_A9_STEP_OPSTATE) {
+			if (r.ret) {
+				mesa->session_result = r.ret;
+				mesa->session_failed_cmd = r.failed_cmd;
+				mesa->session_sep_status = r.sep_status;
+			} else if (ran == MESA_A9_STEP_OPSTATE) {
+				mesa->session_result = 0;
+			}
+		} else {
+			mesa->calibration_sep_status = r.sep_status;
+			if (r.ret)
+				mesa->calibration_result = r.ret;
+		}
+		if (ran == MESA_A9_STEP_PAIR &&
+		    mesa_a9_flow_recognized_failure(&r))
+			mesa->session_prepare_failcode = MESA_A9_FAILCODE_TYPE1;
+	}
+
+	/* A rejected 0x48 is ignored by Apple: the calibration still counts. */
+	mesa->calibration_applied = mesa->flow.calibration_complete;
+	if (mesa->flow.calibration_complete)
+		mesa->calibration_result = 0;
+	mesa->session_ready = step == MESA_A9_STEP_DONE;
+	mesa->last_status = st;
+	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
+	memzero_explicit(&st, sizeof(st));
+	memzero_explicit(&r, sizeof(r));
+	mesa_a9_calibration_clear_locked(mesa);
+
+	dev_info(mesa->dev,
+		 "flow %s: stop_step=%s reason=%s ret=%d cmd=%#x sep_status=%#x steps=%u\n",
+		 mesa_a9_step_name(step),
+		 mesa_a9_step_name(mesa->flow.stop_step),
+		 mesa_a9_stop_name(mesa->flow.stop_reason),
+		 mesa->flow.stop_ret, mesa->flow.stop_cmd,
+		 mesa->flow.stop_sep_status, mesa->flow.steps);
+	if (mesa->session_ready)
+		return 0;
+
+	/* One attempt per boot: no retry, rails off, nothing left staged. */
+	mesa_a9_patch_clear_locked(mesa);
+	mesa_a9_power_off_locked(mesa);
+	return mesa->flow.stop_ret ? mesa->flow.stop_ret : -ECANCELED;
+}
+
+/*
+ * One observed normal-unlock operation.  libBKDM1 builds MatchMode as a
+ * zeroed 68-byte record with processedFlags at +0 and userID at +4.  The
+ * first-unlock trace uses flags 9 and user 501.  There is no credential-set,
+ * extend-enrolment, no-bio-lockout or selected-identity attachment here.
+ *
+ * The per-image record is the 151-byte base form recovered from
+ * AppleMesaSEPDriver.  This single-frame attempt marks only firstImage; the
+ * optional identity/template tails are absent.  The frame and the 192-byte
+ * result remain in kernel memory and are explicitly erased.
+ */
+static int mesa_a9_match_begin_locked(struct mesa_a9 *mesa)
+{
+	u8 match[MESA_A9_MATCH_MODE_LEN] = { };
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	mesa->relay_attempted = true;
+	mesa->relay_complete = false;
+	mesa->relay_result = -EINPROGRESS;
+	mesa->relay_failed_cmd = 0;
+	mesa->relay_sep_status = 0;
+	mesa->relay_reply_len = 0;
+	mesa->match_result_fetched = false;
+	mesa->match_identity_found = false;
+	mesa->match_operation_state = 0;
+	mesa->match_processing_error = 0;
+	mesa->match_assessment = 0;
+	mesa->match_feedback = 0;
+	mesa->match_purpose = 0;
+	mesa->match_image_eligible = 0;
+	mesa->match_dirt_on_sensor = 0;
+	mesa->match_notifications = 0;
+	mesa->match_background_fetches = 0;
+
+	put_unaligned_le32(MESA_A9_MATCH_FLAGS, match + 0);
+	put_unaligned_le32(MESA_A9_USER_ID, match + 4);
+	ret = mesa_a9_sbio_xfer(0x25, match, sizeof(match), NULL, 0,
+				&out_len, &status);
+	memzero_explicit(match, sizeof(match));
+	if (ret) {
+		mesa->relay_failed_cmd = 0x25;
+		mesa->relay_sep_status = status;
+		mesa->relay_result = ret;
+	}
+	return ret;
+}
+
+static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
+				      struct mesa_a9_image_result *decoded)
+{
+	u8 image[MESA_A9_IMAGE_INIT_LEN] = { };
+	u8 result[MESA_A9_IMAGE_RESULT_LEN] = { };
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	ret = mesa_a9_sbio_xfer(0x23, NULL, 0, NULL, 0, &out_len, &status);
+	if (ret) {
+		mesa->relay_failed_cmd = 0x23;
+		goto done;
+	}
+
+	put_unaligned_le32(MESA_A9_MATCH_FLAGS, image + 0x00);
+	image[0x07] = 1;			/* firstImage */
+	image[0x12] = 1;			/* mode == match */
+	put_unaligned_le64(ktime_get_ns(), image + 0x40);
+	put_unaligned_le32(1, image + 0x48);	/* Mesa image type */
+	/* +0x4c/+0x4d are zero for the first local image; they are refreshed
+	 * from capture-object retry metadata only on the postponed-match path.
+	 */
+	put_unaligned_le32(1, image + 0x4f);	/* local Mesa image */
+	put_unaligned_le32(MESA_A9_USER_ID, image + 0x67);
+	/* +0x53 UUID, +0x83 identity, +0x93 count stay zero. */
+
+	ret = mesa_a9_sbio_xfer(0x06, image, sizeof(image), NULL, 0,
+				&out_len, &status);
+	if (ret) {
+		mesa->relay_failed_cmd = 0x06;
+		goto done;
+	}
+	ret = mesa_a9_sbio_xfer(0x65, frame, MESA_A9_FRAME_LEN, NULL, 0,
+				&out_len, &status);
+	if (ret) {
+		mesa->relay_failed_cmd = 0x65;
+		goto done;
+	}
+	ret = mesa_a9_sbio_xfer(0x07, NULL, 0, result, sizeof(result),
+				&out_len, &status);
+	if (ret) {
+		mesa->relay_failed_cmd = 0x07;
+		goto done;
+	}
+	if (out_len != sizeof(result)) {
+		ret = -EPROTO;
+		mesa->relay_failed_cmd = 0x07;
+		goto done;
+	}
+	ret = mesa_a9_image_result_parse(result, out_len, decoded);
+	if (ret) {
+		mesa->relay_failed_cmd = 0x07;
+		goto done;
+	}
+	mesa->relay_reply_len = out_len;
+done:
+	mesa->relay_sep_status = status;
+	mesa->relay_result = ret;
+	memzero_explicit(image, sizeof(image));
+	memzero_explicit(result, sizeof(result));
+	return ret;
+}
+
+/*
+ * Drain the self-contained SBIO service words already captured by sep-a9.
+ * Kinds 1 and 2 update Apple's per-user caches and require no wire reply.
+ * Kind 3 is the only observed notification that causes an immediate transfer:
+ * Apple fetches one 3214-byte background result with command 0x21.
+ */
+static int mesa_a9_drain_notifications_locked(struct mesa_a9 *mesa,
+					       bool fetch_background)
+{
+	struct apple_sep_a9_notification notification;
+	u8 *background = NULL;
+	size_t out_len;
+	u32 status;
+	unsigned int drained = 0;
+	int ret;
+
+	while (drained++ < 64) {
+		ret = apple_sep_a9_sbio_next_notification(&notification);
+		if (ret == -EAGAIN) {
+			ret = 0;
+			break;
+		}
+		if (ret)
+			break;
+
+		mesa->match_notifications++;
+		switch (notification.tag) {
+		case 1:
+		case 2:
+			break;
+		case 3:
+			if (!fetch_background)
+				break;
+			if (!background) {
+				background = kvzalloc(MESA_A9_BACKGROUND_RESULT_LEN,
+						       GFP_KERNEL);
+				if (!background) {
+					ret = -ENOMEM;
+					goto done;
+				}
+			}
+			out_len = 0;
+			status = 0;
+			ret = mesa_a9_sbio_xfer(0x21, NULL, 0, background,
+						MESA_A9_BACKGROUND_RESULT_LEN,
+						&out_len, &status);
+			if (ret || out_len != MESA_A9_BACKGROUND_RESULT_LEN) {
+				if (!ret)
+					ret = -EPROTO;
+				mesa->relay_failed_cmd = 0x21;
+				mesa->relay_sep_status = status;
+				goto done;
+			}
+			mesa->match_background_fetches++;
+			memzero_explicit(background,
+					 MESA_A9_BACKGROUND_RESULT_LEN);
+			break;
+		default:
+			ret = -EPROTO;
+			goto done;
+		}
+	}
+	if (drained > 64)
+		ret = -EOVERFLOW;
+done:
+	if (background)
+		memzero_explicit(background, MESA_A9_BACKGROUND_RESULT_LEN);
+	kvfree(background);
+	memzero_explicit(&notification, sizeof(notification));
+	return ret;
+}
+
+/* Complete Apple's normal-match result path after a successful 0x07 reply. */
+static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
+				       const struct mesa_a9_image_result *image)
+{
+	u8 operation_state[MESA_A9_OPERATION_STATE_LEN] = { };
+	u8 *match = NULL;
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret = 0;
+
+	mesa->match_processing_error = image->error_raw;
+	mesa->match_assessment = image->assessment;
+	mesa->match_feedback = image->feedback;
+	mesa->match_purpose = image->purpose;
+	mesa->match_image_eligible = image->image_for_match;
+	mesa->match_dirt_on_sensor = image->dirt_on_sensor;
+
+	/* Apple does not fabricate a 0x09 result for an ineligible image. */
+	if (!image->image_for_match)
+		goto notifications;
+
+	match = kvzalloc(MESA_A9_MATCH_RESULT_LEN, GFP_KERNEL);
+	if (!match)
+		return -ENOMEM;
+	ret = mesa_a9_sbio_xfer(0x09, NULL, 0, match,
+				MESA_A9_MATCH_RESULT_LEN, &out_len, &status);
+	if (ret || out_len != MESA_A9_MATCH_RESULT_LEN) {
+		if (!ret)
+			ret = -EPROTO;
+		mesa->relay_failed_cmd = 0x09;
+		goto done;
+	}
+	mesa->match_result_fetched = true;
+	/* Apple treats -1 in the first result word as no matched identity. */
+	mesa->match_identity_found = get_unaligned_le32(match) != U32_MAX;
+
+	out_len = 0;
+	status = 0;
+	ret = mesa_a9_sbio_xfer(0x1f, NULL, 0, operation_state,
+				MESA_A9_OPERATION_STATE_LEN, &out_len, &status);
+	if (ret || out_len != MESA_A9_OPERATION_STATE_LEN) {
+		if (!ret)
+			ret = -EPROTO;
+		mesa->relay_failed_cmd = 0x1f;
+		goto done;
+	}
+	mesa->match_operation_state = get_unaligned_le16(operation_state);
+
+notifications:
+	/* Let the SEP poller file any notification causally emitted by this frame. */
+	msleep(MESA_A9_NOTIFY_SETTLE_MS);
+	ret = mesa_a9_drain_notifications_locked(mesa, true);
+done:
+	mesa->relay_sep_status = status;
+	if (match)
+		memzero_explicit(match, MESA_A9_MATCH_RESULT_LEN);
+	kvfree(match);
+	memzero_explicit(operation_state, sizeof(operation_state));
+	return ret;
+}
+
+static int mesa_a9_match_cancel_locked(struct mesa_a9 *mesa)
+{
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	ret = mesa_a9_sbio_xfer(0x0b, NULL, 0, NULL, 0, &out_len, &status);
+	if (ret) {
+		mesa->relay_complete = false;
+		mesa->relay_failed_cmd = 0x0b;
+		mesa->relay_sep_status = status;
+		mesa->relay_result = ret;
+	}
+	return ret;
+}
+
+static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, bool relay)
+{
+	struct mesa_a9_status st = { };
+	struct mesa_a9_image_result image_result = { };
+	u8 read_cmd[11] = {
+		0x80, 0x13, 0x00, 0x0b, 0x00, 0x00, 0x00,
+		MESA_A9_FRAME_LEN & 0xff,
+		(MESA_A9_FRAME_LEN >> 8) & 0xff,
+		(MESA_A9_FRAME_LEN >> 16) & 0xff,
+		(MESA_A9_FRAME_LEN >> 24) & 0xff,
+	};
+	u8 *frame = NULL, *zeros = NULL;
+	unsigned int max_polls, polls;
+	bool started = false, match_started = false;
+	int cancel_ret, pause_ret, relay_ret = 0, ret;
+
+	ret = mesa_a9_guard(mesa, true);
+	if (ret)
+		return ret;
+	if (!mesa->patch_loaded)
+		return -EHOSTDOWN;
+	if (mesa->capture_attempted)
+		return -EALREADY;
+
+	mesa->capture_attempted = true;
+	mesa->capture_result = -EINPROGRESS;
+	mesa->capture_complete = false;
+	mesa->capture_len = 0;
+	mesa->capture_polls = 0;
+	if (relay) {
+		/* Catch up every already-recorded service event before this op. */
+		ret = mesa_a9_drain_notifications_locked(mesa, true);
+		if (ret)
+			goto done;
+		ret = mesa_a9_match_begin_locked(mesa);
+		if (ret)
+			goto done;
+		match_started = true;
+	}
+
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
+				 sizeof(mesa_a9_capture_start_tx));
+	if (ret)
+		goto done;
+	started = true;
+
+	max_polls = DIV_ROUND_UP(MESA_A9_CAPTURE_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_status_once_locked(mesa, &st);
+		mesa->capture_polls++;
+		if (ret)
+			goto pause;
+		if (st.state == 7) {
+			if (st.context != MESA_A9_FRAME_LEN) {
+				ret = -EPROTO;
+				goto pause;
+			}
+			break;
+		}
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls) {
+		ret = -ETIMEDOUT;
+		goto pause;
+	}
+
+	ret = mesa_a9_spi_locked(mesa, read_cmd, NULL, sizeof(read_cmd));
+	if (ret)
+		goto pause;
+
+	frame = kvzalloc(MESA_A9_FRAME_LEN, GFP_KERNEL);
+	zeros = kvzalloc(MESA_A9_FRAME_LEN, GFP_KERNEL);
+	if (!frame || !zeros) {
+		ret = -ENOMEM;
+		goto pause;
+	}
+	ret = mesa_a9_spi_locked(mesa, zeros, frame, MESA_A9_FRAME_LEN);
+	if (ret)
+		goto pause;
+
+	mesa->capture_complete = true;
+	mesa->capture_len = MESA_A9_FRAME_LEN;
+	if (relay) {
+		relay_ret = mesa_a9_relay_frame_locked(mesa, frame,
+						 &image_result);
+		if (!relay_ret)
+			relay_ret = mesa_a9_match_result_locked(mesa,
+							  &image_result);
+		mesa->relay_result = relay_ret;
+		mesa->relay_complete = !relay_ret;
+		if (relay_ret)
+			ret = relay_ret;
+	}
+
+pause:
+	pause_ret = started ?
+		mesa_a9_spi_locked(mesa, mesa_a9_capture_pause_tx, NULL,
+				   sizeof(mesa_a9_capture_pause_tx)) : 0;
+	if (!ret && pause_ret)
+		ret = pause_ret;
+done:
+	if (match_started) {
+		cancel_ret = mesa_a9_match_cancel_locked(mesa);
+		if (!ret && cancel_ret)
+			ret = cancel_ret;
+	}
+	if (frame)
+		memzero_explicit(frame, MESA_A9_FRAME_LEN);
+	if (zeros)
+		memzero_explicit(zeros, MESA_A9_FRAME_LEN);
+	kvfree(frame);
+	kvfree(zeros);
+	mesa->last_status = st;
+	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
+	mesa->capture_result = ret;
+	memzero_explicit(&image_result, sizeof(image_result));
+	return ret;
+}
+
+static int mesa_a9_copy_command(const char __user *ubuf, size_t count,
+				char *buf, size_t size)
+{
+	if (!count || count >= size || copy_from_user(buf, ubuf, count))
+		return -EINVAL;
+	buf[count] = '\0';
+	return 0;
+}
+
+static ssize_t mesa_a9_patch_apply_write(struct file *file,
+					 const char __user *ubuf,
+					 size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char cmd[16];
+	int ret;
+
+	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	if (strcmp(strim(cmd), "apply") && strcmp(strim(cmd), "1"))
+		return -EINVAL;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_apply_patch_locked(mesa);
+	mutex_unlock(&mesa->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t mesa_a9_calibration_write(struct file *file,
+					 const char __user *ubuf,
+					 size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	size_t end;
+	int ret;
+
+	if (!count)
+		return 0;
+	if (*ppos < 0 || check_add_overflow((size_t)*ppos, count, &end) ||
+	    end > MESA_A9_CALIBRATION_MAX)
+		return -EMSGSIZE;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_guard(mesa, false);
+	if (ret)
+		goto out;
+	if (mesa->powered || mesa->session_attempted ||
+	    mesa->calibration_attempted) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!*ppos) {
+		mesa_a9_calibration_clear_locked(mesa);
+		mesa->calibration_buf = kvzalloc(MESA_A9_CALIBRATION_MAX,
+						       GFP_KERNEL);
+		if (!mesa->calibration_buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	if (!mesa->calibration_buf) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (copy_from_user(mesa->calibration_buf + *ppos, ubuf, count)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	*ppos = end;
+	mesa->calibration_len = max(mesa->calibration_len, end);
+	ret = count;
+out:
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
+static ssize_t mesa_a9_prepare_write(struct file *file,
+				     const char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char cmd[16];
+	int ret;
+
+	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	if (strcmp(strim(cmd), "run") && strcmp(strim(cmd), "1"))
+		return -EINVAL;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_prepare_session_locked(mesa);
+	mutex_unlock(&mesa->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t mesa_a9_capture_write(struct file *file,
+				     const char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char cmd[16];
+	int ret;
+
+	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	if (strcmp(strim(cmd), "once") && strcmp(strim(cmd), "1"))
+		return -EINVAL;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_capture_once_locked(mesa, false);
+	mutex_unlock(&mesa->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t mesa_a9_match_write(struct file *file,
+				    const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char cmd[16];
+	int ret;
+
+	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	if (strcmp(strim(cmd), "once"))
+		return -EINVAL;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_capture_once_locked(mesa, true);
+	mutex_unlock(&mesa->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	ssize_t ret;
+	char *buf;
+	int len;
+
+	buf = kvzalloc(4096, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	mutex_lock(&mesa->lock);
+	len = scnprintf(buf, 4096,
+			"mesa-a9: AP-side volatile patch and capture transport\n"
+			"armed=%u arm_used=%u powered=%u rail_1v8=%u rail_3v0=%u\n"
+			"spi_mode=%u mode_supported=%u configured=%u bus_hz=%u xfer_hz=%u\n"
+			"power_off_ms=%u\n"
+			"status_max_attempts=1 experiment=mesa-full4\n"
+			"irq=%d irq_requested=%u irq_enabled=%u irq_count=%d last_irq_jiffies=%lu\n"
+			"status_attempts=%u last_status_err=%d last_status_valid=%u\n"
+			"calibration_staged=%zu calibration_attempted=%u calibration_applied=%u calibration_source=3 calibration_result=%d calibration_sep_status=%#x calibration_info_len=%zu calibration_device_serial_sent=%u calibration_material_retained=0\n"
+			"calibration_order=after-reset calibration_gate_met=%u calibration_params_complete=%u calibration_device_serial_skipped=%u\n"
+			"patch_staged=%zu patch_half=%d patch_attempted=%u patch_loaded=%u patch_version=%u patch_result=%d\n"
+			"session_attempted=%u session_ready=%u session_result=%d session_failed_cmd=%#x session_sep_status=%#x session_patch_len=%zu\n"
+			"session_exchange_complete=%u session_counter_complete=%u session_pairing_skipped=%u session_prepare_failcode=%u session_material_retained=0\n"
+			"session_fallback_attempted=%u session_fallback_complete=%u session_initial_sep_status=%#x session_exchange_type=%u session_sensor_crc_ok=%u session_status_reports=%u session_status_samples=%u session_sensor_power_cycles=%u\n"
+			"session_teardown_attempted=%u session_teardown_complete=%u session_teardown_cmd=0x19 session_teardown_sep_status=%#x\n"
+			"session_command_mode=%u session_sensor_type=%#x session_params_complete=%u session_commit_complete=%u session_commit_value=%#x\n"
+			"flow=apple-mode1-cold flow_step=%s flow_steps=%u flow_stop_step=%s flow_stop_reason=%s flow_stop_ret=%d flow_stop_cmd=%#x flow_stop_sep_status=%#x\n"
+			"flow_status_parsed=%u flow_status_reported=%u flow_session_complete=%u flow_session_failed=%u flow_type3_retry_run=0 flow_extra_resets_run=0 flow_calibration_loaded=%u flow_calibration_complete=%u flow_serial_rejected=%u\n"
+			"capture_attempted=%u capture_complete=%u capture_len=%zu capture_result=%d capture_polls=%u frame_retained=0\n"
+			"relay_attempted=%u relay_complete=%u relay_result=%d relay_failed_cmd=%#x relay_sep_status=%#x relay_reply_len=%zu\n"
+			"match_result_fetched=%u match_identity_found=%u match_operation_state=%#x match_processing_error=%#x match_assessment=%#x match_feedback=%#x match_purpose=%#x match_image_eligible=%u match_dirt_on_sensor=%u match_notifications=%u match_background_fetches=%u opaque_results_retained=0\n",
+			(unsigned int)mesa->armed,
+			(unsigned int)mesa->arm_used,
+			(unsigned int)mesa->powered,
+			(unsigned int)mesa->vdd_1v8_on,
+			(unsigned int)mesa->vdd_3v0_on,
+			(unsigned int)mesa->spi->mode,
+			(unsigned int)mesa->mode_supported,
+			(unsigned int)mesa->configured,
+			mesa->bus_hz, mesa->xfer_hz, mesa->power_off_ms,
+			mesa->spi->irq,
+			(unsigned int)mesa->irq_requested,
+			(unsigned int)mesa->irq_enabled,
+			atomic_read(&mesa->irq_count),
+			READ_ONCE(mesa->last_irq),
+			mesa->status_attempts, mesa->last_status_err,
+			(unsigned int)mesa->last_status_valid,
+			mesa->calibration_len,
+			(unsigned int)mesa->calibration_attempted,
+			(unsigned int)mesa->calibration_applied,
+			mesa->calibration_result,
+			mesa->calibration_sep_status,
+			mesa->calibration_info_len,
+			(unsigned int)mesa->calibration_device_serial_sent,
+			(unsigned int)mesa->calibration_gate_met,
+			(unsigned int)mesa->calibration_params_complete,
+			(unsigned int)mesa->calibration_device_serial_skipped,
+			mesa->patch_len, mesa->patch_half,
+			(unsigned int)mesa->patch_attempted,
+			(unsigned int)mesa->patch_loaded,
+			mesa->patch_version, mesa->patch_result,
+			(unsigned int)mesa->session_attempted,
+			(unsigned int)mesa->session_ready,
+			mesa->session_result, mesa->session_failed_cmd,
+			mesa->session_sep_status, mesa->session_patch_len,
+			(unsigned int)mesa->session_exchange_complete,
+			(unsigned int)mesa->session_counter_complete,
+			(unsigned int)mesa->session_pairing_skipped,
+			mesa->session_prepare_failcode,
+			(unsigned int)mesa->session_fallback_attempted,
+			(unsigned int)mesa->session_fallback_complete,
+			mesa->session_initial_sep_status,
+			mesa->session_exchange_type,
+			mesa->session_sensor_crc_ok,
+			mesa->session_status_reports,
+			mesa->session_status_samples,
+			mesa->session_sensor_power_cycles,
+			(unsigned int)mesa->session_teardown_attempted,
+			(unsigned int)mesa->session_teardown_complete,
+			mesa->session_teardown_sep_status,
+			(unsigned int)mesa->session_command_mode,
+			(unsigned int)mesa->session_sensor_type,
+			(unsigned int)mesa->session_params_complete,
+			(unsigned int)mesa->session_commit_complete,
+			(unsigned int)mesa->session_commit_value,
+			mesa_a9_step_name(mesa->flow.step),
+			mesa->flow.steps,
+			mesa_a9_step_name(mesa->flow.stop_step),
+			mesa_a9_stop_name(mesa->flow.stop_reason),
+			mesa->flow.stop_ret,
+			(unsigned int)mesa->flow.stop_cmd,
+			mesa->flow.stop_sep_status,
+			(unsigned int)mesa->flow.status_parsed,
+			(unsigned int)mesa->flow.status_reported,
+			(unsigned int)mesa->flow.session_complete,
+			(unsigned int)mesa->flow.session_failed,
+			(unsigned int)mesa->flow.calibration_loaded,
+			(unsigned int)mesa->flow.calibration_complete,
+			(unsigned int)mesa->flow.serial_rejected,
+			(unsigned int)mesa->capture_attempted,
+			(unsigned int)mesa->capture_complete,
+			mesa->capture_len, mesa->capture_result,
+			mesa->capture_polls,
+			(unsigned int)mesa->relay_attempted,
+			(unsigned int)mesa->relay_complete,
+			mesa->relay_result, mesa->relay_failed_cmd,
+			mesa->relay_sep_status, mesa->relay_reply_len,
+			(unsigned int)mesa->match_result_fetched,
+			(unsigned int)mesa->match_identity_found,
+			mesa->match_operation_state,
+			mesa->match_processing_error,
+			mesa->match_assessment, mesa->match_feedback,
+			mesa->match_purpose,
+			(unsigned int)mesa->match_image_eligible,
+			(unsigned int)mesa->match_dirt_on_sensor,
+			mesa->match_notifications,
+			mesa->match_background_fetches);
+	mutex_unlock(&mesa->lock);
+
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kvfree(buf);
+	return ret;
+}
+
+static ssize_t mesa_a9_irq_count_read(struct file *file, char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char buf[32];
+	int len;
+
+	len = scnprintf(buf, sizeof(buf), "%d\n",
+			atomic_read(&mesa->irq_count));
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+/*
+ * One read sequence is one poll. The first read (offset 0) performs exactly
+ * one transfer and formats the result; later chunks of the same sequence are
+ * served from that text, so a short buffer cannot cause more transfers. The
+ * output always includes the raw bytes, including when validation or the
+ * transfer failed; only guard failures return errno. This is a transport
+ * check, not a Touch ID readiness claim.
+ */
+static ssize_t mesa_a9_status_read(struct file *file, char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char tx[MESA_A9_STATUS_XFER_LEN * 3];
+	char rx[MESA_A9_STATUS_XFER_LEN * 3];
+	char raw[MESA_A9_STATUS_DATA_LEN * 3];
+	ssize_t len;
+	int ret;
+
+	/* A zero-length read must not trigger a transfer. */
+	if (!count)
+		return 0;
+
+	mutex_lock(&mesa->lock);
+	if (!*ppos) {
+		ret = mesa_a9_guard(mesa, true);
+		if (ret) {
+			mutex_unlock(&mesa->lock);
+			return ret;
+		}
+
+		ret = mesa_a9_status_locked(mesa);
+		mesa->last_status_err = ret;
+		mesa_a9_hex(tx, sizeof(tx), mesa_a9_status_tx,
+			    MESA_A9_STATUS_XFER_LEN);
+		mesa_a9_hex(rx, sizeof(rx), mesa->last_rx,
+			    MESA_A9_STATUS_XFER_LEN);
+		mesa_a9_hex(raw, sizeof(raw),
+			    mesa->last_rx + MESA_A9_STATUS_ECHO_LEN,
+			    MESA_A9_STATUS_DATA_LEN);
+		mesa->status_text_len =
+			scnprintf(mesa->status_text, sizeof(mesa->status_text),
+				  "mesa-a9 status: one full-duplex poll, transport only\n"
+				  "spi_error=%d valid=%u attempts=%u\n"
+				  "tx=%s\nrx=%s\nraw=%s\n"
+				  "state[7]=0x%02x status[8]=0x%02x flags[9]=0x%02x flags[11]=0x%02x context[12..15]=0x%08x\n",
+				  ret, (unsigned int)mesa->last_status_valid,
+				  mesa->status_attempts, tx, rx, raw,
+				  mesa->last_status.state,
+				  mesa->last_status.status,
+				  mesa->last_status.flags9,
+				  mesa->last_status.flags11,
+				  mesa->last_status.context);
+		/* Every completed status read tears down even on SPI/setup/header
+		 * failure or a later copy_to_user fault. The saved text stays raw.
+		 */
+		mesa_a9_power_off_locked(mesa);
+		mesa->armed = false;
+	}
+
+	len = simple_read_from_buffer(ubuf, count, ppos, mesa->status_text,
+				      mesa->status_text_len);
+	mutex_unlock(&mesa->lock);
+
+	return len;
+}
+
+/*
+ * arm=1 is one-way per boot. arm=0 is a safe disarm: interrupts off, both
+ * rails off in reverse order, then the arming bit cleared. A disarmed device
+ * cannot be re-armed until the driver is reloaded or the machine reboots.
+ */
+static ssize_t mesa_a9_arm_write(struct file *file, const char __user *ubuf,
+				 size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	bool on;
+	int ret;
+
+	ret = kstrtobool_from_user(ubuf, count, &on);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_may_mutate();
+	if (ret)
+		goto out;
+
+	if (on) {
+		if (mesa->armed) {
+			ret = 0;
+		} else if (mesa->arm_used) {
+			dev_warn(mesa->dev,
+				 "arm is one-way per boot; reboot or reload\n");
+			ret = -EPERM;
+		} else {
+			mesa->arm_used = true;
+			mesa->armed = true;
+			dev_info(mesa->dev,
+				 "armed; IRQ remains disabled until power is settled\n");
+		}
+	} else {
+		mesa_a9_irq_disable_locked(mesa);
+		mesa_a9_power_off_locked(mesa);
+		mesa_a9_patch_clear_locked(mesa);
+		mesa_a9_calibration_clear_locked(mesa);
+		mesa->armed = false;
+		dev_info(mesa->dev,
+			 "disarmed; rails off, no further arm this boot\n");
+	}
+out:
+	mutex_unlock(&mesa->lock);
+
+	return ret ? ret : count;
+}
+
+static ssize_t mesa_a9_power_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	bool on;
+	int ret;
+
+	ret = kstrtobool_from_user(ubuf, count, &on);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_guard(mesa, false);
+	if (ret)
+		goto out;
+
+	if (on) {
+		ret = mesa_a9_power_on_locked(mesa);
+	} else {
+		mesa_a9_power_off_locked(mesa);
+		ret = 0;
+	}
+out:
+	mutex_unlock(&mesa->lock);
+
+	return ret ? ret : count;
+}
+
+static const struct file_operations mesa_a9_state_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = mesa_a9_state_read,
+};
+
+static const struct file_operations mesa_a9_irq_count_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = mesa_a9_irq_count_read,
+};
+
+static const struct file_operations mesa_a9_status_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = mesa_a9_status_read,
+};
+
+static const struct file_operations mesa_a9_arm_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_arm_write,
+};
+
+static const struct file_operations mesa_a9_power_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_power_write,
+};
+
+static const struct file_operations mesa_a9_patch_hex_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_patch_hex_write,
+};
+
+static const struct file_operations mesa_a9_calibration_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_calibration_write,
+};
+
+static const struct file_operations mesa_a9_prepare_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_prepare_write,
+};
+
+static const struct file_operations mesa_a9_patch_apply_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_patch_apply_write,
+};
+
+static const struct file_operations mesa_a9_capture_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_capture_write,
+};
+
+static const struct file_operations mesa_a9_match_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_match_write,
+};
+
+static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
+{
+	mesa->dbg = debugfs_create_dir("mesa-a9", NULL);
+	if (IS_ERR_OR_NULL(mesa->dbg)) {
+		mesa->dbg = NULL;
+		return;
+	}
+
+	debugfs_create_file("state", 0444, mesa->dbg, mesa,
+			    &mesa_a9_state_fops);
+	debugfs_create_file("arm", 0200, mesa->dbg, mesa, &mesa_a9_arm_fops);
+	debugfs_create_file("power", 0200, mesa->dbg, mesa,
+			    &mesa_a9_power_fops);
+	debugfs_create_file("status", 0400, mesa->dbg, mesa,
+			    &mesa_a9_status_fops);
+	debugfs_create_file("irq-count", 0444, mesa->dbg, mesa,
+			    &mesa_a9_irq_count_fops);
+	debugfs_create_file("patch-hex", 0200, mesa->dbg, mesa,
+			    &mesa_a9_patch_hex_fops);
+	debugfs_create_file("calibration", 0200, mesa->dbg, mesa,
+			    &mesa_a9_calibration_fops);
+	debugfs_create_file("prepare", 0200, mesa->dbg, mesa,
+			    &mesa_a9_prepare_fops);
+	debugfs_create_file("patch", 0200, mesa->dbg, mesa,
+			    &mesa_a9_patch_apply_fops);
+	debugfs_create_file("capture", 0200, mesa->dbg, mesa,
+			    &mesa_a9_capture_fops);
+	debugfs_create_file("match", 0200, mesa->dbg, mesa,
+			    &mesa_a9_match_fops);
+}
+
+/*
+ * Probe is a resource acquisition, not a bring-up. No rail is enabled, no
+ * byte is clocked and spi_setup() is deferred to the first status poll (the
+ * SPI core has already configured the device from firmware at registration).
+ */
+static int mesa_a9_probe(struct spi_device *spi)
+{
+	struct device *dev = &spi->dev;
+	struct mesa_a9 *mesa;
+	u32 off_ms = MESA_A9_OFF_DEFAULT_MS;
+	int ret;
+
+	mesa = devm_kzalloc(dev, sizeof(*mesa), GFP_KERNEL);
+	if (!mesa)
+		return -ENOMEM;
+
+	mesa->dev = dev;
+	mesa->spi = spi;
+	mesa->patch_half = -1;
+	mesa->patch_result = -ENODATA;
+	mesa->calibration_result = -ENODATA;
+	mesa->session_result = -ENODATA;
+	mesa->capture_result = -ENODATA;
+	mesa->relay_result = -ENODATA;
+	mutex_init(&mesa->lock);
+	spi_set_drvdata(spi, mesa);
+
+	/* Named supplies, in the same order the power-on sequence uses. */
+	mesa->vdd_1v8 = devm_regulator_get(dev, "vdd-1v8");
+	if (IS_ERR(mesa->vdd_1v8))
+		return dev_err_probe(dev, PTR_ERR(mesa->vdd_1v8),
+				     "vdd-1v8 supply\n");
+
+	mesa->vdd_3v0 = devm_regulator_get(dev, "vdd-3v0");
+	if (IS_ERR(mesa->vdd_3v0))
+		return dev_err_probe(dev, PTR_ERR(mesa->vdd_3v0),
+				     "vdd-3v0 supply\n");
+
+	if (!device_property_read_u32(dev, "apple,power-off-delay-ms",
+				      &off_ms) &&
+	    (!off_ms || off_ms > MESA_A9_OFF_MAX_MS)) {
+		dev_warn(dev, "power-off delay %u ms outside 1..%u; using %u\n",
+			 off_ms, MESA_A9_OFF_MAX_MS,
+			 MESA_A9_OFF_DEFAULT_MS);
+		off_ms = MESA_A9_OFF_DEFAULT_MS;
+	}
+	mesa->power_off_ms = off_ms;
+
+	mesa->bus_hz = spi->max_speed_hz;
+	mesa->xfer_hz = mesa->bus_hz;
+	if (!mesa->xfer_hz || mesa->xfer_hz > MESA_A9_XFER_HZ_MAX)
+		mesa->xfer_hz = MESA_A9_XFER_HZ_MAX;
+
+	/*
+	 * Mode comes from firmware. J71t Mesa uses CPOL=0, CPHA=1; Apple's
+	 * additional clock-phase bit is controller-specific. Anything else (CS polarity
+	 * inversion, LSB first, 3-wire, loopback, no CS) is refused rather
+	 * than silently translated, and no fallback between modes exists.
+	 */
+	mesa->mode_supported = !(spi->mode & ~(SPI_CPOL | SPI_CPHA));
+	if (!mesa->mode_supported)
+		dev_warn(dev,
+			 "spi mode %#x is not supported; status will refuse\n",
+			 spi->mode);
+
+	/*
+	 * Optional IRQ. Its trigger is firmware-owned: no IRQF_TRIGGER_* flag
+	 * is passed here. It starts disabled and is enabled only after an explicit
+	 * power-on has settled both rails.
+	 */
+	if (spi->irq < 0)
+		return dev_err_probe(dev, spi->irq, "IRQ lookup\n");
+	if (spi->irq > 0) {
+		ret = devm_request_threaded_irq(dev, spi->irq, NULL,
+						mesa_a9_irq,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						dev_name(dev), mesa);
+		if (ret)
+			return dev_err_probe(dev, ret, "IRQ %d request\n",
+					     spi->irq);
+		mesa->irq_requested = true;
+	}
+
+	mesa_a9_debugfs_init(mesa);
+
+	dev_info(dev,
+		 "probe: inert (no rail, no transfer); mode=%u supported=%u bus_hz=%u xfer_hz=%u power_off_ms=%u irq=%d\n",
+		 spi->mode, (unsigned int)mesa->mode_supported, mesa->bus_hz,
+		 mesa->xfer_hz, mesa->power_off_ms, spi->irq);
+
+	return 0;
+}
+
+/*
+ * Removal and shutdown both end with both rails off. A failed
+ * regulator_disable() is retried exactly once; there is no other retry.
+ */
+static void mesa_a9_remove(struct spi_device *spi)
+{
+	struct mesa_a9 *mesa = spi_get_drvdata(spi);
+
+	debugfs_remove_recursive(mesa->dbg);
+	mutex_lock(&mesa->lock);
+	mesa_a9_patch_clear_locked(mesa);
+	mesa_a9_calibration_clear_locked(mesa);
+	mesa_a9_irq_disable_locked(mesa);
+	mesa->armed = false;
+	mesa_a9_power_off_locked(mesa);
+	if (mesa->vdd_1v8_on || mesa->vdd_3v0_on)
+		mesa_a9_power_off_locked(mesa);
+	mutex_unlock(&mesa->lock);
+}
+
+static void mesa_a9_shutdown(struct spi_device *spi)
+{
+	struct mesa_a9 *mesa = spi_get_drvdata(spi);
+
+	mutex_lock(&mesa->lock);
+	mesa_a9_patch_clear_locked(mesa);
+	mesa_a9_calibration_clear_locked(mesa);
+	mesa_a9_irq_disable_locked(mesa);
+	mesa->armed = false;
+	mesa_a9_power_off_locked(mesa);
+	if (mesa->vdd_1v8_on || mesa->vdd_3v0_on)
+		mesa_a9_power_off_locked(mesa);
+	mutex_unlock(&mesa->lock);
+}
+
+static const struct of_device_id mesa_a9_of_match[] = {
+	{ .compatible = "apple,mesa" },
+	{ .compatible = "biosensor,mesa" },	/* the ADT's own name */
+	{ }
+};
+MODULE_DEVICE_TABLE(of, mesa_a9_of_match);
+
+static struct spi_driver mesa_a9_driver = {
+	.probe = mesa_a9_probe,
+	.remove = mesa_a9_remove,
+	.shutdown = mesa_a9_shutdown,
+	.driver = {
+		.name = "mesa-a9",
+		.of_match_table = mesa_a9_of_match,
+	},
+};
+
+static bool mesa_a9_registered;
+
+/*
+ * Off by default: the sensor is unpowered and its DT wiring is not merged, so
+ * probing without an explicit opt-in would only produce deferred probes.
+ * Enable explicitly with mesa_a9.enable=1 on the kernel command line or on
+ * modprobe.
+ */
+static bool enable;
+module_param(enable, bool, 0444);
+MODULE_PARM_DESC(enable, "Probe the A9 Mesa sensor transport (default: off)");
+
+static int __init mesa_a9_init(void)
+{
+	int ret;
+
+	if (!enable) {
+		pr_info("mesa-a9: disabled; pass mesa_a9.enable=1 to probe\n");
+		return 0;
+	}
+
+	ret = spi_register_driver(&mesa_a9_driver);
+	if (ret)
+		return ret;
+
+	mesa_a9_registered = true;
+	return 0;
+}
+
+static void __exit mesa_a9_exit(void)
+{
+	if (mesa_a9_registered)
+		spi_unregister_driver(&mesa_a9_driver);
+}
+
+module_init(mesa_a9_init);
+module_exit(mesa_a9_exit);
+
+MODULE_DESCRIPTION("Apple A9 Mesa sensor AP-side patch and capture transport");
+MODULE_LICENSE("GPL");

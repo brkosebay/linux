@@ -41,3 +41,5 @@
 		};
 	};
 };
+
+#include "s8003-j71t-mesa-status.dtsi"
