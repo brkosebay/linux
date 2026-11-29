@@ -2606,6 +2606,117 @@ static const struct file_operations cold_verify_fops = {
 	.release = single_release,
 };
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_CLOSE_TEST */
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST)
+/* Rung 3: one program-only native checkpoint of the live map. */
+static int n42_ckpt_op(struct apple_sftl *ftl, void *priv)
+{
+	struct n42_wt_ctx *w = priv;
+	struct apple_sftl_checkpoint_report rep;
+	struct apple_sftl_info before, after;
+	struct apple_sftl_inspect *insp;
+	unsigned long t0;
+	int ret;
+
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	if (!insp)
+		return -ENOMEM;
+	apple_sftl_get_info(ftl, &before);
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		goto out;
+	n42_wt_log(w, "before: ckpt=%llu seq=%llu jseq=%llu runs=%u vfl_deg=%d ctx_deg=%d native=%d torn=%u eq=%u append_block=%d ctx_blocks=%u:%d,%d\n",
+		   before.checkpoint_sequence, before.sequence, before.journal_sequence,
+		   before.nr_runs, insp->vfl_degraded, insp->context_degraded,
+		   insp->native_context, insp->nr_torn, insp->nr_equal,
+		   (int)insp->append_block, insp->nr_context_blocks,
+		   insp->nr_context_blocks > 0 ? (int)insp->context_blocks[0] : -1,
+		   insp->nr_context_blocks > 1 ? (int)insp->context_blocks[1] : -1);
+	if (before.read_only || insp->vfl_degraded || insp->context_degraded ||
+	    !insp->native_context || insp->nr_torn || insp->append_block != U32_MAX ||
+	    before.sequence != before.journal_sequence) {
+		n42_wt_log(w, "RESULT: REFUSED (writer state not clean)\n");
+		ret = -EROFS;
+		goto out;
+	}
+	t0 = jiffies;
+	ret = apple_sftl_write_checkpoint(ftl, &rep);
+	n42_wt_log(w, "checkpoint: ret=%d old_ctx=%d new_ctx=%d records=%u pages=%u runs=%u reconciled_closed=%u reconciled_open=%u ckpt=%llu->%llu seq=%llu->%llu ms=%u\n",
+		   ret, (int)rep.old_ctx, (int)rep.new_ctx, rep.nr_records, rep.nr_pages,
+		   rep.nr_runs, rep.reconciled_closed, rep.reconciled_open,
+		   rep.old_ckpt_seq, rep.new_ckpt_seq, rep.seq_before, rep.seq_after,
+		   jiffies_to_msecs(jiffies - t0));
+	if (ret)
+		goto out;
+	apple_sftl_get_info(ftl, &after);
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		goto out;
+	n42_wt_log(w, "after: ckpt=%llu seq=%llu jseq=%llu runs=%u ctx_deg=%d torn=%u\n",
+		   after.checkpoint_sequence, after.sequence, after.journal_sequence,
+		   after.nr_runs, insp->context_degraded, insp->nr_torn);
+	if (after.checkpoint_sequence != rep.new_ckpt_seq || after.nr_runs != before.nr_runs) {
+		ret = -EIO;
+		goto out;
+	}
+	n42_wt_log(w, "RESULT: PASS (checkpoint old_ctx=%u new_ctx=%u ckpt=%llu; old context left programmed for iOS to erase)\n",
+		   rep.old_ctx, rep.new_ctx, rep.new_ckpt_seq);
+out:
+	kvfree(insp);
+	return ret;
+}
+
+static ssize_t checkpoint_test_write(struct file *file, const char __user *in,
+				     size_t count, loff_t *pos)
+{
+	struct n42_wt_ctx ctx = {};
+	char cmd[16];
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, in, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	strim(cmd);
+	if (strcmp(cmd, "run"))
+		return -EINVAL;
+	mutex_lock(&n42_wt_lock);
+	ctx.report = kvzalloc(N42_WT_REPORT_SIZE, GFP_KERNEL);
+	if (!ctx.report) {
+		mutex_unlock(&n42_wt_lock);
+		return -ENOMEM;
+	}
+	ctx.report_cap = N42_WT_REPORT_SIZE;
+	n42_wt_log(&ctx, "checkpoint_test: program-only native 12H321 checkpoint\n");
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = apple_sftl_block_exec(audit_child, n42_ckpt_op, &ctx);
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+	mutex_lock(&audit_cache_lock);
+	kvfree(audit_cache);
+	audit_cache = NULL;
+	mutex_unlock(&audit_cache_lock);
+	if (ret)
+		n42_wt_log(&ctx, "RESULT: FAIL (%d)\n", ret);
+	kvfree(n42_wt_report);
+	n42_wt_report = ctx.report;
+	n42_wt_report_len = ctx.report_len;
+	pr_info("n42_sftl checkpoint_test: %s (rc=%d)\n", ret ? "FAIL" : "PASS", ret);
+	mutex_unlock(&n42_wt_lock);
+	return ret ? ret : (ssize_t)count;
+}
+
+static const struct file_operations checkpoint_test_fops = {
+	.owner = THIS_MODULE,
+	.read = write_test_read,
+	.write = checkpoint_test_write,
+	.llseek = default_llseek,
+};
+#endif /* CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST */
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST */
 
 static int __init n42_map_audit_init(void)
@@ -2656,6 +2767,9 @@ static int __init n42_map_audit_init(void)
 	debugfs_create_u64("close_base", 0600, audit_dir, &close_base);
 	debugfs_create_file("close_test", 0600, audit_dir, NULL, &close_test_fops);
 	debugfs_create_file("cold_verify", 0400, audit_dir, NULL, &cold_verify_fops);
+#endif
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST)
+	debugfs_create_file("checkpoint_test", 0600, audit_dir, NULL, &checkpoint_test_fops);
 #endif
 	return 0;
 }

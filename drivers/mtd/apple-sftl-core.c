@@ -3540,6 +3540,202 @@ void apple_sftl_set_write_fence(struct apple_sftl *sftl, u32 start, u32 end)
 }
 EXPORT_SYMBOL_GPL(apple_sftl_set_write_fence);
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST) || \
+    IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
+/*
+ * Rung 3: a program-only native checkpoint (12H321 1-site profile).
+ *
+ * The live map and the loaded context prefix become one new generation in a
+ * verified blank clean-free block; the previous context block is not erased.
+ * This is the state iOS itself is in between cxtSaveBase and the erase of the
+ * old sites (0x80dd10e0 -> 0x80dd1864). At boot, 12H321 picks the base with
+ * the highest sequence and erases every context block it does not name
+ * (0x80dd07ac), so the old block is reclaimed by iOS (docs/a6/n42-cxt-lifecycle-re.md).
+ *
+ * The saved table follows the media: a clean-free or open-data entry whose
+ * block now holds data (written after the old checkpoint, by iOS or by
+ * Linux) becomes closed data, with the summary flags when it has one, and
+ * an open-data entry that is still open keeps its stream. Valid counts and
+ * stat 9 come from the map (apple_sftl_account_map); other cached statistics,
+ * wear and read counts are kept, as iOS keeps them across a save.
+ */
+static int sftl_ckpt_reconcile(struct apple_sftl *sftl, struct apple_sftl_snapshot *snap,
+			       const struct apple_sftl_layout *layout, u32 skip,
+			       struct apple_sftl_checkpoint_report *rep)
+{
+	u32 stride = sftl_stride(sftl), per_record = SFTL_CHUNK / 8, block;
+	unsigned int chunk;
+	int ret;
+
+	for (block = 1; block < layout->subblocks; block++) {
+		u8 *e = snap->opaque[layout->sb_start + block / per_record].data +
+			(block % per_record) * 8;
+		u32 slots, tail;
+		bool fresh;
+
+		if ((e[0] != SFTL_CLEAN_FREE && e[0] != SFTL_OPEN_DATA &&
+		     e[0] != SFTL_DIRTY_FREE && e[0] != 2) || block == skip ||
+		    !sftl->lanes[block] || block >= sftl_data_limit(sftl))
+			continue;
+		ret = sftl_read_address(sftl, block * stride, &chunk);
+		if (ret)
+			return ret;
+		if (sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) &&
+		    sftl_erased(sftl->oob, APPLE_PPN_OOB_SIZE)) {
+			if (e[0] == SFTL_OPEN_DATA)
+				return -EBADMSG;	/* a saved stream must have data */
+			continue;
+		}
+		/* Data written after the old checkpoint starts past its sequence;
+		 * a dirty block's obsolete data starts before it.
+		 */
+		fresh = sftl_sequence(sftl->oob) > sftl->checkpoint_sequence;
+		if (e[0] != SFTL_OPEN_DATA && !fresh) {
+			if (e[0] == SFTL_CLEAN_FREE)
+				return -EBADMSG;	/* a clean block with old data */
+			continue;
+		}
+		if (sftl->oob[0] != 1 && sftl->oob[0] != 2)
+			return -EBADMSG;	/* only data may start a data block */
+		slots = sftl_slots(sftl, sftl->lanes[block]);
+		tail = block * stride + slots - 4;
+		ret = sftl_read_address(sftl, tail, &chunk);
+		if (ret)
+			return ret;
+		if (sftl->oob[0] == 0x1c) {
+			e[0] = SFTL_CLOSED_DATA;
+			e[1] = sftl->oob[1];
+			rep->reconciled_closed++;
+		} else if (e[0] != SFTL_OPEN_DATA) {
+			/* Open after the old checkpoint, as 12H321's boot scan types it. */
+			e[0] = SFTL_CLOSED_DATA;
+			e[1] = 0;
+			rep->reconciled_open++;
+		}
+	}
+	return 0;
+}
+
+int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
+				struct apple_sftl_checkpoint_report *rep)
+{
+	struct sftl_move move = { .sftl = sftl, .deadline = jiffies + SFTL_CLAIM_TIMEOUT };
+	struct apple_sftl_checkpoint *image = NULL, *readback = NULL;
+	struct apple_sftl_snapshot *snap = NULL, *cold_snap = NULL;
+	struct apple_sftl_layout layout;
+	struct apple_sftl *cold = NULL;
+	u32 stride, new_ctx = U32_MAX, i;
+	u8 *e;
+	int ret;
+
+	if (!sftl || !rep)
+		return -EINVAL;
+	memset(rep, 0, sizeof(*rep));
+	rep->old_ctx = U32_MAX;
+	rep->new_ctx = U32_MAX;
+	mutex_lock(&sftl->lock);
+	stride = sftl_stride(sftl);
+	if (sftl->failed) {
+		ret = -EIO;
+		goto unlock;
+	}
+	if (!sftl->native_context || sftl->geo->context_names != 1 || sftl->nr_torn ||
+	    sftl->evacuate || sftl->append_block != U32_MAX ||
+	    sftl->journal_sequence != sftl->sequence || !sftl->context.count ||
+	    !apple_sftl_layout_for_subblocks(sftl->geo->subblocks, &layout)) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+	ret = sftl_writer_prepare(sftl);
+	if (ret)
+		goto unlock;
+	rep->old_ctx = sftl->context.items[0].address / stride;
+	rep->old_ckpt_seq = sftl->checkpoint_sequence;
+	rep->seq_before = sftl->sequence;
+	ret = sftl_snapshot_locked(sftl, SFTL_GC_MAP_BYTES, &snap);
+	if (ret)
+		goto unlock;
+	if (snap->nr_opaque != layout.opaque_records ||
+	    get_unaligned_le32(snap->opaque[0].data) != 1 ||
+	    get_unaligned_le32(snap->opaque[0].data + 4) != rep->old_ctx) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	/* A verified blank clean-free block (every page checked). */
+	ret = sftl_take_blank(sftl, &new_ctx, move.deadline);
+	if (ret)
+		goto out;
+	rep->new_ctx = new_ctx;
+	e = snap->opaque[layout.sb_start + new_ctx / (SFTL_CHUNK / 8)].data +
+	    (new_ctx % (SFTL_CHUNK / 8)) * 8;
+	if (e[0] != SFTL_CLEAN_FREE || new_ctx == rep->old_ctx) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	ret = sftl_ckpt_reconcile(sftl, snap, &layout, new_ctx, rep);
+	if (ret)
+		goto out;
+	e[0] = SFTL_CONTEXT;
+	e[1] = 0;
+	ret = apple_sftl_checkpoint_build(snap, &new_ctx, 1,
+					  sftl_slots(sftl, sftl->lanes[new_ctx]), &image);
+	if (ret)
+		goto out;
+	rep->nr_records = image->count;
+	rep->nr_pages = image->count / 4;
+	rep->nr_runs = snap->nr_runs;
+	ret = apple_sftl_checkpoint_stage(image, new_ctx, sftl->lanes[new_ctx],
+					  &sftl_context_io, &move, &readback);
+	if (ret)
+		goto failed;
+	if (readback->count != image->count)
+		goto bad;
+	for (i = 0; i < image->count; i++)
+		if (memcmp(&readback->records[i], &image->records[i], sizeof(image->records[i])))
+			goto bad;
+	/* The new records consumed their sequences. */
+	sftl->sequence = image->sequence;
+	sftl->journal_sequence = image->sequence;
+
+	/* The next load must select the new generation with the identical map. */
+	ret = apple_sftl_load(sftl->ppn, &cold);
+	if (ret)
+		goto failed;
+	ret = sftl_snapshot_locked(cold, SFTL_GC_MAP_BYTES, &cold_snap);
+	if (ret)
+		goto failed;
+	if (!cold->native_context || cold->vfl_degraded || cold->context_degraded ||
+	    cold->checkpoint_sequence != image->sequence ||
+	    cold->sequence != image->sequence || cold->journal_sequence != image->sequence ||
+	    cold->context.items[0].address != new_ctx * stride ||
+	    cold->roles[new_ctx] != SFTL_CONTEXT || cold->roles[rep->old_ctx] != SFTL_CONTEXT ||
+	    cold_snap->nr_runs != snap->nr_runs ||
+	    memcmp(cold_snap->runs, snap->runs, array_size(snap->nr_runs, sizeof(*snap->runs))))
+		goto bad;
+	rep->new_ckpt_seq = cold->checkpoint_sequence;
+	rep->seq_after = cold->sequence;
+	sftl_adopt_checkpoint(sftl, cold);
+	__set_bit(new_ctx, sftl->used);
+	ret = 0;
+	goto out;
+bad:
+	ret = -EBADMSG;
+failed:
+	/* A partly written or unverified generation: no more writes this session. */
+	sftl->failed = true;
+out:
+	apple_sftl_snapshot_free(cold_snap);
+	apple_sftl_free(cold);
+	apple_sftl_checkpoint_free(readback);
+	apple_sftl_checkpoint_free(image);
+	apple_sftl_snapshot_free(snap);
+unlock:
+	mutex_unlock(&sftl->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_write_checkpoint);
+#endif
+
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 {
 	info->read_only = sftl->vfl_degraded || sftl->context_degraded || !sftl_writer_enabled(sftl);

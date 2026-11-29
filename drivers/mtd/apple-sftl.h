@@ -102,6 +102,26 @@ typedef int (*apple_sftl_block_op_t)(struct apple_sftl *ftl, void *ctx);
 int apple_sftl_block_exec(struct device *sftl_dev, apple_sftl_block_op_t fn, void *ctx);
 #endif
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST) || \
+    IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
+struct apple_sftl_checkpoint_report {
+	u32 old_ctx;
+	u32 new_ctx;
+	u32 nr_records;
+	u32 nr_pages;
+	u32 nr_runs;
+	u32 reconciled_closed;
+	u32 reconciled_open;
+	u64 old_ckpt_seq;
+	u64 new_ckpt_seq;
+	u64 seq_before;
+	u64 seq_after;
+};
+
+int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
+				struct apple_sftl_checkpoint_report *report);
+#endif
+
 #if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 void apple_sftl_test_enable_writer(struct apple_sftl *sftl);
 #endif

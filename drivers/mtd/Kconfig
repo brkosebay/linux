@@ -255,6 +255,22 @@ config MTD_APPLE_SFTL_N42_WRITE_TEST
 
 	  Leave disabled in all normal builds.
 
+config MTD_APPLE_SFTL_N42_CHECKPOINT_TEST
+	bool "Program-only iPhone 5 (N42) native 12H321 checkpoint write test"
+	depends on MTD_APPLE_SFTL_N42_WRITE_TEST
+	default n
+	help
+	  Enable the Phase-3 Rung-3 test: /sys/kernel/debug/n42_sftl/checkpoint_test
+	  writes one complete native 12H321 context generation (24 opaque
+	  records + map) of the live map into a verified blank clean-free
+	  (role 1) superblock. Program only: the previous context block
+	  stays programmed as the fallback. iOS 12H321 boot (0x80dd07ac)
+	  erases every context block that the loaded base does not name.
+	  The new generation is read back and reloaded cold before it is
+	  adopted.
+
+	  Leave disabled in all normal builds.
+
 config MTD_APPLE_SFTL_N42_CLOSE_TEST
 	bool "Fenced iPhone 5 (N42) rung-2 superblock close (BTOC) write test"
 	depends on MTD_APPLE_SFTL_N42_WRITE_TEST
