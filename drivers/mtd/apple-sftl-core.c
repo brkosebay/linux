@@ -90,6 +90,12 @@ struct sftl_geometry {
 	 * block is reclaimed once it holds no valid page (0x80dd65e4).
 	 */
 	bool torn_in_place;
+	/*
+	 * A block the selected table saves as context may hold user data:
+	 * 12H321 types superblocks from their own pages (0x80dd010c), erases
+	 * stale context sites at boot and reuses them for data.
+	 */
+	bool stale_context_role;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -142,7 +148,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.writer = IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST),
 	.summary_sequences = true,
 	.unmeasured = true, .lwvm_pieces = true, .equal_sequences = true,
-	.torn_in_place = true,
+	.torn_in_place = true, .stale_context_role = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -1288,7 +1294,8 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 		 * with user data is a data block, and the journal replays it.
 		 * Only the saved role still says context.
 		 */
-		if (!pos && (sftl->oob[0] == 1 || sftl->oob[0] == 2)) {
+		if (!pos && sftl->geo->stale_context_role &&
+		    (sftl->oob[0] == 1 || sftl->oob[0] == 2)) {
 			sftl_trace(sftl, "context remnant block %u: saved as context, holds data (meta %16ph), left to the journal",
 				   block, sftl->oob);
 			return 0;
