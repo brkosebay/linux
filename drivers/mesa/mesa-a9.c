@@ -734,6 +734,10 @@ struct mesa_a9 {
  * additionally write-only debugfs files (0200); state and irq-count are pure
  * memory reads and need no capability.
  */
+/* Capture bring-up knobs, changeable at runtime under /sys/module/mesa_a9/parameters. */
+static unsigned int capture_poll_ms = MESA_A9_POLL_INTERVAL_MS;
+static unsigned int capture_wait_ms = MESA_A9_CAPTURE_WAIT_MS;
+
 static int mesa_a9_may_mutate(void)
 {
 	if (!capable(CAP_SYS_RAWIO))
@@ -2369,7 +2373,9 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		(MESA_A9_FRAME_LEN >> 24) & 0xff,
 	};
 	u8 *frame = NULL, *zeros = NULL;
-	unsigned int max_polls, polls;
+	unsigned int max_polls, polls, poll_ms, logged = 0;
+	unsigned int seen_state = ~0U, seen_status = ~0U, seen_flags9 = ~0U;
+	unsigned int seen_flags11 = ~0U, seen_context = ~0U;
 	bool started = false;
 	int pause_ret, relay_ret = 0, ret;
 
@@ -2410,13 +2416,28 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		goto done;
 	started = true;
 
-	max_polls = DIV_ROUND_UP(MESA_A9_CAPTURE_WAIT_MS,
-				 MESA_A9_POLL_INTERVAL_MS);
+	poll_ms = clamp(capture_poll_ms, 1U, 2000U);
+	max_polls = DIV_ROUND_UP(clamp(capture_wait_ms, 100U, 60000U), poll_ms);
 	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		mesa->capture_polls++;
 		if (ret)
 			goto pause;
+		/* Status bytes are not secret: log each change (bounded). */
+		if ((st.state != seen_state || st.status != seen_status ||
+		     st.flags9 != seen_flags9 || st.flags11 != seen_flags11 ||
+		     st.context != seen_context) && logged < 32) {
+			dev_info(&mesa->spi->dev,
+				 "capture: poll %u state=%#x status=%#x flags9=%#x flags11=%#x context=%u\n",
+				 polls, st.state, st.status, st.flags9,
+				 st.flags11, st.context);
+			seen_state = st.state;
+			seen_status = st.status;
+			seen_flags9 = st.flags9;
+			seen_flags11 = st.flags11;
+			seen_context = st.context;
+			logged++;
+		}
 		if (st.state == 7) {
 			if (st.context != MESA_A9_FRAME_LEN) {
 				ret = -EPROTO;
@@ -2424,7 +2445,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			}
 			break;
 		}
-		msleep(MESA_A9_POLL_INTERVAL_MS);
+		msleep(poll_ms);
 	}
 	if (polls == max_polls) {
 		ret = -ETIMEDOUT;
@@ -2686,8 +2707,10 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 			 mesa->enroll_progress, mesa->enroll_stored,
 			 mesa->enroll_complete, mesa->enroll_failed_cmd,
 			 mesa->relay_failed_cmd, mesa->relay_sep_status);
-		if (ret)
+		/* No finger within the wait is not fatal: the SEP stays in enrol mode. */
+		if (ret && ret != -ETIMEDOUT)
 			break;
+		ret = 0;
 		/* Time to lift the finger before the next capture is started. */
 		if (!mesa->enroll_complete)
 			msleep(900);
@@ -3287,6 +3310,10 @@ static bool mesa_a9_registered;
  */
 static bool enable;
 module_param(enable, bool, 0444);
+module_param(capture_poll_ms, uint, 0644);
+MODULE_PARM_DESC(capture_poll_ms, "Status poll interval while waiting for a frame");
+module_param(capture_wait_ms, uint, 0644);
+MODULE_PARM_DESC(capture_wait_ms, "How long one capture waits for a frame");
 MODULE_PARM_DESC(enable, "Probe the A9 Mesa sensor transport (default: off)");
 
 static int __init mesa_a9_init(void)
