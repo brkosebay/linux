@@ -1652,17 +1652,119 @@ static int mesa_a9_session_status_locked(struct mesa_a9 *mesa,
 	return 0;
 }
 
-/* prepareSession sends that same record unchanged as SBIO 0x17. */
+/*
+ * kCMDGetSerialNum (AppleMesa command 0): header 80 70 00 07 00 00 00, then
+ * the usual data-available status (state 7, 27 bytes), readSensorData and a
+ * 27-byte reply whose bytes 9..24 are the 16-byte sensor serial.  Apple checks
+ * only the length (0x1b; 0x0b is the error reply), not the CRC.
+ */
+#define MESA_A9_SERIAL_LEN		16
+#define MESA_A9_SERIAL_REPLY_LEN	27
+
+static int mesa_a9_sensor_serial_locked(struct mesa_a9 *mesa,
+					u8 serial[MESA_A9_SERIAL_LEN])
+{
+	static const u8 tx[7] = { 0x80, 0x70, 0x00, 0x07, 0x00, 0x00, 0x00 };
+	u8 read_cmd[11] = { 0x80, 0x13, 0x00, 0x0b, 0, 0, 0 };
+	u8 rx[MESA_A9_SERIAL_REPLY_LEN] = { };
+	u8 zeros[MESA_A9_SERIAL_REPLY_LEN] = { };
+	struct mesa_a9_status st = { };
+	unsigned int max_polls, polls;
+	u16 crc;
+	int ret;
+
+	ret = mesa_a9_spi_locked(mesa, tx, NULL, sizeof(tx));
+	if (ret)
+		return ret;
+
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_status_once_locked(mesa, &st);
+		if (ret)
+			return ret;
+		if (st.state == 7) {
+			if (st.context != sizeof(rx)) {
+				dev_err(&mesa->spi->dev,
+					"serial: data-available length %u, want %zu\n",
+					st.context, sizeof(rx));
+				return -EPROTO;
+			}
+			break;
+		}
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls)
+		return -ETIMEDOUT;
+
+	put_unaligned_le32(sizeof(rx), read_cmd + 7);
+	ret = mesa_a9_spi_locked(mesa, read_cmd, NULL, sizeof(read_cmd));
+	if (ret)
+		return ret;
+	ret = mesa_a9_spi_locked(mesa, zeros, rx, sizeof(rx));
+	if (ret)
+		return ret;
+
+	crc = (u16)rx[sizeof(rx) - 2] | (u16)rx[sizeof(rx) - 1] << 8;
+	dev_info(&mesa->spi->dev, "serial: read 27 bytes, crc_ok=%u\n",
+		 mesa_a9_crc16(rx, sizeof(rx) - 2) == crc);
+	memcpy(serial, rx + MESA_A9_SENSOR_PAYLOAD_OFFSET, MESA_A9_SERIAL_LEN);
+
+	/* Same trailing validity poll as the other data replies. */
+	return mesa_a9_status_once_locked(mesa, &st);
+}
+
+/*
+ * sepOS compares the 0x17 serial with bytes 0x1c..0x2b of the CALB payload
+ * (status 0x12f on mismatch) and salts the type-1 pairing key with it.  Say
+ * whether the staged calibration carries the serial the sensor just returned.
+ * Diagnostic only: -1 = no CALB payload found, 0 = differs, 1 = equal.
+ */
+static int mesa_a9_serial_matches_calibration(const struct mesa_a9 *mesa,
+					      const u8 serial[MESA_A9_SERIAL_LEN])
+{
+	static const u8 magic[4] = { 'C', 'A', 'L', 'B' };
+	const u8 *buf = mesa->calibration_buf;
+	size_t i;
+
+	if (!buf || mesa->calibration_len < 0x200)
+		return -1;
+	for (i = 0x10; i < 0x200; i++) {
+		if (memcmp(buf + i, magic, sizeof(magic)))
+			continue;
+		/* CALB sits at payload offset 0x10, the serial at 0x1c. */
+		return !memcmp(buf + i + 0x0c, serial, MESA_A9_SERIAL_LEN);
+	}
+	return -1;
+}
+
+/*
+ * prepareSession: AppleMesa command 0 (kCMDGetSerialNum), then SBIO 0x17 with
+ * the 16-byte sensor serial.  Not the status record: sepOS stores these bytes,
+ * derives the type-1 pairing key from them and checks the calibration serial
+ * against them (docs/sep/sepos-sbio-re.md).
+ */
 static int mesa_a9_session_report_locked(struct mesa_a9 *mesa,
 					 const struct mesa_a9_status *st,
 					 struct mesa_a9_flow_result *r)
 {
+	u8 serial[MESA_A9_SERIAL_LEN] = { };
 	size_t out_len = 0;
 	int ret;
 
+	r->failed_cmd = 0x70;
+	ret = mesa_a9_sensor_serial_locked(mesa, serial);
+	if (ret) {
+		dev_err(&mesa->spi->dev, "serial: GetSerialNum failed %d\n", ret);
+		return ret;
+	}
+	dev_info(&mesa->spi->dev, "serial: matches_calibration=%d\n",
+		 mesa_a9_serial_matches_calibration(mesa, serial));
+
 	r->failed_cmd = 0x17;
-	ret = mesa_a9_sbio_xfer(0x17, st->raw, sizeof(st->raw), NULL, 0,
+	ret = mesa_a9_sbio_xfer(0x17, serial, sizeof(serial), NULL, 0,
 				&out_len, &r->sep_status);
+	memzero_explicit(serial, sizeof(serial));
 	if (!ret && out_len)
 		ret = -EPROTO;
 	if (!ret) {
