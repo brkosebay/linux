@@ -3521,3 +3521,66 @@ int apple_sftl_snapshot(struct apple_sftl *sftl, size_t max_bytes,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_snapshot);
+
+/*
+ * Read-only diagnostic inspection of any loaded geometry, including profiles
+ * whose writer is not modelled yet (16 GB 12H321) and degraded VFL states
+ * where the second VFL bank is erased. Never modifies media or writer state.
+ */
+int apple_sftl_inspect(struct apple_sftl *sftl, size_t max_bytes,
+		       struct apple_sftl_inspect *info,
+		       struct apple_sftl_snapshot **snapshot_out)
+{
+	u32 block;
+	int ret = 0;
+
+	if (!sftl || !info)
+		return -EINVAL;
+	if (snapshot_out)
+		*snapshot_out = NULL;
+	memset(info, 0, sizeof(*info));
+
+	mutex_lock(&sftl->lock);
+	if (sftl->failed) {
+		ret = -EIO;
+		goto unlock;
+	}
+	info->vfl_source = sftl->vfl_source;
+	info->buses = sftl->geo->buses;
+	info->caus = sftl->geo->caus;
+	info->lanes = sftl->geo->lanes;
+	info->blocks = sftl->geo->blocks;
+	info->pages = sftl->geo->pages;
+	info->subblocks = sftl->geo->subblocks;
+	info->vfl_pages = sftl->geo->vfl_pages;
+	info->vfl_first = sftl->geo->vfl_first;
+	info->map_batch = sftl->geo->map_batch;
+	info->stride = sftl_stride(sftl);
+	info->disk_pages = sftl->geo->disk_pages;
+	info->lpages = sftl->geo->lpages;
+	info->nr_equal = sftl->nr_equal;
+	info->nr_torn = sftl->nr_torn;
+	info->checkpoint_start = sftl->checkpoint_start;
+	info->vfl_degraded = sftl->vfl_degraded;
+	info->context_degraded = sftl->context_degraded;
+	info->native_context = sftl->native_context;
+	memcpy(info->block_lanes, sftl->lanes,
+	       sftl->geo->blocks * sizeof(info->block_lanes[0]));
+	memcpy(info->roles, sftl->roles, sftl->geo->subblocks);
+	memcpy(info->block_flags, sftl->block_flags, sftl->geo->subblocks);
+	memcpy(info->wear, sftl->wear,
+	       sftl->geo->subblocks * sizeof(info->wear[0]));
+	for (block = 1; block < sftl->geo->subblocks; block++) {
+		if (!test_bit(block, sftl->reserved) &&
+		    sftl->roles[block] != SFTL_CONTEXT)
+			continue;
+		if (info->nr_context_blocks < ARRAY_SIZE(info->context_blocks))
+			info->context_blocks[info->nr_context_blocks++] = block;
+	}
+	if (snapshot_out)
+		ret = sftl_snapshot_locked(sftl, max_bytes, snapshot_out);
+unlock:
+	mutex_unlock(&sftl->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_inspect);

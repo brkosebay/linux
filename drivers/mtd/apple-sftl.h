@@ -6,6 +6,7 @@
 #include <linux/mtd/apple-ppn.h>
 
 #include "apple-sftl-reclaim.h"
+#include "apple-sftl-vfl.h"
 
 struct apple_sftl;
 
@@ -71,5 +72,26 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
+
+struct apple_sftl_inspect {
+	struct apple_sftl_vfl_source vfl_source;
+	u16 buses, caus, lanes;
+	u16 blocks, pages, subblocks;
+	u16 vfl_pages, vfl_first, map_batch;
+	u32 stride, disk_pages, lpages;
+	u32 nr_equal, nr_torn;
+	u64 checkpoint_start;
+	bool vfl_degraded, context_degraded, native_context;
+	u16 block_lanes[2088];
+	u8 roles[2086];
+	u8 block_flags[2086];
+	u16 wear[2086];
+	u32 context_blocks[16];
+	u32 nr_context_blocks;
+};
+
+int apple_sftl_inspect(struct apple_sftl *sftl, size_t max_bytes,
+		       struct apple_sftl_inspect *info,
+		       struct apple_sftl_snapshot **snapshot_out);
 
 #endif
