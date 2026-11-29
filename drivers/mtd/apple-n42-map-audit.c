@@ -54,6 +54,9 @@
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CLOSE_TEST)
 #include "apple-n42-close-test.h"
 #endif
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
+#include "apple-n42-lwvm-alloc.h"
+#endif
 
 #define N42_BUSES		2U
 #define N42_CAUS		2U
@@ -2717,6 +2720,172 @@ static const struct file_operations checkpoint_test_fops = {
 	.llseek = default_llseek,
 };
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST */
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
+/*
+ * Rung 4: add the Linux LwVM entry over chunks 947..952 (backup copy first,
+ * then the primary, each read back), then set the write fence to exactly
+ * that partition. The block device re-reads the table on BLKRRPART.
+ */
+static int n42_lwvm_write_copy(struct apple_sftl *ftl, struct n42_wt_ctx *w, u32 lba,
+			       const u8 *hdr, u8 *rbuf)
+{
+	int ret;
+
+	apple_sftl_set_write_fence(ftl, lba, lba + 1);
+	ret = apple_sftl_write(ftl, lba, hdr, 1);
+	apple_sftl_set_write_fence(ftl, 0, 0);
+	if (!ret)
+		ret = apple_sftl_flush(ftl);
+	if (!ret)
+		ret = apple_sftl_read(ftl, lba, rbuf);
+	if (!ret && memcmp(rbuf, hdr, N42_LWVM_BYTES))
+		ret = -EIO;
+	n42_wt_log(w, "lwvm: wrote LBA %u (%s copy) ret=%d crc=%#010x\n", lba,
+		   lba ? "backup" : "primary", ret, get_unaligned_le32(hdr + N42_LWVM_CRC));
+	return ret;
+}
+
+static int n42_lwvm_create_op(struct apple_sftl *ftl, void *priv)
+{
+	struct n42_wt_ctx *w = priv;
+	struct apple_sftl_info info;
+	struct apple_sftl_inspect *insp;
+	struct apple_sftl_lwvm *lw;
+	u8 *p, *b, *out, *rbuf;
+	u32 slot = 0, start = 0, end = 0;
+	u64 media;
+	int ret, f0, fb, fa;
+
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	lw = kvzalloc(sizeof(*lw), GFP_KERNEL);
+	p = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	b = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	out = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	rbuf = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	if (!insp || !lw || !p || !b || !out || !rbuf) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	apple_sftl_get_info(ftl, &info);
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		goto free;
+	media = (u64)info.disk_pages * N42_WRITE_TEST_PAGE_BYTES;
+	n42_wt_log(w, "before: ckpt=%llu seq=%llu jseq=%llu torn=%u vfl_deg=%d ctx_deg=%d ro=%d\n",
+		   info.checkpoint_sequence, info.sequence, info.journal_sequence,
+		   insp->nr_torn, insp->vfl_degraded, insp->context_degraded, info.read_only);
+	if (info.read_only || insp->nr_torn || insp->vfl_degraded || insp->context_degraded ||
+	    info.sequence != info.journal_sequence) {
+		n42_wt_log(w, "RESULT: REFUSED (writer not clean)\n");
+		ret = -EROFS;
+		goto free;
+	}
+	ret = apple_sftl_read(ftl, N42_LWVM_PRIMARY_LBA, p);
+	if (!ret)
+		ret = apple_sftl_read(ftl, N42_LWVM_BACKUP_LBA, b);
+	if (ret)
+		goto free;
+	ret = n42_lwvm_allocate(p, b, media, N42_FS_FIRST_CHUNK, N42_FS_CHUNKS,
+				n42_lwvm_fs_guid, out, lw, &slot);
+	n42_wt_log(w, "lwvm: allocate chunks %u..%u ret=%d slot=%u old_crc=%#010x new_crc=%#010x\n",
+		   N42_FS_FIRST_CHUNK, N42_FS_FIRST_CHUNK + N42_FS_CHUNKS - 1, ret, slot,
+		   get_unaligned_le32(p + N42_LWVM_CRC),
+		   ret ? 0 : get_unaligned_le32(out + N42_LWVM_CRC));
+	if (ret == -EEXIST) {
+		memcpy(out, p, N42_LWVM_BYTES);
+		n42_wt_log(w, "lwvm: Linux entry already present, nothing written\n");
+	} else if (ret) {
+		goto free;
+	} else {
+		ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_BACKUP_LBA, out, rbuf);
+		if (!ret)
+			ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_PRIMARY_LBA, out, rbuf);
+		if (ret)
+			goto free;
+	}
+	ret = n42_lwvm_linux_range(out, media, lw, &start, &end, &slot);
+	if (ret || start != N42_FS_LBA_START || end != N42_FS_LBA_END) {
+		n42_wt_log(w, "lwvm: fence range check failed ret=%d [%u,%u)\n", ret, start, end);
+		ret = ret ?: -EBADMSG;
+		goto free;
+	}
+	apple_sftl_set_write_fence(ftl, start, end);
+	memset(rbuf, 0, N42_LWVM_BYTES);
+	f0 = apple_sftl_write(ftl, 0, rbuf, 1);
+	fb = apple_sftl_write(ftl, start - 1, rbuf, 1);
+	fa = apple_sftl_write(ftl, end, rbuf, 1);
+	n42_wt_log(w, "fence_self_check: lba0=%d before=%d after=%d (expect all -1/-EPERM)\n",
+		   f0, fb, fa);
+	if (f0 != -EPERM || fb != -EPERM || fa != -EPERM) {
+		apple_sftl_set_write_fence(ftl, 0, 0);
+		ret = -EIO;
+		goto free;
+	}
+	apple_sftl_get_info(ftl, &info);
+	n42_wt_log(w, "RESULT: PASS (LwVM partition %u \"Linux\" chunks %u..%u, write fence [%u,%u), seq=%llu)\n",
+		   slot + 1, N42_FS_FIRST_CHUNK, N42_FS_FIRST_CHUNK + N42_FS_CHUNKS - 1,
+		   start, end, info.sequence);
+	ret = 0;
+free:
+	kfree(rbuf);
+	kfree(out);
+	kfree(b);
+	kfree(p);
+	kvfree(lw);
+	kvfree(insp);
+	return ret;
+}
+
+static ssize_t lwvm_create_write(struct file *file, const char __user *in,
+				 size_t count, loff_t *pos)
+{
+	struct n42_wt_ctx ctx = {};
+	char cmd[16];
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, in, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	strim(cmd);
+	if (strcmp(cmd, "run"))
+		return -EINVAL;
+	mutex_lock(&n42_wt_lock);
+	ctx.report = kvzalloc(N42_WT_REPORT_SIZE, GFP_KERNEL);
+	if (!ctx.report) {
+		mutex_unlock(&n42_wt_lock);
+		return -ENOMEM;
+	}
+	ctx.report_cap = N42_WT_REPORT_SIZE;
+	n42_wt_log(&ctx, "lwvm_create: chunks %u..%u LBAs [%u,%u) backup LBA %u then primary LBA %u\n",
+		   N42_FS_FIRST_CHUNK, N42_FS_FIRST_CHUNK + N42_FS_CHUNKS - 1,
+		   N42_FS_LBA_START, N42_FS_LBA_END, N42_LWVM_BACKUP_LBA, N42_LWVM_PRIMARY_LBA);
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = apple_sftl_block_exec(audit_child, n42_lwvm_create_op, &ctx);
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+	if (ret)
+		n42_wt_log(&ctx, "RESULT: FAIL (%d)\n", ret);
+	kvfree(n42_wt_report);
+	n42_wt_report = ctx.report;
+	n42_wt_report_len = ctx.report_len;
+	pr_info("n42_sftl lwvm_create: %s (rc=%d)\n", ret ? "FAIL" : "PASS", ret);
+	mutex_unlock(&n42_wt_lock);
+	return ret ? ret : (ssize_t)count;
+}
+
+static const struct file_operations lwvm_create_fops = {
+	.owner = THIS_MODULE,
+	.read = write_test_read,
+	.write = lwvm_create_write,
+	.llseek = default_llseek,
+};
+#endif /* CONFIG_MTD_APPLE_SFTL_N42_FS_TEST */
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST */
 
 static int __init n42_map_audit_init(void)
@@ -2770,6 +2939,9 @@ static int __init n42_map_audit_init(void)
 #endif
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST)
 	debugfs_create_file("checkpoint_test", 0600, audit_dir, NULL, &checkpoint_test_fops);
+#endif
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
+	debugfs_create_file("lwvm_create", 0600, audit_dir, NULL, &lwvm_create_fops);
 #endif
 	return 0;
 }

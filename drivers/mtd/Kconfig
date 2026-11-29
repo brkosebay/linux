@@ -286,6 +286,20 @@ config MTD_APPLE_SFTL_N42_CLOSE_TEST
 
 	  Leave disabled in all normal builds.
 
+config MTD_APPLE_SFTL_N42_FS_TEST
+	bool "Fenced iPhone 5 (N42) rung-4 Linux LwVM partition and filesystem test"
+	depends on MTD_APPLE_SFTL_N42_WRITE_TEST
+	default n
+	help
+	  Enable the Phase-3 Rung-4 write test. /sys/kernel/debug/n42_sftl/lwvm_create
+	  adds one Linux LwVM entry over the free chunks 947..952 (96 MiB),
+	  writing the backup header copy at 16 MiB - 4 KiB first, then the
+	  primary, each read back. The applesftl0 block device becomes
+	  writable, with the SFTL hard LBA fence set to exactly that
+	  partition: every write elsewhere fails. Program only, no erase.
+
+	  Leave disabled in all normal builds.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL

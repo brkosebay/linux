@@ -14,6 +14,9 @@
 
 #include "apple-sftl.h"
 #include "apple-sftl-lwvm.h"
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
+#include "apple-n42-lwvm-alloc.h"
+#endif
 
 #define SFTL_BLOCK_NAME "apple-sftl"
 #define SFTL_DISK_MINORS 16
@@ -403,6 +406,55 @@ static void sftl_remove_pieces(struct sftl_disk *sftl)
 	}
 }
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
+/*
+ * Rung-4 N42 filesystem test: the block device is writable, and the SFTL
+ * hard LBA fence is the one Linux LwVM entry inside chunks 947..952 (none
+ * yet: the fence stays empty and every write fails). Torn blocks would be
+ * evacuated outside the fence, so they keep the disk read-only.
+ */
+static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk *sftl,
+				 const struct apple_sftl_info *info)
+{
+	struct apple_sftl_inspect *insp;
+	struct apple_sftl_lwvm *lw;
+	u8 *header;
+	u32 start = 0, end = 0, slot = 0;
+	bool ok = false;
+	int ret;
+
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	lw = kvzalloc(sizeof(*lw), GFP_KERNEL);
+	header = kmalloc(APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
+	if (!insp || !lw || !header)
+		goto out;
+	if (apple_sftl_inspect(sftl->ftl, 0, insp, NULL) || insp->nr_torn ||
+	    insp->vfl_degraded || insp->context_degraded) {
+		dev_warn(&pdev->dev, "N42 fs-test: torn or degraded media, read-only\n");
+		goto out;
+	}
+	ok = true;
+	ret = apple_sftl_read(sftl->ftl, N42_LWVM_PRIMARY_LBA, header);
+	if (!ret)
+		ret = n42_lwvm_linux_range(header, (u64)info->disk_pages * SFTL_LOGICAL_BYTES,
+					   lw, &start, &end, &slot);
+	if (ret) {
+		apple_sftl_set_write_fence(sftl->ftl, 0, 0);
+		dev_info(&pdev->dev, "N42 fs-test: no Linux LwVM entry in chunks %u..%u (%d), write fence empty\n",
+			 N42_FS_FIRST_CHUNK, N42_FS_FIRST_CHUNK + N42_FS_CHUNKS - 1, ret);
+	} else {
+		apple_sftl_set_write_fence(sftl->ftl, start, end);
+		dev_info(&pdev->dev, "N42 fs-test: write fence [%u,%u) = LwVM partition %u\n",
+			 start, end, slot + 1);
+	}
+out:
+	kfree(header);
+	kvfree(lw);
+	kvfree(insp);
+	return ok;
+}
+#endif
+
 static int sftl_disk_probe(struct platform_device *pdev)
 {
 	struct queue_limits limits = {
@@ -453,9 +505,14 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	 * strictly read-only so no filesystem or raw block write can reach FTL.
 	 */
 	if (IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) && info.unmeasured) {
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
+		if (sftl->writable)
+			sftl->writable = sftl_n42_fs_writable(pdev, sftl, &info);
+#else
 		sftl->writable = false;
 		dev_info(&pdev->dev,
 			 "N42 write-test mode: block device kept read-only (debugfs write_test only)\n");
+#endif
 	}
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
