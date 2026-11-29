@@ -13,6 +13,8 @@
  * capture and the iPhone5,2 10.3.4 (14G61) ADT and kernelcache.
  */
 
+#include <dt-bindings/interrupt-controller/irq.h>
+
 / {
 	aliases {
 		bluetooth0 = &bluetooth;
@@ -181,7 +183,7 @@
 
 	/*
 	 * I2C0: Dialog D1972 PMU (0x74), TI LM3534 backlight (0x63), plus
-	 * audio/gyro/tristar (deferred).  Confirmed from live 12H321 ADT.
+	 * AP3GDL gyro (0x6a). Audio and Tristar are deferred.
 	 */
 	i2c0: i2c@3200000 {
 		compatible = "apple,s5l8940x-i2c";
@@ -193,6 +195,20 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "okay";
+
+		gyroscope@6a {
+			compatible = "apple,ap3gdl-d5";
+			reg = <0x6a>;
+			interrupt-parent = <&gpio>;
+			/* The ST binding puts INT2 (data ready) first. */
+			interrupts = <67 IRQ_TYPE_LEVEL_HIGH>,
+				     <225 IRQ_TYPE_LEVEL_HIGH>;
+			st,drdy-int-pin = <2>;
+			mount-matrix = "-1", "0", "0",
+				       "0", "1", "0",
+				       "0", "0", "-1";
+			status = "okay";
+		};
 
 		pmu: pmu@74 {
 			compatible = "apple,pmu-d1972";
