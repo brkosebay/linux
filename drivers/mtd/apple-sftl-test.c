@@ -16,6 +16,7 @@
 #include "apple-sftl-vfl.h"
 #include "apple-n42-write-pattern.h"
 #include "apple-n42-close-test.h"
+#include "apple-n42-lwvm-alloc.h"
 
 #define TEST_LOGICAL_PAGES 15625016U
 #define TEST_STRIDE 8192U
@@ -4589,6 +4590,117 @@ static void sftl_test_n42_checkpoint_program_only(struct kunit *test)
 	apple_sftl_free(cold);
 }
 
+/*
+ * Rung 4: a synthetic N42 LwVM header (System + Data, chunks 947..952 free,
+ * 0xf3ff past the last whole chunk) gets the Linux entry from
+ * n42_lwvm_allocate(); only the count, CRC, one descriptor and six map
+ * words change; the fence derived from it is exactly LBAs [3878912,3903488).
+ * Written through the fixture (backup then primary, one-LBA fences), a cold
+ * load reads both copies back and derives the same fence. Writes outside the
+ * partition fence are refused.
+ */
+static void n42w_lwvm_header(u8 *h)
+{
+	static const u8 sig[16] = { 0x6a, 0x90, 0x88, 0xcf, 0x8a, 0xfd, 0x63, 0x0a,
+				    0xe3, 0x51, 0xe2, 0x48, 0x87, 0xe0, 0xb9, 0x8b };
+	static const u8 hfs[16] = { 0x48, 0x46, 0x53, 0x00, 0x00, 0x00, 0x11, 0xaa,
+				    0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac };
+	u32 k;
+
+	memset(h, 0, 4096);
+	memcpy(h, sig, 16);
+	memset(h + 0x10, 0x5a, 16);
+	put_unaligned_le64(16000000000ULL, h + 0x20);
+	put_unaligned_le32(2, h + 0x28);
+	memcpy(h + 0x200, hfs, 16);
+	memset(h + 0x210, 0x11, 16);
+	put_unaligned_le64(0x6000, h + 0x220);
+	put_unaligned_le64(0x8e1d2000, h + 0x228);
+	memcpy(h + 0x238, "S\0y\0s\0", 6);
+	memcpy(h + 0x280, hfs, 16);
+	memset(h + 0x290, 0x22, 16);
+	put_unaligned_le64(0x8e1d2000, h + 0x2a0);
+	put_unaligned_le64(0x3b1006000ULL, h + 0x2a8);
+	memcpy(h + 0x2b8, "D\0a\0t\0a\0", 8);
+	put_unaligned_le16(0xf000, h + 0x800);
+	/* System: 143 chunks at 1..143 (2.3 GB); Data: 803 chunks at 144..946. */
+	for (k = 1; k < 1024; k++) {
+		u16 w = k < 144 ? (0 << 12 | (k - 1)) : k < 947 ? (1 << 12 | (k - 144)) :
+			k < 953 ? 0xf111 : 0xf3ff;
+		put_unaligned_le16(w, h + 0x800 + 2 * k);
+	}
+	put_unaligned_le32(n42_lwvm_crc(h), h + 0x2c);
+}
+
+static void sftl_test_n42_lwvm_partition_fence(struct kunit *test)
+{
+	struct n42_wfix *w = n42w_close_fixture_with(test, true);
+	struct apple_sftl *sftl = NULL, *cold = NULL;
+	struct apple_sftl_lwvm *lw;
+	u8 *h, *out, *rb;
+	u32 slot = 0, start = 0, end = 0, k, diff = 0;
+	const u64 media = 16000000000ULL;
+
+	lw = kvzalloc(sizeof(*lw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, lw);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, n42w_kvfree, lw), 0);
+	h = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	out = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	rb = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_NOT_NULL(test, rb);
+
+	n42w_lwvm_header(h);
+	KUNIT_ASSERT_EQ(test, n42_lwvm_check(h, h, media, lw), 0);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_linux_range(h, media, lw, &start, &end, &slot), -ENOENT);
+	KUNIT_ASSERT_EQ(test, n42_lwvm_allocate(h, h, media, N42_FS_FIRST_CHUNK, N42_FS_CHUNKS,
+						n42_lwvm_fs_guid, out, lw, &slot), 0);
+	KUNIT_EXPECT_EQ(test, slot, 2U);
+	for (k = 0; k < 4096; k++)
+		diff += out[k] != h[k];
+	KUNIT_EXPECT_LE(test, diff, 8U + 128U + 12U);
+	KUNIT_ASSERT_EQ(test, n42_lwvm_linux_range(out, media, lw, &start, &end, &slot), 0);
+	KUNIT_EXPECT_EQ(test, start, N42_FS_LBA_START);
+	KUNIT_EXPECT_EQ(test, end, N42_FS_LBA_END);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_allocate(out, out, media, N42_FS_FIRST_CHUNK, N42_FS_CHUNKS,
+						n42_lwvm_fs_guid, rb, lw, &slot), -EEXIST);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_allocate(h, out, media, N42_FS_FIRST_CHUNK, N42_FS_CHUNKS,
+						n42_lwvm_fs_guid, rb, lw, &slot), -EUCLEAN);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_allocate(h, h, media, 946, N42_FS_CHUNKS,
+						n42_lwvm_fs_guid, rb, lw, &slot), -ENOSPC);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&w->base.provider, &sftl), 0);
+	apple_sftl_test_enable_writer(sftl);
+	apple_sftl_set_write_fence(sftl, N42_LWVM_BACKUP_LBA, N42_LWVM_BACKUP_LBA + 1);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, N42_LWVM_PRIMARY_LBA, out, 1), -EPERM);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, N42_LWVM_BACKUP_LBA, out, 1), 0);
+	apple_sftl_set_write_fence(sftl, N42_LWVM_PRIMARY_LBA, N42_LWVM_PRIMARY_LBA + 1);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, N42_LWVM_PRIMARY_LBA, out, 1), 0);
+	apple_sftl_set_write_fence(sftl, start, end);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 0, out, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, start - 1, out, 1), -EPERM);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, end, out, 1), -EPERM);
+	memset(rb, 0xa5, 4 * 4096);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, start, rb, 4), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, end - 1, rb, 1), 0);
+	KUNIT_EXPECT_EQ(test, w->programs, 4U);
+	KUNIT_EXPECT_EQ(test, w->erases, 0U);
+	KUNIT_EXPECT_FALSE(test, w->fenced);
+	apple_sftl_free(sftl);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&w->base.provider, &cold), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(cold, N42_LWVM_BACKUP_LBA, rb), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(rb, out, 4096), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(cold, N42_LWVM_PRIMARY_LBA, rb), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(rb, out, 4096), 0);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_linux_range(rb, media, lw, &start, &end, &slot), 0);
+	KUNIT_EXPECT_EQ(test, start, N42_FS_LBA_START);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(cold, end - 1, rb), 0);
+	KUNIT_EXPECT_EQ(test, rb[100], 0xa5);
+	apple_sftl_free(cold);
+}
+
 static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_rotate_mounted),
 	KUNIT_CASE(sftl_test_vfl_rotation_cuts),
@@ -4659,6 +4771,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_n42_close_btoc),
 	KUNIT_CASE(sftl_test_n42_close_fence_stops),
 	KUNIT_CASE(sftl_test_n42_checkpoint_program_only),
+	KUNIT_CASE(sftl_test_n42_lwvm_partition_fence),
 	{}
 };
 
