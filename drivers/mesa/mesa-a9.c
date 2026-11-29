@@ -306,7 +306,7 @@ enum mesa_a9_step {
 	MESA_A9_STEP_PAIR,		/* 0x15(type 1), sensor 0x72, 0x16 */
 	MESA_A9_STEP_COUNTER,		/* 0x42, sensor 0x73, 0x18 */
 	MESA_A9_STEP_PATCH_FETCH,	/* SBIO 0x5f(type 2) */
-	MESA_A9_STEP_PATCH_LOAD,	/* sensor 0x06, raw upload, 0x29 */
+	MESA_A9_STEP_PATCH_LOAD,	/* sensor 0x60, raw upload, 0x29 */
 	MESA_A9_STEP_PARAMS,		/* 0x5d/0x5c, sensor 0x50 carriers */
 	MESA_A9_STEP_COMMIT,		/* SBIO 0x01 */
 	MESA_A9_STEP_OPSTATE,		/* SBIO 0x1f */
@@ -577,7 +577,8 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 #define MESA_A9_CALIBRATION_SOURCE_FDR	3
 
 static const u8 mesa_a9_patch_setup_tx[] = {
-	0x80, 0x06, 0x00, 0x07, 0x00, 0x00, 0x00,
+	/* AppleMesa handleCMD case 7 builds LE16 0x6080: bytes 80 60. */
+	0x80, 0x60, 0x00, 0x07, 0x00, 0x00, 0x00,
 };
 
 static const u8 mesa_a9_capture_start_tx[] = {
