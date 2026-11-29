@@ -16,6 +16,7 @@
 / {
 	aliases {
 		bluetooth0 = &bluetooth;
+		wifi0 = &wifi;
 	};
 
 	/*
@@ -348,8 +349,14 @@
 		#size-cells = <0>;
 		status = "okay";
 
-		wifi@4 {
-			compatible = "usba5c,bd1a";
+		/*
+		 * brcm,bcm4329-fmac lets brcmfmac read local-mac-address from
+		 * this node; m1n1 fills it from the ADT's mac-address-wifi0
+		 * through the wifi0 alias (otherwise the NVRAM placeholder
+		 * 02:00:00:00:00:00 is the MAC).
+		 */
+		wifi: wifi@4 {
+			compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
 			reg = <4>;
 			/* Live ADT wlan: HOST_READY 0x0606 = 54, DEVICE_READY 0x0701 = 57 */
 			apple,host-ready-gpios = <&gpio 54 0>;
