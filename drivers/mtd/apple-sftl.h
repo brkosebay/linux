@@ -94,4 +94,8 @@ int apple_sftl_inspect(struct apple_sftl *sftl, size_t max_bytes,
 		       struct apple_sftl_inspect *info,
 		       struct apple_sftl_snapshot **snapshot_out);
 
+#if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
+void apple_sftl_test_enable_writer(struct apple_sftl *sftl);
+#endif
+
 #endif

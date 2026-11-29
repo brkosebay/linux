@@ -9,6 +9,7 @@
 #include <linux/vmalloc.h>
 
 #include "apple-sftl.h"
+#include "apple-sftl-account.h"
 #include "apple-sftl-provider.h"
 #include "apple-sftl-reclaim.h"
 #include "apple-sftl-test-fixture.h"
@@ -3798,6 +3799,361 @@ static void sftl_test_n42_repeated_sequence(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/*
+ * On N42 12H321, a cleanly erased standby VFL bank (block 1054) is healthy
+ * (vfl_degraded == false) while sftl_16gb_n42 stays read-only by default.
+ */
+static void sftl_test_n42_vfl_single_bank_healthy(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	struct apple_sftl_inspect *insp;
+	u8 *data = kunit_kzalloc(test, 4096, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	insp = kunit_kzalloc(test, sizeof(*insp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, insp);
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_ASSERT_EQ(test, apple_sftl_inspect(sftl, 0, insp, NULL), 0);
+	KUNIT_EXPECT_FALSE(test, insp->vfl_degraded);
+	KUNIT_EXPECT_FALSE(test, insp->context_degraded);
+	KUNIT_EXPECT_TRUE(test, insp->native_context);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 0, data, 1), -EROFS);
+	apple_sftl_free(sftl);
+}
+
+/* Writable in-RAM N42 12H321 fixture for append/close and 1-site native GC. */
+#define N42W_CTX_OLD	2U
+#define N42W_DONOR	3U
+#define N42W_LANDING	4U
+#define N42W_CTX_NEW	5U
+#define N42W_APPEND	6U
+#define N42W_SLOTS	5U /* blocks 2..6 stored in RAM */
+
+struct n42_wpage {
+	bool written;
+	u8 data[APPLE_PPN_PAGE_SIZE];
+	u8 oob[APPLE_PPN_OOB_SIZE];
+};
+
+struct n42_wfix {
+	struct t16_fixture base;
+	struct n42_wpage *pages[N42W_SLOTS][4]; /* [block - 2][lane][256] */
+	bool fenced;
+	u32 erases, programs, prepare_calls, stats_calls, finish_calls;
+	bool finish_ok;
+};
+
+static int n42w_slot(unsigned int block)
+{
+	if (block < N42W_CTX_OLD || block >= N42W_CTX_OLD + N42W_SLOTS)
+		return -1;
+	return block - N42W_CTX_OLD;
+}
+
+static int n42w_read(void *priv, unsigned int bus, unsigned int cau,
+		     unsigned int block, unsigned int page, bool context,
+		     u8 *data, u8 *oob, u8 *status)
+{
+	struct n42_wfix *w = priv;
+	unsigned int lane = cau * 2 + bus;
+	int slot;
+
+	if (bus >= 2 || cau >= 2 || block >= N42_BLOCKS ||
+	    page >= (context ? T16_PAGES / 2 : T16_PAGES))
+		return -EINVAL;
+	memset(data, 0xff, APPLE_PPN_PAGE_SIZE);
+	memset(oob, 0xff, APPLE_PPN_OOB_SIZE);
+	*status = 0x49;
+	if (context)
+		return t16_vfl(&w->base, lane, block, page, data, oob, status);
+	slot = n42w_slot(block);
+	if (slot < 0 || !w->pages[slot][lane][page].written)
+		return 0;
+	memcpy(data, w->pages[slot][lane][page].data, APPLE_PPN_PAGE_SIZE);
+	memcpy(oob, w->pages[slot][lane][page].oob, APPLE_PPN_OOB_SIZE);
+	*status = 0x40;
+	return 0;
+}
+
+static int n42w_program(void *priv, unsigned int bus, unsigned int cau,
+			unsigned int block, unsigned int page,
+			const u8 *data, const u8 *oob)
+{
+	struct n42_wfix *w = priv;
+	unsigned int lane = cau * 2 + bus;
+	int slot;
+
+	if (!block || block >= N42_SUBBLOCKS || bus >= 2 || cau >= 2 || page >= T16_PAGES) {
+		w->fenced = true;
+		return -EPERM;
+	}
+	slot = n42w_slot(block);
+	if (slot < 0 || w->pages[slot][lane][page].written)
+		return -EIO;
+	memcpy(w->pages[slot][lane][page].data, data, APPLE_PPN_PAGE_SIZE);
+	memcpy(w->pages[slot][lane][page].oob, oob, APPLE_PPN_OOB_SIZE);
+	w->pages[slot][lane][page].written = true;
+	w->programs++;
+	return 0;
+}
+
+static int n42w_erase(void *priv, unsigned int bus, unsigned int cau, unsigned int block)
+{
+	struct n42_wfix *w = priv;
+	unsigned int lane = cau * 2 + bus;
+	int slot;
+
+	if (!block || block >= N42_SUBBLOCKS || bus >= 2 || cau >= 2) {
+		w->fenced = true;
+		return -EPERM;
+	}
+	slot = n42w_slot(block);
+	if (slot < 0)
+		return -EPERM;
+	memset(w->pages[slot][lane], 0, T16_PAGES * sizeof(*w->pages[slot][lane]));
+	w->erases++;
+	return 0;
+}
+
+static int n42w_reserve(void *priv, u32 *blocks, u32 *nr_blocks)
+{
+	if (*nr_blocks < 1)
+		return -ENOSPC;
+	blocks[0] = N42W_CTX_NEW;
+	*nr_blocks = 1;
+	return 0;
+}
+
+static int n42w_prepare_native(void *priv, struct apple_sftl_context_record *opaque,
+			       u32 nr_opaque, const struct apple_sftl_snapshot *map,
+			       u32 victim, u32 landing, const u32 blocks[2])
+{
+	struct n42_wfix *w = priv;
+
+	w->prepare_calls++;
+	if (nr_opaque != APPLE_SFTL_16GB_ACCOUNT_RECORDS || blocks[0] != N42W_CTX_NEW ||
+	    victim != N42W_DONOR || landing != N42W_LANDING)
+		return -EINVAL;
+	opaque[8].data[N42W_CTX_NEW * 8] = 7;
+	opaque[8].data[N42W_DONOR * 8] = 9;
+	put_unaligned_le32(0, opaque[20].data + N42W_DONOR * 4);
+	opaque[8].data[N42W_LANDING * 8] = 4;
+	opaque[8].data[N42W_LANDING * 8 + 1] = 0;
+	return 0;
+}
+
+static int n42w_read_stats(void *priv, u32 id, u8 *data, size_t bytes)
+{
+	struct n42_wfix *w = priv;
+
+	w->stats_calls++;
+	if ((id == 255 && bytes != 88) || (id == 254 && bytes != 464) ||
+	    (id != 255 && id != 254))
+		return -EINVAL;
+	memset(data, (u8)id, bytes);
+	return bytes;
+}
+
+static int n42w_finish_native(void *priv, const struct apple_sftl_checkpoint *runtime,
+			      u32 old_context, u32 unused_context, u32 donor)
+{
+	struct n42_wfix *w = priv;
+
+	w->finish_calls++;
+	w->finish_ok = old_context == N42W_CTX_OLD && unused_context == 0 &&
+		       donor == N42W_DONOR &&
+		       runtime->records[8].data[old_context * 8] == 1 &&
+		       runtime->records[8].data[donor * 8] == 1;
+	return w->finish_ok ? 0 : -EINVAL;
+}
+
+static const struct apple_sftl_checkpoint_ops n42w_gc_ops = {
+	.reserve = n42w_reserve,
+	.prepare_native = n42w_prepare_native,
+	.read_native_stats = n42w_read_stats,
+	.finish_native = n42w_finish_native,
+};
+
+static void n42w_kvfree(void *ptr)
+{
+	kvfree(ptr);
+}
+
+/*
+ * Exercise the 16 GB 12H321 writer model on N42: 1-site native GC compaction
+ * (24 opaque + 32 map, old-context erase, donor erase), then append + nb=4
+ * BTOC close on a 3-lane partial block (verifying 0xbffe lane is untouched)
+ * and cold reload.
+ */
+static void sftl_test_n42_writer_append_and_gc(struct kunit *test)
+{
+	struct n42_wfix *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct apple_sftl_context_record *ctx;
+	struct apple_sftl *sftl = NULL, *cold = NULL;
+	struct apple_sftl_info info;
+	u8 *buf, *footer;
+	u32 i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	ctx = kvzalloc(56 * sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, n42w_kvfree, ctx), 0);
+	buf = kunit_kzalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	footer = kunit_kzalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, footer);
+	for (i = 0; i < N42W_SLOTS; i++) {
+		for (j = 0; j < 4; j++) {
+			w->pages[i][j] = kvzalloc(T16_PAGES * sizeof(*w->pages[i][j]), GFP_KERNEL);
+			KUNIT_ASSERT_NOT_NULL(test, w->pages[i][j]);
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, n42w_kvfree,
+									w->pages[i][j]), 0);
+		}
+	}
+
+	w->base.blocks = N42_BLOCKS;
+	w->base.subblocks = N42_SUBBLOCKS;
+	w->base.vfl_block = N42_BLOCKS - 1;
+	w->base.ops.read_page = n42w_read;
+	w->base.ops.program_page = n42w_program;
+	w->base.ops.erase_block = n42w_erase;
+	w->base.provider = (struct apple_ppn) {
+		.ops = &w->base.ops, .priv = w, .buses = 2, .caus = 2,
+		.blocks = N42_BLOCKS, .pages = T16_PAGES,
+	};
+
+	/* Build a real 12H321 24-opaque + 32-map native checkpoint in block N42W_CTX_OLD. */
+	apple_sftl_test_native_prefix_for(ctx, N42_SUBBLOCKS);
+	put_unaligned_le32(1, ctx[0].data);
+	put_unaligned_le32(N42W_CTX_OLD, ctx[0].data + 4);
+	for (i = 0; i < N42_SUBBLOCKS; i++) {
+		u8 *e = ctx[8 + i / 512].data + (i % 512) * 8;
+
+		e[0] = i == 0 ? 8 : i == N42W_CTX_OLD ? 7 : i == N42W_DONOR ? 3 :
+		       (i == N42W_LANDING || i == N42W_CTX_NEW || i == N42W_APPEND) ? 1 : 9;
+	}
+	ctx[8].data[N42W_DONOR * 8 + 1] = 0x08;
+	put_unaligned_le16(4, ctx[8].data + N42W_DONOR * 8 + 2);
+	put_unaligned_le64(4ULL, ctx[4].data + 4 + 8 * 16 + 8); /* stat 9 = 4 */
+	for (i = 0; i < 24; i++)
+		apple_sftl_context_meta(ctx[i].meta, ctx[i].meta[1], 10000 + i,
+					get_unaligned_le16(ctx[i].meta + 8),
+					get_unaligned_le16(ctx[i].meta + 10));
+	for (i = 24; i < 56; i++) {
+		memset(ctx[i].data, 0xff, 4096);
+		apple_sftl_context_meta(ctx[i].meta, 4, 10000 + i, 0, 0);
+	}
+	/* Map LBAs 0..3 into N42W_DONOR slots 0..3; rest unmapped (0x7fffff). */
+	put_unaligned_le32(0, ctx[24].data);
+	put_unaligned_le32(0xfffffff0, ctx[24].data + 4);
+	put_unaligned_le32(N42W_DONOR * T16_STRIDE, ctx[24].data + 8);
+	put_unaligned_le32(4, ctx[24].data + 12);
+	put_unaligned_le32(T16_UNMAPPED, ctx[24].data + 16);
+	put_unaligned_le32(T16_LPAGES - 4, ctx[24].data + 20);
+	for (i = 0; i < 56; i += 4) {
+		struct n42_wpage *p = &w->pages[N42W_CTX_OLD - 2][(i / 4) % 4][(i / 4) / 4];
+
+		for (j = 0; j < 4; j++) {
+			memcpy(p->data + j * 4096, ctx[i + j].data, 4096);
+			memcpy(p->oob + j * 16, ctx[i + j].meta, 16);
+		}
+		p->written = true;
+	}
+
+	/* Populate N42W_DONOR (pre-checkpoint closed block, nb=4 BTOC, 4 live chunks). */
+	for (i = 0; i < 4092; i += 4) {
+		struct n42_wpage *p = &w->pages[N42W_DONOR - 2][(i / 4) % 4][(i / 4) / 4];
+
+		for (j = 0; j < 4; j++) {
+			u32 slot = i + j;
+			u64 seq = 1000 + slot;
+
+			memset(p->data + j * 4096, 'd', 4096);
+			put_unaligned_le32(slot, p->data + j * 4096);
+			t16_meta(p->oob + j * 16, 1, 0, seq, slot, seq >> 16);
+		}
+		p->written = true;
+	}
+	put_unaligned_le32(0, footer);
+	put_unaligned_le32(0, footer + 4);
+	put_unaligned_le32(0, footer + 8);
+	put_unaligned_le32(4092, footer + 12);
+	{
+		struct n42_wpage *p = &w->pages[N42W_DONOR - 2][3][255];
+
+		memcpy(p->data, footer, APPLE_PPN_PAGE_SIZE);
+		for (j = 0; j < 4; j++) {
+			t16_meta(p->oob + j * 16, 0x1c, 0x08, 1000, 4092, 0);
+			put_unaligned_le16(4, p->oob + j * 16 + 12);
+			put_unaligned_le16(0xffff, p->oob + j * 16 + 14);
+		}
+		p->written = true;
+	}
+
+	/* Occupy N42W_APPEND so only N42W_LANDING (4) and N42W_CTX_NEW (5) are blank.
+	 * Note t16_usage() marks lane 2 of block 4 (T16_NEW == N42W_LANDING) as 0xbffe,
+	 * so N42W_LANDING is a 3-lane partial block (3072 slots = 768 pages).
+	 */
+	w->pages[N42W_APPEND - 2][0][0].written = true;
+	for (j = 0; j < 4; j++)
+		t16_meta(w->pages[N42W_APPEND - 2][0][0].oob + j * 16, 1, 0, 500 + j, j, 0);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&w->base.provider, &sftl), 0);
+	apple_sftl_test_enable_writer(sftl);
+	apple_sftl_set_checkpoint_ops(sftl, &n42w_gc_ops, w);
+	memset(buf, 'W', APPLE_PPN_PAGE_SIZE);
+	put_unaligned_le32(0xbeef1234U, buf);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 500, buf, 1), 0);
+	KUNIT_EXPECT_EQ(test, w->prepare_calls, 1U);
+	KUNIT_EXPECT_EQ(test, w->stats_calls, 2U);
+	KUNIT_EXPECT_EQ(test, w->finish_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, w->finish_ok);
+	KUNIT_EXPECT_EQ(test, w->erases, 8U); /* 4 lanes of CTX_OLD + 4 lanes of DONOR */
+	KUNIT_EXPECT_FALSE(test, w->fenced);
+
+	/* Fill the remaining slots of 4-lane N42W_LANDING (4092 - 8 = 4084 chunks = 1021 pages)
+	 * so it closes cleanly with nb=4 (flags=0x08). Also verify retired lane 2 (0xbffe)
+	 * of 3-lane N42W_CTX_NEW (block 5 == T16_NEW) was never programmed during checkpoint!
+	 */
+	for (i = 0; i < 1021; i++) {
+		for (j = 0; j < 4; j++) {
+			memset(buf + j * 4096, 's', 4096);
+			put_unaligned_le32(1000 + i * 4 + j, buf + j * 4096);
+		}
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 1000 + i * 4, buf, 4), 0);
+	}
+	/* Retired lane 2 (0xbffe) of 3-lane context block N42W_CTX_NEW must stay blank. */
+	for (i = 0; i < T16_PAGES; i++)
+		KUNIT_EXPECT_FALSE(test, w->pages[N42W_CTX_NEW - 2][2][i].written);
+	/* Last page of N42W_LANDING (lane 3, page 255) holds the nb=4 BTOC. */
+	KUNIT_EXPECT_EQ(test, w->pages[N42W_LANDING - 2][3][255].oob[0], (u8)0x1c);
+	KUNIT_EXPECT_EQ(test, w->pages[N42W_LANDING - 2][3][255].oob[1], (u8)0x08);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(w->pages[N42W_LANDING - 2][3][255].oob + 12), 4U);
+	KUNIT_EXPECT_FALSE(test, w->fenced);
+	apple_sftl_free(sftl);
+
+	/* Cold reload and verify relocated donor data + newly appended data! */
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&w->base.provider, &cold), 0);
+	apple_sftl_get_info(cold, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only); /* read-only by default after reload */
+	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, 10055ULL + 4 + 56);
+	t16_expect_page(test, cold, 0, 'd', 0);
+	t16_expect_page(test, cold, 3, 'd', 3);
+	t16_expect_page(test, cold, 500, 'W', 0xbeef1234U);
+	t16_expect_page(test, cold, 1000, 's', 1000);
+	t16_expect_page(test, cold, 1000 + 1020 * 4 + 3, 's', 1000 + 1020 * 4 + 3);
+	apple_sftl_free(cold);
+}
+
 static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_rotate_mounted),
 	KUNIT_CASE(sftl_test_vfl_rotation_cuts),
@@ -3862,6 +4218,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_second_bootstrap),
 	KUNIT_CASE(sftl_test_16gb_context_rules),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
+	KUNIT_CASE(sftl_test_n42_vfl_single_bank_healthy),
+	KUNIT_CASE(sftl_test_n42_writer_append_and_gc),
 	{}
 };
 
