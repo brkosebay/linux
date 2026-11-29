@@ -155,6 +155,18 @@
 		/*
 		 * Individual PMGR power-state gates (offset = 0x1000 + ps_idx * 4
 		 * from the 81-entry x 44-byte ADT pmgr device-clocks table).
+		 *
+		 * Every gate is disabled here and enabled by the board next to
+		 * the consumer that claims it.  A registered gate nobody holds
+		 * is switched off by clk_disable_unused at late_initcall, and
+		 * iBoot leaves most of these on: on N42 that cut took the USB
+		 * OTG PHY with it ("PHY reference clock selection did not
+		 * latch", gadget start -EIO) although no USB gate is among
+		 * them.  An unregistered gate keeps the state iBoot left.
+		 */
+		/*
+		 * CDMA (ADT id 0x31, index 0x1f).  No Linux driver claims it yet,
+		 * so no board should enable it: it must stay as iBoot left it.
 		 */
 		cdma_ps: cdma-ps@f10107c {
 			compatible = "apple,s5l8940x-pmgr-clk-gate";
@@ -162,6 +174,7 @@
 			reg = <0xf10107c 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "cdma_ps";
+			status = "disabled";
 		};
 
 		spi1_ps: spi1-ps@f1010e8 {
@@ -170,6 +183,7 @@
 			reg = <0xf1010e8 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "spi1_ps";
+			status = "disabled";
 		};
 
 		/*
@@ -231,6 +245,7 @@
 			reg = <0xf1010fc 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "uart1_ps";
+			status = "disabled";
 		};
 
 		uart2_ps: uart2-ps@f101100 {
@@ -239,6 +254,7 @@
 			reg = <0xf101100 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "uart2_ps";
+			status = "disabled";
 		};
 
 		uart3_ps: uart3-ps@f101104 {
@@ -247,6 +263,7 @@
 			reg = <0xf101104 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "uart3_ps";
+			status = "disabled";
 		};
 
 		uart4_ps: uart4-ps@f101108 {
@@ -255,6 +272,7 @@
 			reg = <0xf101108 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "uart4_ps";
+			status = "disabled";
 		};
 
 		uart5_ps: uart5-ps@f10110c {
@@ -263,6 +281,7 @@
 			reg = <0xf10110c 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "uart5_ps";
+			status = "disabled";
 		};
 
 		uart6_ps: uart6-ps@f101110 {
@@ -271,6 +290,7 @@
 			reg = <0xf101110 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "uart6_ps";
+			status = "disabled";
 		};
 
 		i2c0_ps: i2c0-ps@f101118 {
@@ -279,6 +299,7 @@
 			reg = <0xf101118 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "i2c0_ps";
+			status = "disabled";
 		};
 
 		i2c1_ps: i2c1-ps@f10111c {
@@ -287,6 +308,7 @@
 			reg = <0xf10111c 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "i2c1_ps";
+			status = "disabled";
 		};
 
 		i2c2_ps: i2c2-ps@f101120 {
@@ -295,6 +317,7 @@
 			reg = <0xf101120 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "i2c2_ps";
+			status = "disabled";
 		};
 
 		/*

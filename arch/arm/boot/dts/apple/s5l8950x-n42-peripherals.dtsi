@@ -78,6 +78,33 @@
 };
 
 /*
+ * The PMGR gates of the consumers below (s5l8950x.dtsi keeps every gate
+ * disabled until a board has a consumer for it).  Each consumer holds its
+ * gate from probe: I2C, SPI and HDQ enable their clock at probe, the
+ * LM3534 backlight enables the DWI's, and the UART3 serial port its own
+ * while the Bluetooth line discipline has it open.
+ */
+&i2c0_ps {
+	status = "okay";
+};
+
+&i2c1_ps {
+	status = "okay";
+};
+
+&spi1_ps {
+	status = "okay";
+};
+
+&uart3_ps {
+	status = "okay";
+};
+
+&uart5_ps {
+	status = "okay";
+};
+
+/*
  * UART3: BCM4334 Bluetooth half (ADT uart3/bluetooth, "bluetooth,n88").
  *   function-power_enable = PMU GPIO 8 (0x68 + 8 = 0x70)
  *   function-bt_wake      = SoC GPIO 7 (0x0007)

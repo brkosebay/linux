@@ -24,6 +24,10 @@
 	};
 };
 
+&uart6_ps {
+	status = "okay";
+};
+
 &uart6 {
 	status = "okay";
 };
