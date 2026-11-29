@@ -979,6 +979,17 @@ struct sep_a9 {
 	size_t last_out_len;
 	u8 *last_out;			/* SEP_GT_MAX_TOTAL bytes, devm */
 
+	/* Raw OOL exchange (debugfs rawx), one request at a time, under cfg_lock. */
+	struct completion raw_done;
+	bool raw_waiting;
+	int raw_ep;
+	u8 raw_tag;
+	u8 raw_seq;
+	u64 raw_reply;
+	int raw_ret;
+	u8 *raw_buf;
+	size_t raw_len;
+
 	/* One-shot AppleSEPARTStorage MANIFEST request, under cfg_lock. */
 	struct completion arts_done;
 	enum sep_arts_result arts_result;
@@ -1321,6 +1332,18 @@ out:
 	complete(&sep->gt_ev);
 }
 
+/* Reply to a rawx request: same endpoint and sequence, tag with bit 7 set. Lock held. */
+static void sep_raw_rx(struct sep_a9 *sep, u64 msg)
+{
+	if (!sep->raw_waiting || SEP_MSG_GET_EP(msg) != sep->raw_ep ||
+	    SEP_MSG_GET_TAG(msg) != (sep->raw_tag | 0x80) ||
+	    SEP_MSG_GET_OP(msg) != sep->raw_seq)
+		return;
+	sep->raw_reply = msg;
+	sep->raw_waiting = false;
+	complete(&sep->raw_done);
+}
+
 /* Record the one expected arts MANIFEST response. Called with lock held. */
 static void sep_arts_rx(struct sep_a9 *sep, u64 msg)
 {
@@ -1410,6 +1433,7 @@ static int sep_drain(struct sep_a9 *sep)
 			sep_discovery_rx(sep, msg);
 		} else {
 			sep_arts_rx(sep, msg);
+			sep_raw_rx(sep, msg);
 			kind = sep_gt_classify(msg, sep->gt_active, sep->gt_ep,
 					       sep->sbio_ep);
 			switch (kind) {
@@ -2627,6 +2651,134 @@ static const struct file_operations sep_dbg_arts_start_fops = {
 	.write = sep_dbg_arts_start_write,
 };
 
+/*
+ * Raw OOL exchange for endpoints that do not use the GenericTransfer header
+ * (AppleSEPKeyStore on 'sks'): binary write of
+ *	u8 ep, u8 tag, u16 0, request bytes
+ * The request bytes go to offset 0 of the published AP->SEP buffer; the
+ * message is tag, opcode = an 8-bit sequence number, param 0, data = length
+ * in bits 16..31.  The reply is the message on that endpoint with tag | 0x80
+ * and the same sequence.  read() returns: u64 reply message, s32 result
+ * (0, or a negative errno when no reply arrived), u32 reply length, then that
+ * many bytes from offset 0 of the SEP->AP buffer.  The SEP status is the
+ * param byte of the reply message.
+ */
+#define SEP_RAW_TIMEOUT_MS	6000
+
+static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	struct sep_ep *e;
+	u8 hdr[4];
+	size_t len, rlen;
+	u32 before;
+	int ret;
+
+	if (count < sizeof(hdr) || *ppos)
+		return -EINVAL;
+	if (copy_from_user(hdr, ubuf, sizeof(hdr)))
+		return -EFAULT;
+	len = count - sizeof(hdr);
+	if (hdr[0] > SEP_EP_CLIENT_MAX || (hdr[1] & 0x80) || len > 0xffff)
+		return -EINVAL;
+
+	mutex_lock(&sep->cfg_lock);
+	sep->raw_len = 0;
+	sep->raw_reply = 0;
+	if (!sep->running) {
+		ret = -ENXIO;
+		goto out;
+	}
+	e = &sep->eps[hdr[0]];
+	if (!e->published || !e->send || !e->recv || len > e->send_len) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!sep->raw_buf) {
+		sep->raw_buf = devm_kzalloc(sep->dev, 0x10000, GFP_KERNEL);
+		if (!sep->raw_buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	if (copy_from_user(e->send, ubuf + sizeof(hdr), len)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	dcache_clean_poc((unsigned long)e->send, (unsigned long)e->send + len);
+	before = readl(sep->mbox + SEP_MBOX_SND_STS);
+	if (!(before & SEP_MBOX_STS_EMPTY)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	reinit_completion(&sep->raw_done);
+	mutex_lock(&sep->lock);
+	sep->raw_ep = hdr[0];
+	sep->raw_tag = hdr[1];
+	sep->raw_seq++;
+	sep->raw_waiting = true;
+	mutex_unlock(&sep->lock);
+	ret = sep_send_raw(sep, hdr[0], hdr[1], sep->raw_seq, 0, (u32)len << 16);
+	if (!ret)
+		ret = sep_tx_drain(sep, before, "rawx ep %#04x tag %#04x",
+				   hdr[0], hdr[1]);
+	if (!ret && !wait_for_completion_timeout(&sep->raw_done,
+				msecs_to_jiffies(SEP_RAW_TIMEOUT_MS)))
+		ret = -ETIMEDOUT;
+	mutex_lock(&sep->lock);
+	sep->raw_waiting = false;
+	mutex_unlock(&sep->lock);
+	if (!ret) {
+		rlen = min_t(size_t, SEP_MSG_GET_DATA(sep->raw_reply) >> 16,
+			     min_t(size_t, e->recv_len, 0x10000));
+		dcache_inval_poc((unsigned long)e->recv,
+				 (unsigned long)e->recv + rlen);
+		memcpy(sep->raw_buf, e->recv, rlen);
+		sep->raw_len = rlen;
+	}
+	dev_info(sep->dev, "rawx ep %#04x tag %#04x seq %u len %zu: ret %d reply %016llx\n",
+		 hdr[0], hdr[1], sep->raw_seq, len, ret, sep->raw_reply);
+out:
+	sep->raw_ret = ret;
+	mutex_unlock(&sep->cfg_lock);
+	return ret ? ret : count;
+}
+
+static ssize_t sep_dbg_rawx_read(struct file *file, char __user *ubuf,
+				 size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	u8 *out;
+	size_t n;
+	ssize_t ret;
+
+	mutex_lock(&sep->cfg_lock);
+	n = 16 + sep->raw_len;
+	out = kzalloc(n, GFP_KERNEL);
+	if (!out) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	put_unaligned_le64(sep->raw_reply, out);
+	put_unaligned_le32((u32)sep->raw_ret, out + 8);
+	put_unaligned_le32((u32)sep->raw_len, out + 12);
+	if (sep->raw_len)
+		memcpy(out + 16, sep->raw_buf, sep->raw_len);
+	ret = simple_read_from_buffer(ubuf, count, ppos, out, n);
+	kfree(out);
+unlock:
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static const struct file_operations sep_dbg_rawx_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sep_dbg_rawx_read,
+	.write = sep_dbg_rawx_write,
+};
+
 static int sep_pwrstate_read(u32 *val);
 
 /*
@@ -3565,6 +3717,7 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 	debugfs_create_file("ool", 0200, sep->dbg, sep, &sep_dbg_ool_fops);
 	debugfs_create_file("arts-manifest", 0200, sep->dbg, sep,
 			    &sep_dbg_arts_manifest_fops);
+	debugfs_create_file("rawx", 0600, sep->dbg, sep, &sep_dbg_rawx_fops);
 	debugfs_create_file("arts-start", 0600, sep->dbg, sep,
 			    &sep_dbg_arts_start_fops);
 	debugfs_create_file("start", 0200, sep->dbg, sep, &sep_dbg_start_fops);
@@ -3595,6 +3748,8 @@ static int sep_probe(struct platform_device *pdev)
 	mutex_init(&sep->cfg_lock);
 	init_completion(&sep->gt_ev);
 	init_completion(&sep->arts_done);
+	init_completion(&sep->raw_done);
+	sep->raw_ep = -1;
 	INIT_DELAYED_WORK(&sep->poll, sep_poll_work);
 	sep->poll_us = 10000;
 	sep->sbio_ep = -1;
