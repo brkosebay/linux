@@ -409,7 +409,7 @@ static void sftl_remove_pieces(struct sftl_disk *sftl)
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
 /*
  * Rung-4 N42 filesystem test: the block device is writable, and the SFTL
- * hard LBA fence is the one Linux LwVM entry inside chunks 947..952 (none
+ * hard LBA fence is the one Linux LwVM entry inside chunks 176..179 (none
  * yet: the fence stays empty and every write fails). Torn blocks would be
  * evacuated outside the fence, so they keep the disk read-only.
  */

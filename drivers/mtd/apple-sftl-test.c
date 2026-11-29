@@ -4620,12 +4620,16 @@ static void n42w_lwvm_header(u8 *h)
 	memcpy(h + 0x280, hfs, 16);
 	memset(h + 0x290, 0x22, 16);
 	put_unaligned_le64(0x8e1d2000, h + 0x2a0);
-	put_unaligned_le64(0x3b1006000ULL, h + 0x2a8);
+	put_unaligned_le64(N42_LWVM_DATA_END, h + 0x2a8);
 	memcpy(h + 0x2b8, "D\0a\0t\0a\0", 8);
 	put_unaligned_le16(0xf000, h + 0x800);
-	/* System: 143 chunks at 1..143 (2.3 GB); Data: 803 chunks at 144..946. */
+	/*
+	 * After the 3 GiB release: System 143 chunks at 1..143 (2.3 GB), Data
+	 * 192 chunks at 180..371; 144..179 and 372..952 free.
+	 */
 	for (k = 1; k < 1024; k++) {
-		u16 w = k < 144 ? (0 << 12 | (k - 1)) : k < 947 ? (1 << 12 | (k - 144)) :
+		u16 w = k < 144 ? (0 << 12 | (k - 1)) :
+			k >= 180 && k < 372 ? (1 << 12 | (k - 180)) :
 			k < 953 ? 0xf111 : 0xf3ff;
 		put_unaligned_le16(w, h + 0x800 + 2 * k);
 	}
@@ -4653,6 +4657,7 @@ static void sftl_test_n42_lwvm_partition_fence(struct kunit *test)
 
 	n42w_lwvm_header(h);
 	KUNIT_ASSERT_EQ(test, n42_lwvm_check(h, h, media, lw), 0);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_released_layout(h, media, lw), 0);
 	KUNIT_EXPECT_EQ(test, n42_lwvm_linux_range(h, media, lw, &start, &end, &slot), -ENOENT);
 	KUNIT_ASSERT_EQ(test, n42_lwvm_allocate(h, h, media, N42_FS_FIRST_CHUNK, N42_FS_CHUNKS,
 						n42_lwvm_fs_guid, out, lw, &slot), 0);
@@ -4667,8 +4672,15 @@ static void sftl_test_n42_lwvm_partition_fence(struct kunit *test)
 						n42_lwvm_fs_guid, rb, lw, &slot), -EEXIST);
 	KUNIT_EXPECT_EQ(test, n42_lwvm_allocate(h, out, media, N42_FS_FIRST_CHUNK, N42_FS_CHUNKS,
 						n42_lwvm_fs_guid, rb, lw, &slot), -EUCLEAN);
-	KUNIT_EXPECT_EQ(test, n42_lwvm_allocate(h, h, media, 946, N42_FS_CHUNKS,
+	KUNIT_EXPECT_EQ(test, n42_lwvm_allocate(h, h, media, 177, N42_FS_CHUNKS,
 						n42_lwvm_fs_guid, rb, lw, &slot), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_released_layout(out, media, lw), -ESTALE);
+	memcpy(rb, h, 4096);
+	put_unaligned_le64(N42_LWVM_DATA_END + (16ULL << 20), rb + 0x2a8);
+	put_unaligned_le16(1 << 12 | 192, rb + 0x800 + 2 * 372);
+	put_unaligned_le32(n42_lwvm_crc(rb), rb + 0x2c);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_check(rb, rb, media, lw), 0);
+	KUNIT_EXPECT_EQ(test, n42_lwvm_released_layout(rb, media, lw), -ESTALE);
 
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&w->base.provider, &sftl), 0);
 	apple_sftl_test_enable_writer(sftl);

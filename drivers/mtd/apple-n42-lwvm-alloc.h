@@ -14,8 +14,12 @@
  * recomputed, the result decoded again. Nothing else in the header changes;
  * that is checked byte for byte.
  *
- * The N42 window is fixed: the 6 whole free chunks 947..952 (16 MiB each)
- * between Data and the partial chunk 953, LBAs [3878912, 3903488).
+ * The N42 window is fixed: chunks 176..179 (16 MiB each), LBAs
+ * [720896, 737280), freed by iOS's own LwVM tail release (Data shrunk to
+ * 3 GiB, physical 180..371). They are the tail of the 36-chunk run 144..179
+ * that Orchard's install plan does not use: its 512 MiB boot partition takes
+ * 144..175 and its root the long run 372..952. The entry's virtual range
+ * starts right after Data's new end, 5,605,498,880.
  */
 
 #include <linux/crc32.h>
@@ -26,13 +30,15 @@
 
 #include "apple-sftl-lwvm.h"
 
-#define N42_FS_FIRST_CHUNK	947U
-#define N42_FS_CHUNKS		6U
+#define N42_FS_FIRST_CHUNK	176U
+#define N42_FS_CHUNKS		4U
 #define N42_FS_CHUNK_LBAS	4096U
 #define N42_FS_LBA_START	(N42_FS_FIRST_CHUNK * N42_FS_CHUNK_LBAS)
 #define N42_FS_LBA_END		((N42_FS_FIRST_CHUNK + N42_FS_CHUNKS) * N42_FS_CHUNK_LBAS)
 #define N42_LWVM_PRIMARY_LBA	0U
 #define N42_LWVM_BACKUP_LBA	(N42_FS_CHUNK_LBAS - 1U)	/* 16 MiB - 4 KiB */
+/* Data's end after the 3 GiB release; the only layout lwvm_create accepts. */
+#define N42_LWVM_DATA_END	5605498880ULL
 
 #define N42_LWVM_BYTES		4096U
 #define N42_LWVM_ID		0x10U
@@ -201,8 +207,27 @@ static inline int n42_lwvm_allocate(const u8 *primary, const u8 *backup, u64 med
 }
 
 /*
+ * The released layout rung 4 was planned on: exactly System and Data, with
+ * Data ending at 5,605,498,880. -ESTALE for anything else (the header from
+ * before the release included), so a stale or foreign table is never
+ * extended.
+ */
+static inline int n42_lwvm_released_layout(const u8 *primary, u64 media,
+					   struct apple_sftl_lwvm *lw)
+{
+	int ret = apple_sftl_lwvm_decode(primary, media, lw);
+
+	if (ret)
+		return ret;
+	if (lw->nr_parts != 2 || lw->parts[1].end != N42_LWVM_DATA_END ||
+	    lw->parts[1].pieced || lw->parts[0].end > lw->parts[1].begin)
+		return -ESTALE;
+	return 0;
+}
+
+/*
  * The write fence for the block device: the LBA range of the one Linux
- * entry stored in order inside chunks 947..952. -ENOENT when there is none.
+ * entry stored in order inside chunks 176..179. -ENOENT when there is none.
  */
 static inline int n42_lwvm_linux_range(const u8 *header, u64 media, struct apple_sftl_lwvm *lw,
 				       u32 *start, u32 *end, u32 *slot)

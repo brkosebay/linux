@@ -55,6 +55,7 @@
 #include "apple-n42-close-test.h"
 #endif
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
+#include <crypto/sha2.h>
 #include "apple-n42-lwvm-alloc.h"
 #endif
 
@@ -2723,10 +2724,31 @@ static const struct file_operations checkpoint_test_fops = {
 
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
 /*
- * Rung 4: add the Linux LwVM entry over chunks 947..952 (backup copy first,
+ * Rung 4: add the Linux LwVM entry over chunks 176..179 (backup copy first,
  * then the primary, each read back), then set the write fence to exactly
  * that partition. The block device re-reads the table on BLKRRPART.
+ *
+ * The entry is only added to the header iOS wrote when it released Data's
+ * tail (3 GiB Data, verified on the phone on 2026-11-29): both copies must
+ * be that header, byte for byte.
  */
+static const u8 n42_lwvm_released_sha256[SHA256_DIGEST_SIZE] = {
+	0x13, 0x39, 0x8e, 0xf4, 0x3e, 0x72, 0xeb, 0x33, 0xa5, 0x48, 0x09, 0x95,
+	0xc5, 0x10, 0xad, 0x03, 0xc0, 0x53, 0xaf, 0xe7, 0x72, 0xdf, 0x64, 0xf0,
+	0x98, 0x3d, 0x1a, 0xaa, 0xd2, 0x5f, 0xc8, 0x92,
+};
+
+/*
+ * A fence probe: rewrite the bytes just read, so that a fence bug would
+ * leave the LBA as it was instead of destroying it.
+ */
+static int n42_lwvm_fence_probe(struct apple_sftl *ftl, u32 lba, u8 *buf)
+{
+	int ret = apple_sftl_read(ftl, lba, buf);
+
+	return ret ? ret : apple_sftl_write(ftl, lba, buf, 1);
+}
+
 static int n42_lwvm_write_copy(struct apple_sftl *ftl, struct n42_wt_ctx *w, u32 lba,
 			       const u8 *hdr, u8 *rbuf)
 {
@@ -2753,6 +2775,7 @@ static int n42_lwvm_create_op(struct apple_sftl *ftl, void *priv)
 	struct apple_sftl_inspect *insp;
 	struct apple_sftl_lwvm *lw;
 	u8 *p, *b, *out, *rbuf;
+	u8 digest[SHA256_DIGEST_SIZE];
 	u32 slot = 0, start = 0, end = 0;
 	u64 media;
 	int ret, f0, fb, fa;
@@ -2786,6 +2809,8 @@ static int n42_lwvm_create_op(struct apple_sftl *ftl, void *priv)
 		ret = apple_sftl_read(ftl, N42_LWVM_BACKUP_LBA, b);
 	if (ret)
 		goto free;
+	sha256(p, N42_LWVM_BYTES, digest);
+	n42_wt_log(w, "lwvm: primary sha256 %*phN\n", SHA256_DIGEST_SIZE, digest);
 	ret = n42_lwvm_allocate(p, b, media, N42_FS_FIRST_CHUNK, N42_FS_CHUNKS,
 				n42_lwvm_fs_guid, out, lw, &slot);
 	n42_wt_log(w, "lwvm: allocate chunks %u..%u ret=%d slot=%u old_crc=%#010x new_crc=%#010x\n",
@@ -2798,6 +2823,13 @@ static int n42_lwvm_create_op(struct apple_sftl *ftl, void *priv)
 	} else if (ret) {
 		goto free;
 	} else {
+		ret = n42_lwvm_released_layout(p, media, lw);
+		if (!ret && memcmp(digest, n42_lwvm_released_sha256, SHA256_DIGEST_SIZE))
+			ret = -ESTALE;
+		if (ret) {
+			n42_wt_log(w, "RESULT: REFUSED (not the released header, %d)\n", ret);
+			goto free;
+		}
 		ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_BACKUP_LBA, out, rbuf);
 		if (!ret)
 			ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_PRIMARY_LBA, out, rbuf);
@@ -2811,10 +2843,9 @@ static int n42_lwvm_create_op(struct apple_sftl *ftl, void *priv)
 		goto free;
 	}
 	apple_sftl_set_write_fence(ftl, start, end);
-	memset(rbuf, 0, N42_LWVM_BYTES);
-	f0 = apple_sftl_write(ftl, 0, rbuf, 1);
-	fb = apple_sftl_write(ftl, start - 1, rbuf, 1);
-	fa = apple_sftl_write(ftl, end, rbuf, 1);
+	f0 = n42_lwvm_fence_probe(ftl, 0, rbuf);
+	fb = n42_lwvm_fence_probe(ftl, start - 1, rbuf);
+	fa = n42_lwvm_fence_probe(ftl, end, rbuf);
 	n42_wt_log(w, "fence_self_check: lba0=%d before=%d after=%d (expect all -1/-EPERM)\n",
 		   f0, fb, fa);
 	if (f0 != -EPERM || fb != -EPERM || fa != -EPERM) {
