@@ -1368,10 +1368,21 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 	writel(0, b->fmc + FMC_CE_CTRL);
 	h2fmi_device_reset(b, on, if_ctrl);
 done:
-	if (!ret && (queued != PPN_ST_GOOD || completed != PPN_ST_GOOD)) {
+	/*
+	 * As the 12H321 iBEC's erase queue judges it (0xbff08204, 0xbff079a4):
+	 * a status is taken once ready (40) is set, and the erase failed only
+	 * if bit 4 (10) is set in the queue or the completion status. A queue
+	 * status of 44 (bit 2 set) is a pass there. Every erased page is still
+	 * read back afterwards.
+	 */
+	if (!ret && (!(queued & PPN_ST_GOOD) || (queued & 0x10) ||
+		     !(completed & PPN_ST_GOOD) || (completed & 0x10))) {
 		dev_err(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x\n",
 			row, queued, completed);
 		ret = -EIO;
+	} else if (!ret && (queued != PPN_ST_GOOD || completed != PPN_ST_GOOD)) {
+		dev_info(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x (pass)\n",
+			 row, queued, completed);
 	}
 	return ret;
 }
