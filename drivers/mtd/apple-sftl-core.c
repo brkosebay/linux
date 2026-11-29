@@ -77,6 +77,7 @@ struct sftl_geometry {
 	bool writer;		/* append, reclamation and checkpoints are modelled */
 	bool summary_sequences;	/* a summary may consume one sequence per chunk */
 	bool unmeasured;	/* VFL constants guessed: log the bootstrap search */
+	bool lwvm_pieces;	/* serve scattered LwVM partitions as disks */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -122,7 +123,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
-	.unmeasured = true,
+	.unmeasured = true, .lwvm_pieces = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -3360,6 +3361,8 @@ EXPORT_SYMBOL_GPL(apple_sftl_flush);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 {
 	info->read_only = sftl->vfl_degraded || sftl->context_degraded || !sftl->geo->writer;
+	info->unmeasured = sftl->geo->unmeasured;
+	info->lwvm_pieces = sftl->geo->lwvm_pieces;
 	info->logical_pages = sftl->geo->lpages;
 	info->disk_pages = sftl->geo->disk_pages;
 	info->nr_runs = sftl->nr_runs;
