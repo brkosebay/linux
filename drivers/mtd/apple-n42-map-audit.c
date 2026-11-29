@@ -30,6 +30,7 @@
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/ktime.h>
+#include <linux/uuid.h>
 #include <linux/module.h>
 #include <linux/mtd/apple-ppn.h>
 #include <linux/mtd/apple-ppn-access.h>
@@ -3049,7 +3050,7 @@ static int n42_rt_op(struct apple_sftl *ftl, void *priv)
 	struct apple_sftl_lwvm *lw;
 	struct n42_rt_write_result r;
 	struct n42_rt_verify_result v;
-	u32 fs, fe, block, pos, reused;
+	u32 fences[4][2], nr_fences, block, pos, reused;
 	u16 lanes, wear;
 	u8 *p, *b, *batch;
 	u64 t0 = ktime_get_ns();
@@ -3087,7 +3088,7 @@ static int n42_rt_op(struct apple_sftl *ftl, void *priv)
 		n42_wt_log(w, "RESULT: REFUSED (dirty-free reuse unavailable, %d)\n", ret);
 		goto free;
 	}
-	apple_sftl_get_write_fence(ftl, &fs, &fe);
+	nr_fences = apple_sftl_get_write_fences(ftl, fences);
 	apple_sftl_set_write_fence(ftl, N42_RT_LBA_START, N42_RT_LBA_END);
 	if (!strcmp(c->op, "show")) {
 		block = c->a;
@@ -3119,12 +3120,13 @@ static int n42_rt_op(struct apple_sftl *ftl, void *priv)
 	} else {
 		ret = -EINVAL;
 	}
-	apple_sftl_set_write_fence(ftl, fs, fe);
+	apple_sftl_set_write_fences(ftl, (const u32 (*)[2])fences, nr_fences);
 	apple_sftl_append_state(ftl, &block, &pos, &reused);
 	apple_sftl_get_info(ftl, &info);
-	n42_wt_log(w, "state: open=%d pos=%u reused=%u seq=%llu ckpt=%llu ms=%llu fence back [%u,%u)\n",
+	n42_wt_log(w, "state: open=%d pos=%u reused=%u seq=%llu ckpt=%llu ms=%llu fence back [%u,%u) +%u\n",
 		   (int)block, pos, reused, info.sequence, info.checkpoint_sequence,
-		   div_u64(ktime_get_ns() - t0, NSEC_PER_MSEC), fs, fe);
+		   div_u64(ktime_get_ns() - t0, NSEC_PER_MSEC), fences[0][0], fences[0][1],
+		   nr_fences - 1);
 	n42_wt_log(w, "RESULT: %s (%s %d)\n", ret ? "FAIL" : "PASS", c->op, ret);
 free:
 	kfree(batch);
@@ -3185,6 +3187,276 @@ static const struct file_operations reclaim_test_fops = {
 	.llseek = default_llseek,
 };
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST */
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+/*
+ * The Orchard install on N42. The host plans the new LwVM header with
+ * Orchard's planner (boot XBOOTLDR + root Linux over free chunks); it is
+ * written to lwvm_plan (4096 bytes), then lwvm_install takes
+ *   <sha256 of the header now> <boot#> <boot first chunk> <boot chunks> <boot partuuid>
+ *   <root#> <root first chunk> <root chunks> <root partuuid>
+ * and, like Orchard's USB receiver (do_plan_lwvm), writes it only if it
+ * adds exactly those entries over free chunks and changes nothing else:
+ * the copy at the end of chunk 0 first, then the primary, each read back.
+ * The write fence then covers every Linux/XBOOTLDR entry.
+ *
+ * install_ctl: reuse | pad <lba> | checkpoint | show <block>.
+ */
+static u8 *n42_install_plan;
+static size_t n42_install_plan_len;
+
+static ssize_t lwvm_plan_write(struct file *file, const char __user *in, size_t count,
+			       loff_t *pos)
+{
+	ssize_t ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	mutex_lock(&n42_wt_lock);
+	if (!n42_install_plan)
+		n42_install_plan = kzalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	if (!n42_install_plan) {
+		ret = -ENOMEM;
+	} else {
+		if (!*pos)
+			n42_install_plan_len = 0;
+		ret = simple_write_to_buffer(n42_install_plan, N42_LWVM_BYTES, pos, in, count);
+		if (ret > 0)
+			n42_install_plan_len = max_t(size_t, n42_install_plan_len, *pos);
+	}
+	mutex_unlock(&n42_wt_lock);
+	return ret;
+}
+
+static ssize_t lwvm_plan_read(struct file *file, char __user *out, size_t count, loff_t *pos)
+{
+	ssize_t ret;
+
+	mutex_lock(&n42_wt_lock);
+	ret = n42_install_plan ? simple_read_from_buffer(out, count, pos, n42_install_plan,
+							 n42_install_plan_len) : 0;
+	mutex_unlock(&n42_wt_lock);
+	return ret;
+}
+
+static const struct file_operations lwvm_plan_fops = {
+	.owner = THIS_MODULE,
+	.read = lwvm_plan_read,
+	.write = lwvm_plan_write,
+	.llseek = default_llseek,
+};
+
+struct n42_install_cmd {
+	struct n42_wt_ctx *w;
+	struct n42_install_spec spec;
+	u8 pre[SHA256_DIGEST_SIZE];
+	char op[12];
+	u32 arg;
+};
+
+static int n42_install_op(struct apple_sftl *ftl, void *priv)
+{
+	struct n42_install_cmd *c = priv;
+	struct n42_wt_ctx *w = c->w;
+	struct apple_sftl_info info;
+	struct apple_sftl_inspect *insp;
+	struct apple_sftl_lwvm *lw;
+	u32 ranges[N42_INSTALL_MAX_RANGES][2], slots[N42_INSTALL_MAX_RANGES], nr = 0, i;
+	u8 digest[SHA256_DIGEST_SIZE];
+	u8 *p, *b, *rbuf;
+	u64 media;
+	int ret;
+
+	insp = kvzalloc(sizeof(*insp), GFP_KERNEL);
+	lw = kvzalloc(sizeof(*lw), GFP_KERNEL);
+	p = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	b = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	rbuf = kmalloc(N42_LWVM_BYTES, GFP_KERNEL);
+	if (!insp || !lw || !p || !b || !rbuf) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	apple_sftl_get_info(ftl, &info);
+	media = (u64)info.disk_pages * N42_WRITE_TEST_PAGE_BYTES;
+	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
+	if (ret)
+		goto free;
+	if (info.read_only || insp->nr_torn || insp->vfl_degraded || insp->context_degraded) {
+		n42_wt_log(w, "RESULT: REFUSED (writer not clean)\n");
+		ret = -EROFS;
+		goto free;
+	}
+	if (!strcmp(c->op, "install")) {
+		ret = apple_sftl_read(ftl, N42_LWVM_PRIMARY_LBA, p);
+		if (!ret)
+			ret = apple_sftl_read(ftl, N42_LWVM_BACKUP_LBA, b);
+		if (ret)
+			goto free;
+		sha256(p, N42_LWVM_BYTES, digest);
+		n42_wt_log(w, "install: header now %*phN\n", SHA256_DIGEST_SIZE, digest);
+		if (memcmp(digest, c->pre, SHA256_DIGEST_SIZE)) {
+			n42_wt_log(w, "RESULT: REFUSED (the header changed since it was planned)\n");
+			ret = -ESTALE;
+			goto free;
+		}
+		if (n42_install_plan_len != N42_LWVM_BYTES) {
+			n42_wt_log(w, "RESULT: REFUSED (no 4096-byte plan in lwvm_plan)\n");
+			ret = -ENODATA;
+			goto free;
+		}
+		sha256(n42_install_plan, N42_LWVM_BYTES, digest);
+		ret = n42_lwvm_install_check(p, b, n42_install_plan, media, &c->spec, lw);
+		n42_wt_log(w, "install: plan %*phN check=%d boot #%u %u..%u root #%u %u..%u\n",
+			   SHA256_DIGEST_SIZE, digest, ret, c->spec.boot_number, c->spec.boot_first,
+			   c->spec.boot_first + c->spec.boot_chunks - 1, c->spec.root_number,
+			   c->spec.root_first, c->spec.root_first + c->spec.root_chunks - 1);
+		if (ret) {
+			n42_wt_log(w, "RESULT: REFUSED (the plan does more than add the planned entries over free space)\n");
+			goto free;
+		}
+		ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_BACKUP_LBA, n42_install_plan, rbuf);
+		if (!ret)
+			ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_PRIMARY_LBA, n42_install_plan, rbuf);
+		if (ret) {
+			n42_wt_log(w, "RESULT: FAIL (header write, the table is in an uncertain state)\n");
+			goto free;
+		}
+		ret = n42_lwvm_install_ranges(n42_install_plan, media, lw, ranges, slots, &nr);
+		if (!ret)
+			ret = apple_sftl_set_write_fences(ftl, (const u32 (*)[2])ranges, nr);
+		for (i = 0; i < nr; i++)
+			n42_wt_log(w, "install: write fence [%u,%u) = LwVM partition %u\n",
+				   ranges[i][0], ranges[i][1], slots[i]);
+		if (!ret)
+			ret = apple_sftl_set_reuse_dirty(ftl, true);
+	} else if (!strcmp(c->op, "reuse")) {
+		ret = apple_sftl_set_reuse_dirty(ftl, true);
+	} else if (!strcmp(c->op, "pad")) {
+		u32 block, pos, reused, lba = c->arg, n = 0;
+
+		apple_sftl_append_state(ftl, &block, &pos, &reused);
+		ret = block == U32_MAX ? -EALREADY : 0;
+		/* Rewrite pages with their own bytes until the open block closes. */
+		while (!ret && block != U32_MAX && n < 4096) {
+			ret = apple_sftl_read(ftl, lba, rbuf);
+			if (!ret)
+				ret = apple_sftl_write(ftl, lba, rbuf, 1);
+			apple_sftl_append_state(ftl, &block, &pos, &reused);
+			lba++;
+			n++;
+		}
+		if (!ret && block != U32_MAX)
+			ret = -ENOSPC;
+		n42_wt_log(w, "pad: from %u rewrote %u pages, closed=%d ret=%d\n", c->arg, n,
+			   block == U32_MAX, ret);
+	} else if (!strcmp(c->op, "checkpoint")) {
+		ret = n42_rt_checkpoint(ftl, w);
+	} else if (!strcmp(c->op, "show")) {
+		ret = c->arg && c->arg < insp->subblocks ? 0 : -EINVAL;
+		if (!ret)
+			n42_wt_log(w, "show: block %u role=%u flags=%#x wear=%u lanes=%#x\n", c->arg,
+				   insp->roles[c->arg], insp->block_flags[c->arg],
+				   insp->wear[c->arg], insp->block_lanes[c->arg]);
+	} else {
+		ret = -EINVAL;
+	}
+	apple_sftl_get_info(ftl, &info);
+	n42_wt_log(w, "RESULT: %s (%s %d) seq=%llu ckpt=%llu\n", ret ? "FAIL" : "PASS", c->op, ret,
+		   info.sequence, info.checkpoint_sequence);
+free:
+	kfree(rbuf);
+	kfree(b);
+	kfree(p);
+	kvfree(lw);
+	kvfree(insp);
+	return ret;
+}
+
+static ssize_t n42_install_run(struct n42_install_cmd *c, size_t count)
+{
+	struct n42_wt_ctx *ctx = c->w;
+	int ret;
+
+	mutex_lock(&n42_wt_lock);
+	ctx->report = kvzalloc(N42_WT_REPORT_SIZE, GFP_KERNEL);
+	if (!ctx->report) {
+		mutex_unlock(&n42_wt_lock);
+		return -ENOMEM;
+	}
+	ctx->report_cap = N42_WT_REPORT_SIZE;
+	device_lock(audit_parent);
+	device_lock(audit_child);
+	ret = apple_sftl_block_exec(audit_child, n42_install_op, c);
+	device_unlock(audit_child);
+	device_unlock(audit_parent);
+	kvfree(n42_wt_report);
+	n42_wt_report = ctx->report;
+	n42_wt_report_len = ctx->report_len;
+	pr_info("n42_sftl install %s: %s (rc=%d)\n", c->op, ret ? "FAIL" : "PASS", ret);
+	mutex_unlock(&n42_wt_lock);
+	return ret ? ret : (ssize_t)count;
+}
+
+static ssize_t lwvm_install_write(struct file *file, const char __user *in, size_t count,
+				  loff_t *pos)
+{
+	struct n42_wt_ctx ctx = {};
+	struct n42_install_cmd c = { .w = &ctx };
+	char cmd[256], pre[65], bg[37], rg[37];
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, in, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	if (sscanf(strim(cmd), "%64s %u %u %u %36s %u %u %u %36s", pre, &c.spec.boot_number,
+		   &c.spec.boot_first, &c.spec.boot_chunks, bg, &c.spec.root_number,
+		   &c.spec.root_first, &c.spec.root_chunks, rg) != 9 ||
+	    strlen(pre) != 64 || hex2bin(c.pre, pre, SHA256_DIGEST_SIZE) ||
+	    uuid_parse(bg, (uuid_t *)c.spec.boot_guid) || uuid_parse(rg, (uuid_t *)c.spec.root_guid))
+		return -EINVAL;
+	strscpy(c.op, "install", sizeof(c.op));
+	return n42_install_run(&c, count);
+}
+
+static ssize_t install_ctl_write(struct file *file, const char __user *in, size_t count,
+				 loff_t *pos)
+{
+	struct n42_wt_ctx ctx = {};
+	struct n42_install_cmd c = { .w = &ctx };
+	char cmd[64];
+	int n;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, in, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	n = sscanf(strim(cmd), "%11s %i", c.op, &c.arg);
+	if (n < 1 || !strcmp(c.op, "install") ||
+	    ((!strcmp(c.op, "pad") || !strcmp(c.op, "show")) && n != 2))
+		return -EINVAL;
+	return n42_install_run(&c, count);
+}
+
+static const struct file_operations lwvm_install_fops = {
+	.owner = THIS_MODULE,
+	.read = write_test_read,
+	.write = lwvm_install_write,
+	.llseek = default_llseek,
+};
+
+static const struct file_operations install_ctl_fops = {
+	.owner = THIS_MODULE,
+	.read = write_test_read,
+	.write = install_ctl_write,
+	.llseek = default_llseek,
+};
+#endif /* CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST (install) */
 #endif /* CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST */
 
 static int __init n42_map_audit_init(void)
@@ -3244,6 +3516,9 @@ static int __init n42_map_audit_init(void)
 #endif
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
 	debugfs_create_file("reclaim_test", 0600, audit_dir, NULL, &reclaim_test_fops);
+	debugfs_create_file("lwvm_plan", 0600, audit_dir, NULL, &lwvm_plan_fops);
+	debugfs_create_file("lwvm_install", 0600, audit_dir, NULL, &lwvm_install_fops);
+	debugfs_create_file("install_ctl", 0600, audit_dir, NULL, &install_ctl_fops);
 #endif
 	return 0;
 }

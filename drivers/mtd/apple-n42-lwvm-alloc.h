@@ -259,4 +259,156 @@ static inline int n42_lwvm_linux_range(const u8 *header, u64 media, struct apple
 	return found == 1 ? 0 : found ? -EEXIST : -ENOENT;
 }
 
+
+/*
+ * The Orchard install on N42 (boot + root, as Orchard's planner places them
+ * after the release): entries the host planned are added to the header
+ * exactly the way OrchardLinux/orchard's USB receiver takes them
+ * (boot/initramfs/recovery/orchard-install-usb.c do_plan_lwvm): the new
+ * header only adds entries over free chunks and changes nothing else, and
+ * each new entry is the planned partition over its chunks in order.
+ */
+#define N42_INSTALL_MAX_RANGES	4U
+
+/* bc13c2ff-59e6-4262-a352-b275fd6f7172, the XBOOTLDR boot partition. */
+static const u8 n42_lwvm_xbootldr_type[16] = {
+	0xbc, 0x13, 0xc2, 0xff, 0x59, 0xe6, 0x42, 0x62,
+	0xa3, 0x52, 0xb2, 0x75, 0xfd, 0x6f, 0x71, 0x72,
+};
+
+/* The physical windows a Linux entry may occupy: 144..179 and 372..952. */
+static inline bool n42_lwvm_install_window(u32 first, u32 chunks)
+{
+	return chunks && ((first >= 144 && first + chunks <= 180) ||
+			  (first >= 372 && first + chunks <= 953));
+}
+
+/* NEXT is OLD with entries added over free chunks and nothing else changed. */
+static inline bool n42_lwvm_only_adds(const u8 *old, const u8 *next, u32 *old_count,
+				      u32 *new_count)
+{
+	u32 k;
+
+	*old_count = get_unaligned_le32(old + N42_LWVM_COUNT);
+	*new_count = get_unaligned_le32(next + N42_LWVM_COUNT);
+	if (*old_count < 1 || *new_count <= *old_count || *new_count > N42_LWVM_MAX_PARTS ||
+	    get_unaligned_le32(next + N42_LWVM_CRC) != n42_lwvm_crc(next))
+		return false;
+	if (memcmp(old, next, N42_LWVM_COUNT) ||
+	    memcmp(old + N42_LWVM_CRC + 4, next + N42_LWVM_CRC + 4, N42_LWVM_PARTS - N42_LWVM_CRC - 4) ||
+	    memcmp(old + N42_LWVM_PARTS, next + N42_LWVM_PARTS, *old_count * N42_LWVM_PART_BYTES) ||
+	    memcmp(old + N42_LWVM_PARTS + *new_count * N42_LWVM_PART_BYTES,
+		   next + N42_LWVM_PARTS + *new_count * N42_LWVM_PART_BYTES,
+		   N42_LWVM_MAP - N42_LWVM_PARTS - *new_count * N42_LWVM_PART_BYTES))
+		return false;
+	for (k = 0; k < APPLE_SFTL_LWVM_CHUNKS; k++) {
+		u16 was = get_unaligned_le16(old + N42_LWVM_MAP + 2 * k);
+		u16 now = get_unaligned_le16(next + N42_LWVM_MAP + 2 * k);
+
+		if (was == now)
+			continue;
+		if (was != N42_LWVM_FREE || (now >> 12) < *old_count || (now >> 12) >= *new_count)
+			return false;
+	}
+	return true;
+}
+
+/* Entry NUMBER (1-based) is the partition GUID of TYPE over FIRST.., in order. */
+static inline bool n42_lwvm_entry_is(const u8 *h, u32 number, const u8 *type, const u8 *guid,
+				     u32 first, u32 chunks, u64 chunk_bytes)
+{
+	const u8 *e = h + N42_LWVM_PARTS + (number - 1) * N42_LWVM_PART_BYTES;
+	u32 k, owned = 0;
+
+	if (!number || number > N42_LWVM_MAX_PARTS || memcmp(e, type, 16) || memcmp(e + 16, guid, 16) ||
+	    get_unaligned_le64(e + 40) - get_unaligned_le64(e + 32) != (u64)chunks * chunk_bytes ||
+	    get_unaligned_le64(e + 48))
+		return false;
+	for (k = 0; k < APPLE_SFTL_LWVM_CHUNKS; k++) {
+		u16 w = get_unaligned_le16(h + N42_LWVM_MAP + 2 * k);
+
+		if (w >> 12 == 0xf || (w >> 12) != number - 1)
+			continue;
+		if (k < first || k >= first + chunks || (w & 0xfff) != k - first)
+			return false;
+		owned++;
+	}
+	return owned == chunks;
+}
+
+struct n42_install_spec {
+	u32 boot_number, boot_first, boot_chunks;
+	u32 root_number, root_first, root_chunks;
+	u8 boot_guid[16], root_guid[16];
+};
+
+/*
+ * Whether NEXT may replace OLD (both copies of OLD equal): it adds exactly
+ * the planned boot (XBOOTLDR) and root (Linux) entries, inside the N42
+ * install windows, and passes the strict parse.
+ */
+static inline int n42_lwvm_install_check(const u8 *old, const u8 *old_backup, const u8 *next,
+					 u64 media, const struct n42_install_spec *sp,
+					 struct apple_sftl_lwvm *lw)
+{
+	u32 had, have;
+	u64 chunk_bytes;
+	int ret;
+
+	ret = n42_lwvm_check(old, old_backup, media, lw);
+	if (ret)
+		return ret;
+	chunk_bytes = 1ULL << lw->chunk_shift;
+	if (!n42_lwvm_only_adds(old, next, &had, &have) || have != had + 2 ||
+	    get_unaligned_le64(next + N42_LWVM_MEDIA) != media)
+		return -EPERM;
+	if (sp->boot_number <= had || sp->boot_number > have || sp->root_number <= had ||
+	    sp->root_number > have || sp->boot_number == sp->root_number ||
+	    !n42_lwvm_install_window(sp->boot_first, sp->boot_chunks) ||
+	    !n42_lwvm_install_window(sp->root_first, sp->root_chunks) ||
+	    !n42_lwvm_entry_is(next, sp->boot_number, n42_lwvm_xbootldr_type, sp->boot_guid,
+			       sp->boot_first, sp->boot_chunks, chunk_bytes) ||
+	    !n42_lwvm_entry_is(next, sp->root_number, n42_lwvm_linux_type, sp->root_guid,
+			       sp->root_first, sp->root_chunks, chunk_bytes))
+		return -EPERM;
+	return n42_lwvm_check(next, next, media, lw);
+}
+
+/*
+ * The block-device write fence after the install: every Linux or XBOOTLDR
+ * entry, each contiguous and inside the install windows. -EPERM when such
+ * an entry lies anywhere else; -ENOENT when there is none.
+ */
+static inline int n42_lwvm_install_ranges(const u8 *header, u64 media, struct apple_sftl_lwvm *lw,
+					  u32 (*ranges)[2], u32 *slots, u32 *nr)
+{
+	u32 i, lbas_per_chunk;
+	int ret;
+
+	*nr = 0;
+	ret = apple_sftl_lwvm_decode(header, media, lw);
+	if (ret)
+		return ret;
+	if (lw->chunk_shift < 12)
+		return -EINVAL;
+	lbas_per_chunk = 1U << (lw->chunk_shift - 12);
+	for (i = 0; i < lw->nr_parts; i++) {
+		const struct apple_sftl_lwvm_part *p = &lw->parts[i];
+		const u8 *e = header + N42_LWVM_PARTS + i * N42_LWVM_PART_BYTES;
+
+		if (memcmp(e, n42_lwvm_linux_type, 16) && memcmp(e, n42_lwvm_xbootldr_type, 16))
+			continue;
+		if (p->error || p->pieced || !p->nr_chunks || get_unaligned_le64(e + 48) ||
+		    p->end - p->begin != (u64)p->nr_chunks << lw->chunk_shift ||
+		    !n42_lwvm_install_window(p->chunk[0], p->nr_chunks) ||
+		    *nr == N42_INSTALL_MAX_RANGES)
+			return -EPERM;
+		ranges[*nr][0] = p->chunk[0] * lbas_per_chunk;
+		ranges[*nr][1] = (p->chunk[0] + p->nr_chunks) * lbas_per_chunk;
+		slots[*nr] = i + 1;
+		(*nr)++;
+	}
+	return *nr ? 0 : -ENOENT;
+}
+
 #endif

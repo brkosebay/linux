@@ -408,10 +408,13 @@ static void sftl_remove_pieces(struct sftl_disk *sftl)
 
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
 /*
- * Rung-4 N42 filesystem test: the block device is writable, and the SFTL
- * hard LBA fence is the one Linux LwVM entry inside chunks 176..179 (none
- * yet: the fence stays empty and every write fails). Torn blocks would be
- * evacuated outside the fence, so they keep the disk read-only.
+ * N42 write tests: the block device is writable, and the SFTL hard LBA
+ * fence is every Linux or XBOOTLDR LwVM entry inside the install windows,
+ * chunks 144..179 and 372..952 (the rung-4 test partition, Orchard's boot
+ * and root). None yet: the fence stays empty and every write fails. Torn
+ * blocks would be evacuated outside the fence, so they keep the disk
+ * read-only. With the rung-5 reclaim test the writer reuses blank
+ * dirty-free blocks and leaves the native clean pool to iOS.
  */
 static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk *sftl,
 				 const struct apple_sftl_info *info)
@@ -419,7 +422,7 @@ static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk 
 	struct apple_sftl_inspect *insp;
 	struct apple_sftl_lwvm *lw;
 	u8 *header;
-	u32 start = 0, end = 0, slot = 0;
+	u32 ranges[N42_INSTALL_MAX_RANGES][2], slots[N42_INSTALL_MAX_RANGES], nr = 0, i;
 	bool ok = false;
 	int ret;
 
@@ -436,17 +439,22 @@ static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk 
 	ok = true;
 	ret = apple_sftl_read(sftl->ftl, N42_LWVM_PRIMARY_LBA, header);
 	if (!ret)
-		ret = n42_lwvm_linux_range(header, (u64)info->disk_pages * SFTL_LOGICAL_BYTES,
-					   lw, &start, &end, &slot);
+		ret = n42_lwvm_install_ranges(header, (u64)info->disk_pages * SFTL_LOGICAL_BYTES,
+					      lw, ranges, slots, &nr);
 	if (ret) {
 		apple_sftl_set_write_fence(sftl->ftl, 0, 0);
-		dev_info(&pdev->dev, "N42 fs-test: no Linux LwVM entry in chunks %u..%u (%d), write fence empty\n",
-			 N42_FS_FIRST_CHUNK, N42_FS_FIRST_CHUNK + N42_FS_CHUNKS - 1, ret);
-	} else {
-		apple_sftl_set_write_fence(sftl->ftl, start, end);
-		dev_info(&pdev->dev, "N42 fs-test: write fence [%u,%u) = LwVM partition %u\n",
-			 start, end, slot + 1);
+		dev_info(&pdev->dev, "N42 fs-test: no Linux LwVM entry in chunks 144..179 or 372..952 (%d), write fence empty\n",
+			 ret);
+		goto out;
 	}
+	apple_sftl_set_write_fences(sftl->ftl, (const u32 (*)[2])ranges, nr);
+	for (i = 0; i < nr; i++)
+		dev_info(&pdev->dev, "N42 fs-test: write fence [%u,%u) = LwVM partition %u\n",
+			 ranges[i][0], ranges[i][1], slots[i]);
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
+	ret = apple_sftl_set_reuse_dirty(sftl->ftl, true);
+	dev_info(&pdev->dev, "N42 fs-test: dirty-free reuse %s (%d)\n", ret ? "off" : "on", ret);
+#endif
 out:
 	kfree(header);
 	kvfree(lw);
