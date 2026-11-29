@@ -81,3 +81,9 @@
 &nand {
 	status = "okay";
 };
+
+/*
+ * PMU (D1972) with its charger, LM3534 + DWI backlight, buttons, touch,
+ * motion sensors, battery gauge, Bluetooth and HSIC Wi-Fi.
+ */
+#include "s5l8950x-n42-peripherals.dtsi"
