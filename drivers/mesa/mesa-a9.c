@@ -695,6 +695,20 @@ struct mesa_a9 {
 	int capture_result;
 	unsigned int capture_polls;
 
+	/* First enrolment (debugfs enroll), under lock. */
+	bool enroll_attempted;
+	bool enroll_complete;
+	bool enroll_no_catacomb_sent;
+	u8 enroll_image_eligible;
+	int enroll_image_error;
+	int enroll_result;
+	unsigned int enroll_touches;
+	u32 enroll_stored;
+	u32 enroll_sep_status;
+	u16 enroll_step_status;
+	u16 enroll_progress;
+	u8 enroll_failed_cmd;
+	u8 enroll_identity[20];
 	bool relay_attempted;
 	bool relay_complete;
 	int relay_result;
@@ -2030,7 +2044,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
  * optional identity/template tails are absent.  The frame and the 192-byte
  * result remain in kernel memory and are explicitly erased.
  */
-static int mesa_a9_match_begin_locked(struct mesa_a9 *mesa)
+static __maybe_unused int mesa_a9_match_begin_locked(struct mesa_a9 *mesa)
 {
 	u8 match[MESA_A9_MATCH_MODE_LEN] = { };
 	size_t out_len = 0;
@@ -2069,7 +2083,8 @@ static int mesa_a9_match_begin_locked(struct mesa_a9 *mesa)
 }
 
 static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
-				      struct mesa_a9_image_result *decoded)
+				      struct mesa_a9_image_result *decoded,
+				      bool enroll, bool first)
 {
 	u8 image[MESA_A9_IMAGE_INIT_LEN] = { };
 	u8 result[MESA_A9_IMAGE_RESULT_LEN] = { };
@@ -2083,9 +2098,10 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		goto done;
 	}
 
-	put_unaligned_le32(MESA_A9_MATCH_FLAGS, image + 0x00);
-	image[0x07] = 1;			/* firstImage */
-	image[0x12] = 1;			/* mode == match */
+	put_unaligned_le32(enroll ? 0 : MESA_A9_MATCH_FLAGS, image + 0x00);
+	image[0x07] = first;			/* firstImage */
+	image[0x12] = !enroll;			/* mode == match */
+	image[0x13] = enroll;			/* mode == enrollment */
 	put_unaligned_le64(ktime_get_ns(), image + 0x40);
 	put_unaligned_le32(1, image + 0x48);	/* Mesa image type */
 	/* +0x4c/+0x4d are zero for the first local image; they are refreshed
@@ -2242,17 +2258,21 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 
 	out_len = 0;
 	status = 0;
-	ret = mesa_a9_sbio_xfer(0x1f, NULL, 0, operation_state,
-				MESA_A9_OPERATION_STATE_LEN, &out_len, &status);
-	if (ret || out_len != MESA_A9_OPERATION_STATE_LEN) {
-		if (!ret)
-			ret = -EPROTO;
-		mesa->relay_failed_cmd = 0x1f;
-		goto done;
-	}
-	mesa->match_operation_state = get_unaligned_le16(operation_state);
+	/* The iOS trace has 0x1f after only some matches: best effort. */
+	if (!mesa_a9_sbio_xfer(0x1f, NULL, 0, operation_state,
+			       MESA_A9_OPERATION_STATE_LEN, &out_len, &status) &&
+	    out_len == MESA_A9_OPERATION_STATE_LEN)
+		mesa->match_operation_state = get_unaligned_le16(operation_state);
+	status = 0;
 
 notifications:
+	/* 0x22 closes the per-frame bracket opened by 0x23. */
+	out_len = 0;
+	ret = mesa_a9_sbio_xfer(0x22, NULL, 0, NULL, 0, &out_len, &status);
+	if (ret) {
+		mesa->relay_failed_cmd = 0x22;
+		goto done;
+	}
 	/* Let the SEP poller file any notification causally emitted by this frame. */
 	msleep(MESA_A9_NOTIFY_SETTLE_MS);
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
@@ -2265,7 +2285,60 @@ done:
 	return ret;
 }
 
-static int mesa_a9_match_cancel_locked(struct mesa_a9 *mesa)
+/*
+ * One enrolment touch, after 0x07 (docs/sep/sbio-enroll-re.md): an image the
+ * SEP accepts for enrolment is followed by 0x08, whose 3224-byte reply says
+ * whether the template is complete; 0x22 always closes the frame bracket.
+ */
+#define MESA_A9_ENROLL_RESULT_LEN	3224
+
+static int mesa_a9_enroll_result_locked(struct mesa_a9 *mesa,
+					const struct mesa_a9_image_result *image)
+{
+	size_t out_len = 0, close_len = 0;
+	u32 status = 0, close_status = 0;
+	u8 *reply = NULL;
+	int ret = 0, close_ret;
+
+	mesa->enroll_image_eligible = image->image_for_enroll;
+	mesa->enroll_image_error = image->error_raw;
+	if (image->image_for_enroll) {
+		reply = kvzalloc(MESA_A9_ENROLL_RESULT_LEN, GFP_KERNEL);
+		if (!reply)
+			return -ENOMEM;
+		ret = mesa_a9_sbio_xfer(0x08, NULL, 0, reply,
+					MESA_A9_ENROLL_RESULT_LEN, &out_len,
+					&status);
+		if (!ret && out_len != MESA_A9_ENROLL_RESULT_LEN)
+			ret = -EPROTO;
+		if (ret) {
+			mesa->enroll_failed_cmd = 0x08;
+			mesa->enroll_sep_status = status;
+		} else {
+			mesa->enroll_step_status = get_unaligned_le16(reply + 2);
+			mesa->enroll_progress = get_unaligned_le16(reply + 4);
+			mesa->enroll_stored = get_unaligned_le32(reply + 0xbfe);
+			mesa->enroll_complete =
+				get_unaligned_le16(reply) == 1 &&
+				mesa->enroll_stored == 1;
+			if (mesa->enroll_complete)
+				memcpy(mesa->enroll_identity, reply + 0xc02,
+				       sizeof(mesa->enroll_identity));
+		}
+		memzero_explicit(reply, MESA_A9_ENROLL_RESULT_LEN);
+		kvfree(reply);
+	}
+	close_ret = mesa_a9_sbio_xfer(0x22, NULL, 0, NULL, 0, &close_len,
+				      &close_status);
+	if (!ret && close_ret) {
+		ret = close_ret;
+		mesa->enroll_failed_cmd = 0x22;
+		mesa->enroll_sep_status = close_status;
+	}
+	return ret;
+}
+
+static __maybe_unused int mesa_a9_match_cancel_locked(struct mesa_a9 *mesa)
 {
 	size_t out_len = 0;
 	u32 status = 0;
@@ -2281,8 +2354,11 @@ static int mesa_a9_match_cancel_locked(struct mesa_a9 *mesa)
 	return ret;
 }
 
-static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, bool relay)
+/* mode: 0 = frame only, 1 = match touch, 2 = enrolment touch. */
+static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
+				       bool first)
 {
+	bool relay = mode != 0;
 	struct mesa_a9_status st = { };
 	struct mesa_a9_image_result image_result = { };
 	u8 read_cmd[11] = {
@@ -2294,15 +2370,15 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, bool relay)
 	};
 	u8 *frame = NULL, *zeros = NULL;
 	unsigned int max_polls, polls;
-	bool started = false, match_started = false;
-	int cancel_ret, pause_ret, relay_ret = 0, ret;
+	bool started = false;
+	int pause_ret, relay_ret = 0, ret;
 
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
 		return ret;
 	if (!mesa->patch_loaded)
 		return -EHOSTDOWN;
-	if (mesa->capture_attempted)
+	if (mesa->capture_attempted && !relay)
 		return -EALREADY;
 
 	mesa->capture_attempted = true;
@@ -2315,10 +2391,17 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, bool relay)
 		ret = mesa_a9_drain_notifications_locked(mesa, true);
 		if (ret)
 			goto done;
-		ret = mesa_a9_match_begin_locked(mesa);
-		if (ret)
-			goto done;
-		match_started = true;
+		/*
+		 * No MatchMode (0x25) here: sepOS matches in its idle mode and
+		 * 0x25 only attaches a credential or token to the next match.
+		 */
+		mesa->relay_attempted = true;
+		mesa->relay_complete = false;
+		mesa->relay_result = -EINPROGRESS;
+		mesa->relay_failed_cmd = 0;
+		mesa->relay_sep_status = 0;
+		mesa->match_result_fetched = false;
+		mesa->match_identity_found = false;
 	}
 
 	ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
@@ -2366,10 +2449,14 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, bool relay)
 	mesa->capture_len = MESA_A9_FRAME_LEN;
 	if (relay) {
 		relay_ret = mesa_a9_relay_frame_locked(mesa, frame,
-						 &image_result);
+						 &image_result, mode == 2,
+						 first);
 		if (!relay_ret)
-			relay_ret = mesa_a9_match_result_locked(mesa,
-							  &image_result);
+			relay_ret = mode == 2 ?
+				mesa_a9_enroll_result_locked(mesa,
+							     &image_result) :
+				mesa_a9_match_result_locked(mesa,
+							    &image_result);
 		mesa->relay_result = relay_ret;
 		mesa->relay_complete = !relay_ret;
 		if (relay_ret)
@@ -2383,11 +2470,6 @@ pause:
 	if (!ret && pause_ret)
 		ret = pause_ret;
 done:
-	if (match_started) {
-		cancel_ret = mesa_a9_match_cancel_locked(mesa);
-		if (!ret && cancel_ret)
-			ret = cancel_ret;
-	}
 	if (frame)
 		memzero_explicit(frame, MESA_A9_FRAME_LEN);
 	if (zeros)
@@ -2513,7 +2595,7 @@ static ssize_t mesa_a9_capture_write(struct file *file,
 		return -EINVAL;
 
 	mutex_lock(&mesa->lock);
-	ret = mesa_a9_capture_once_locked(mesa, false);
+	ret = mesa_a9_capture_once_locked(mesa, 0, true);
 	mutex_unlock(&mesa->lock);
 	return ret ? ret : count;
 }
@@ -2533,10 +2615,140 @@ static ssize_t mesa_a9_match_write(struct file *file,
 		return -EINVAL;
 
 	mutex_lock(&mesa->lock);
-	ret = mesa_a9_capture_once_locked(mesa, true);
+	ret = mesa_a9_capture_once_locked(mesa, 1, true);
 	mutex_unlock(&mesa->lock);
 	return ret ? ret : count;
 }
+
+/*
+ * echo N > enroll: first enrolment for user 501, at most N touches (1..60).
+ * NoCatacomb 0x2d (ff ff ff ff) creates the empty user record and sets the
+ * config sepOS requires, EnrollMode 0x03 uses the auth-token form with a
+ * zero-length token (empty-passcode keybag), then one capture per touch until
+ * the 0x08 reply reports a stored identity.  Lift the finger between touches.
+ */
+static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
+{
+	static const u8 no_catacomb[4] = { 0xff, 0xff, 0xff, 0xff };
+	u8 record[MESA_A9_MATCH_MODE_LEN] = { };
+	size_t out_len = 0;
+	u32 status = 0;
+	unsigned int i;
+	int ret;
+
+	ret = mesa_a9_guard(mesa, true);
+	if (ret)
+		return ret;
+	if (!mesa->patch_loaded)
+		return -EHOSTDOWN;
+
+	mesa->enroll_attempted = true;
+	mesa->enroll_complete = false;
+	mesa->enroll_touches = 0;
+	mesa->enroll_failed_cmd = 0;
+	mesa->enroll_sep_status = 0;
+	mesa->enroll_step_status = 0;
+	mesa->enroll_progress = 0;
+	mesa->enroll_stored = 0;
+
+	ret = mesa_a9_drain_notifications_locked(mesa, true);
+	if (ret)
+		goto out;
+	if (!mesa->enroll_no_catacomb_sent) {
+		ret = mesa_a9_sbio_xfer(0x2d, no_catacomb, sizeof(no_catacomb),
+					NULL, 0, &out_len, &status);
+		if (ret) {
+			mesa->enroll_failed_cmd = 0x2d;
+			mesa->enroll_sep_status = status;
+			goto out;
+		}
+		mesa->enroll_no_catacomb_sent = true;
+	}
+	put_unaligned_le32(MESA_A9_USER_ID, record + 4);
+	put_unaligned_le32(1, record + 8);	/* auth-token form, length 0 */
+	out_len = 0;
+	status = 0;
+	ret = mesa_a9_sbio_xfer(0x03, record, sizeof(record), NULL, 0,
+				&out_len, &status);
+	if (ret) {
+		mesa->enroll_failed_cmd = 0x03;
+		mesa->enroll_sep_status = status;
+		goto out;
+	}
+
+	for (i = 0; i < touches && !mesa->enroll_complete; i++) {
+		ret = mesa_a9_capture_once_locked(mesa, 2, i == 0);
+		mesa->enroll_touches = i + 1;
+		dev_info(&mesa->spi->dev,
+			 "enroll: touch %u ret=%d eligible=%u image_error=%d step=%#x progress=%u stored=%u complete=%u failed_cmd=%#x relay_cmd=%#x sep_status=%#x\n",
+			 i + 1, ret, mesa->enroll_image_eligible,
+			 mesa->enroll_image_error, mesa->enroll_step_status,
+			 mesa->enroll_progress, mesa->enroll_stored,
+			 mesa->enroll_complete, mesa->enroll_failed_cmd,
+			 mesa->relay_failed_cmd, mesa->relay_sep_status);
+		if (ret)
+			break;
+		/* Time to lift the finger before the next capture is started. */
+		if (!mesa->enroll_complete)
+			msleep(900);
+	}
+out:
+	mesa->enroll_result = ret;
+	dev_info(&mesa->spi->dev,
+		 "enroll: done ret=%d touches=%u complete=%u failed_cmd=%#x sep_status=%#x\n",
+		 ret, mesa->enroll_touches, mesa->enroll_complete,
+		 mesa->enroll_failed_cmd, mesa->enroll_sep_status);
+	return ret;
+}
+
+static ssize_t mesa_a9_enroll_write(struct file *file,
+				    const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	unsigned int touches;
+	char cmd[16];
+	int ret;
+
+	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
+	if (ret)
+		return ret;
+	if (kstrtouint(strim(cmd), 10, &touches) || !touches || touches > 60)
+		return -EINVAL;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_enroll_locked(mesa, touches);
+	mutex_unlock(&mesa->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t mesa_a9_enroll_read(struct file *file, char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	char buf[320];
+	int len;
+
+	mutex_lock(&mesa->lock);
+	len = scnprintf(buf, sizeof(buf),
+			"enroll_attempted=%u enroll_result=%d enroll_touches=%u enroll_complete=%u enroll_stored=%u enroll_step_status=%#x enroll_progress=%u enroll_failed_cmd=%#x enroll_sep_status=%#x relay_failed_cmd=%#x relay_sep_status=%#x match_result_fetched=%u match_identity_found=%u\n",
+			mesa->enroll_attempted, mesa->enroll_result,
+			mesa->enroll_touches, mesa->enroll_complete,
+			mesa->enroll_stored, mesa->enroll_step_status,
+			mesa->enroll_progress, mesa->enroll_failed_cmd,
+			mesa->enroll_sep_status, mesa->relay_failed_cmd,
+			mesa->relay_sep_status, mesa->match_result_fetched,
+			mesa->match_identity_found);
+	mutex_unlock(&mesa->lock);
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations mesa_a9_enroll_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = mesa_a9_enroll_read,
+	.write = mesa_a9_enroll_write,
+};
 
 static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				  size_t count, loff_t *ppos)
@@ -2914,6 +3126,8 @@ static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
 			    &mesa_a9_patch_apply_fops);
 	debugfs_create_file("capture", 0200, mesa->dbg, mesa,
 			    &mesa_a9_capture_fops);
+	debugfs_create_file("enroll", 0600, mesa->dbg, mesa,
+			    &mesa_a9_enroll_fops);
 	debugfs_create_file("match", 0200, mesa->dbg, mesa,
 			    &mesa_a9_match_fops);
 }
