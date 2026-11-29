@@ -48,6 +48,9 @@
 #include <linux/printk.h>
 #include <linux/reboot.h>
 #include <linux/sched_clock.h>
+#include <linux/seqlock.h>
+#include <linux/spinlock.h>
+#include <linux/watchdog.h>
 
 #include <asm/delay.h>
 #include <linux/processor.h>
@@ -69,20 +72,53 @@ static inline u32 apple_pmccntr(void)
 
 /*
  * The mapping is kept for the lifetime of the system: this counter is the
- * clocksource.  NOTHING writes CUR_TIME any more -- the clockevent attempt that
- * used to zero it on every arm is gone -- so it is a pure free-running counter.
- * Do not poke 0x3F103020 from userspace unless you want to break wall time.
+ * clocksource. On the A6 the watchdog is also petted the way iBoot arms it,
+ * by zeroing CUR_TIME (see apple_wdt_pet); time then reads the folded
+ * counter, cur_base + CUR_TIME, which stays continuous across a pet. Do not
+ * poke 0x3F103020 from userspace unless you want to break wall time.
  */
 static void __iomem *wdt_base;
+static u32 cur_base;
+static DEFINE_RAW_SPINLOCK(cur_lock);
+static seqcount_raw_spinlock_t cur_seq = SEQCNT_RAW_SPINLOCK_ZERO(cur_seq, &cur_lock);
+
+static u32 notrace apple_wdt_now(void)
+{
+	unsigned int seq;
+	u32 now;
+
+	do {
+		seq = raw_read_seqcount_begin(&cur_seq);
+		now = cur_base + readl_relaxed(wdt_base + WDT_CUR_TIME);
+	} while (read_seqcount_retry(&cur_seq, seq));
+	return now;
+}
+
+/*
+ * Pet: fold the counter into cur_base and zero it. The few ticks between the
+ * read and the write are lost, so time never steps back, and CUR_TIME never
+ * nears the 32-bit wrap (178 s), where the bite comparator's behaviour is
+ * unknown. Caller holds cur_lock with interrupts off.
+ */
+static void apple_wdt_fold_locked(void)
+{
+	u32 cur;
+
+	write_seqcount_begin(&cur_seq);
+	cur = readl_relaxed(wdt_base + WDT_CUR_TIME);
+	writel_relaxed(0, wdt_base + WDT_CUR_TIME);
+	cur_base += cur;
+	write_seqcount_end(&cur_seq);
+}
 
 static u64 notrace apple_wdt_sched_read(void)
 {
-	return readl_relaxed(wdt_base + WDT_CUR_TIME);
+	return apple_wdt_now();
 }
 
 static u64 apple_wdt_cs_read(struct clocksource *cs)
 {
-	return readl_relaxed(wdt_base + WDT_CUR_TIME);
+	return apple_wdt_now();
 }
 
 static struct clocksource apple_wdt_cs = {
@@ -100,7 +136,7 @@ static struct clocksource apple_wdt_cs = {
 
 static unsigned long apple_wdt_delay_read(void)
 {
-	return readl_relaxed(wdt_base + WDT_CUR_TIME);
+	return apple_wdt_now();
 }
 
 /* udelay's timer too: one counter for every CPU.  PMCCNTR, which had this job,
@@ -292,3 +328,87 @@ static int __init apple_wdt_restart_init(void)
 	return 0;
 }
 device_initcall(apple_wdt_restart_init);
+
+/*
+ * The A6 watchdog as a watchdog device, so a hung Linux resets the phone into
+ * iOS by itself while jobs run as long as they need. m1n1 hands Linux an armed
+ * window (CTRL = ENABLE | RESET_EN); the core pings it until a userspace
+ * pinger (busybox watchdog) opens /dev/watchdog. A ping is a fold: CUR_TIME
+ * back to 0, BITE_TIME the timeout, as iBoot's wdt_enable() arms it. Stopping
+ * leaves the counter running (ENABLE) with the reset off.
+ */
+#define APPLE_WDT_MAX_SECONDS	170
+
+static int apple_wdt_ping(struct watchdog_device *wdd)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&cur_lock, flags);
+	writel_relaxed(wdd->timeout * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
+	apple_wdt_fold_locked();
+	raw_spin_unlock_irqrestore(&cur_lock, flags);
+	return 0;
+}
+
+static int apple_wdt_start(struct watchdog_device *wdd)
+{
+	apple_wdt_ping(wdd);
+	writel(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
+	(void)readl(wdt_base + WDT_CTRL);
+	return 0;
+}
+
+static int apple_wdt_stop(struct watchdog_device *wdd)
+{
+	writel(WDT_CTRL_ENABLE, wdt_base + WDT_CTRL);
+	(void)readl(wdt_base + WDT_CTRL);
+	return 0;
+}
+
+static int apple_wdt_set_timeout(struct watchdog_device *wdd, unsigned int timeout)
+{
+	wdd->timeout = timeout;
+	return apple_wdt_ping(wdd);
+}
+
+static const struct watchdog_ops apple_wdt_ops = {
+	.owner		= THIS_MODULE,
+	.start		= apple_wdt_start,
+	.stop		= apple_wdt_stop,
+	.ping		= apple_wdt_ping,
+	.set_timeout	= apple_wdt_set_timeout,
+};
+
+static const struct watchdog_info apple_wdt_info = {
+	.identity	= "Apple S5L8950X watchdog",
+	.options	= WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE,
+};
+
+static struct watchdog_device apple_wdt_dev = {
+	.info		= &apple_wdt_info,
+	.ops		= &apple_wdt_ops,
+	.min_timeout	= 5,
+	.max_timeout	= APPLE_WDT_MAX_SECONDS,
+	.timeout	= 60,
+};
+
+static int __init apple_wdt_device_init(void)
+{
+	int ret;
+
+	if (!wdt_base || !of_machine_is_compatible("apple,s5l8950x"))
+		return 0;
+	/*
+	 * Armed from here on, whatever the loader left: CTRL does not reliably
+	 * read back what m1n1 wrote, so "was it armed?" cannot be asked. The
+	 * core pings it until a userspace pinger opens /dev/watchdog; a hang
+	 * bites and the phone comes back in iOS. Not stopped on reboot: the
+	 * restart path brings the bite forward itself.
+	 */
+	apple_wdt_start(&apple_wdt_dev);
+	set_bit(WDOG_HW_RUNNING, &apple_wdt_dev.status);
+	ret = watchdog_register_device(&apple_wdt_dev);
+	pr_info("watchdog device: %d, armed, %u s\n", ret, apple_wdt_dev.timeout);
+	return 0;
+}
+device_initcall(apple_wdt_device_init);
