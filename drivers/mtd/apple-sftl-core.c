@@ -211,6 +211,9 @@ struct apple_sftl {
 	bool write_fenced;
 	u32 write_fence_start;
 	u32 write_fence_end;
+	/* Further allowed ranges (apple_sftl_set_write_fences), after the first. */
+	u32 write_fence_more[3][2];
+	u32 nr_write_fence_more;
 #if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 	bool test_writer;
 #endif
@@ -2173,6 +2176,7 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		sftl->write_fenced = true;
 		sftl->write_fence_start = 0;
 		sftl->write_fence_end = 0;
+		sftl->nr_write_fence_more = 0;
 	}
 	kvfree(journal.items);
 	kfree(heads);
@@ -3600,6 +3604,26 @@ static int sftl_append(struct apple_sftl *sftl, const u8 *page, u8 *oob, bool re
 	return ret;
 }
 
+static bool sftl_fence_range_allows(u32 start, u32 end, u32 logical_page, unsigned int count)
+{
+	return start < end && logical_page >= start && logical_page < end &&
+	       count <= end - logical_page;
+}
+
+static bool sftl_fence_allows(struct apple_sftl *sftl, u32 logical_page, unsigned int count)
+{
+	u32 i;
+
+	if (sftl_fence_range_allows(sftl->write_fence_start, sftl->write_fence_end,
+				    logical_page, count))
+		return true;
+	for (i = 0; i < sftl->nr_write_fence_more; i++)
+		if (sftl_fence_range_allows(sftl->write_fence_more[i][0],
+					    sftl->write_fence_more[i][1], logical_page, count))
+			return true;
+	return false;
+}
+
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count)
 {
@@ -3610,11 +3634,7 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
 	mutex_lock(&sftl->lock);
-	if (sftl->write_fenced &&
-	    (sftl->write_fence_start >= sftl->write_fence_end ||
-	     logical_page < sftl->write_fence_start ||
-	     logical_page >= sftl->write_fence_end ||
-	     count > sftl->write_fence_end - logical_page)) {
+	if (sftl->write_fenced && !sftl_fence_allows(sftl, logical_page, count)) {
 		ret = -EPERM;
 		goto out;
 	}
@@ -3670,6 +3690,7 @@ void apple_sftl_set_write_fence(struct apple_sftl *sftl, u32 start, u32 end)
 	sftl->write_fenced = true;
 	sftl->write_fence_start = start;
 	sftl->write_fence_end = end;
+	sftl->nr_write_fence_more = 0;
 	mutex_unlock(&sftl->lock);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_set_write_fence);
@@ -3931,14 +3952,43 @@ int apple_sftl_set_reuse_dirty(struct apple_sftl *sftl, bool enable)
 }
 EXPORT_SYMBOL_GPL(apple_sftl_set_reuse_dirty);
 
-void apple_sftl_get_write_fence(struct apple_sftl *sftl, u32 *start, u32 *end)
+/* Up to four allowed ranges; a request must lie inside one of them. */
+int apple_sftl_set_write_fences(struct apple_sftl *sftl, const u32 (*ranges)[2], u32 nr)
 {
+	u32 i;
+
+	if (!sftl || nr > 4)
+		return -EINVAL;
 	mutex_lock(&sftl->lock);
-	*start = sftl->write_fence_start;
-	*end = sftl->write_fence_end;
+	sftl->write_fenced = true;
+	sftl->write_fence_start = nr ? ranges[0][0] : 0;
+	sftl->write_fence_end = nr ? ranges[0][1] : 0;
+	sftl->nr_write_fence_more = nr ? nr - 1 : 0;
+	for (i = 1; i < nr; i++) {
+		sftl->write_fence_more[i - 1][0] = ranges[i][0];
+		sftl->write_fence_more[i - 1][1] = ranges[i][1];
+	}
 	mutex_unlock(&sftl->lock);
+	return 0;
 }
-EXPORT_SYMBOL_GPL(apple_sftl_get_write_fence);
+EXPORT_SYMBOL_GPL(apple_sftl_set_write_fences);
+
+u32 apple_sftl_get_write_fences(struct apple_sftl *sftl, u32 (*ranges)[2])
+{
+	u32 i, nr;
+
+	mutex_lock(&sftl->lock);
+	ranges[0][0] = sftl->write_fence_start;
+	ranges[0][1] = sftl->write_fence_end;
+	for (i = 0; i < sftl->nr_write_fence_more; i++) {
+		ranges[i + 1][0] = sftl->write_fence_more[i][0];
+		ranges[i + 1][1] = sftl->write_fence_more[i][1];
+	}
+	nr = 1 + sftl->nr_write_fence_more;
+	mutex_unlock(&sftl->lock);
+	return nr;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_get_write_fences);
 
 /* The block the next dirty-free claim would erase, without touching media. */
 int apple_sftl_reuse_plan(struct apple_sftl *sftl, u32 *block, u16 *lanes, u16 *wear)

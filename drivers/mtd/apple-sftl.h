@@ -72,6 +72,8 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_set_write_fence(struct apple_sftl *sftl, u32 start, u32 end);
+int apple_sftl_set_write_fences(struct apple_sftl *sftl, const u32 (*ranges)[2], u32 nr);
+u32 apple_sftl_get_write_fences(struct apple_sftl *sftl, u32 (*ranges)[2]);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
 
 struct apple_sftl_inspect {
@@ -129,7 +131,6 @@ int apple_sftl_reuse_plan(struct apple_sftl *sftl, u32 *block, u16 *lanes, u16 *
 void apple_sftl_append_state(struct apple_sftl *sftl, u32 *block, u32 *position,
 			     u32 *reused);
 int apple_sftl_block_crc(struct apple_sftl *sftl, u32 block, u32 *crc);
-void apple_sftl_get_write_fence(struct apple_sftl *sftl, u32 *start, u32 *end);
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
