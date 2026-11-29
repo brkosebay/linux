@@ -111,6 +111,47 @@ static struct delay_timer apple_wdt_delay = {
 	.freq			= APPLE_WDT_REF_HZ,
 };
 
+/*
+ * Map the watchdog's 24 MHz counter (once). The A5 does this from the CPU
+ * calibration; the A6 has no cycle counter to calibrate, so its clocksource
+ * init maps it here directly.
+ */
+static bool __init apple_wdt_map(void)
+{
+	struct device_node *np;
+
+	if (wdt_base)
+		return true;
+	np = of_find_compatible_node(NULL, NULL, "apple,s5l8940x-wdt-timer");
+	if (!np) {
+		pr_err("no wdt node\n");
+		return false;
+	}
+
+	wdt_base = of_iomap(np, 0);
+	of_node_put(np);
+	if (!wdt_base) {
+		pr_err("cannot map wdt counter\n");
+		return false;
+	}
+
+	/*
+	 * On S5L8950X (A6), WDT_CUR_TIME only ticks while WDT_CTRL_ENABLE (bit 3)
+	 * is set. If the bootloader left CTRL=0 (no watchdog armed), enable the
+	 * counter without RESET_EN so calibration and the clocksource tick; if
+	 * a boot watchdog is already armed (0xc), leave it intact.
+	 */
+	if (of_machine_is_compatible("apple,s5l8950x")) {
+		u32 ctrl = readl_relaxed(wdt_base + WDT_CTRL);
+
+		if (!(ctrl & WDT_CTRL_ENABLE)) {
+			writel(ctrl | WDT_CTRL_ENABLE, wdt_base + WDT_CTRL);
+			(void)readl(wdt_base + WDT_CTRL);
+		}
+	}
+	return true;
+}
+
 /**
  * apple_s5l_wdt_clocksource_init - wall time that survives idle
  *
@@ -120,7 +161,7 @@ static struct delay_timer apple_wdt_delay = {
  */
 void __init apple_s5l_wdt_clocksource_init(void)
 {
-	if (!wdt_base) {
+	if (!apple_wdt_map()) {
 		pr_err("CS: counter not mapped, wall time stays on PMCCNTR (wrong in idle)\n");
 		return;
 	}
@@ -139,37 +180,11 @@ void __init apple_s5l_wdt_clocksource_init(void)
  */
 unsigned long __init apple_s5l_calibrate_cpu_hz(void)
 {
-	struct device_node *np;
 	u32 w0, w1, c0, c1, wd, cd;
 	u64 hz;
 
-	np = of_find_compatible_node(NULL, NULL, "apple,s5l8940x-wdt-timer");
-	if (!np) {
-		pr_err("CALIB: no wdt node; CPU rate stays a guess\n");
+	if (!apple_wdt_map())
 		return 0;
-	}
-
-	wdt_base = of_iomap(np, 0);
-	of_node_put(np);
-	if (!wdt_base) {
-		pr_err("CALIB: cannot map wdt counter\n");
-		return 0;
-	}
-
-	/*
-	 * On S5L8950X (A6), WDT_CUR_TIME only ticks while WDT_CTRL_ENABLE (bit 3)
-	 * is set. If the bootloader left CTRL=0 (no watchdog armed), enable the
-	 * counter without RESET_EN so calibration and the clocksource tick; if
-	 * a boot watchdog is already armed (0xc), leave it intact.
-	 */
-	if (of_machine_is_compatible("apple,s5l8950x")) {
-		u32 ctrl = readl_relaxed(wdt_base + WDT_CTRL);
-
-		if (!(ctrl & WDT_CTRL_ENABLE)) {
-			writel(ctrl | WDT_CTRL_ENABLE, wdt_base + WDT_CTRL);
-			(void)readl(wdt_base + WDT_CTRL);
-		}
-	}
 
 	/* ~50 ms of reference ticks is plenty and costs nothing at boot. */
 	w0 = readl_relaxed(wdt_base + WDT_CUR_TIME);
