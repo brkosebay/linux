@@ -83,6 +83,13 @@ struct sftl_geometry {
 	bool unmeasured;	/* VFL constants guessed: log the bootstrap search */
 	bool equal_sequences;	/* replay a record that repeats the previous sequence */
 	bool lwvm_pieces;	/* serve scattered LwVM partitions as disks */
+	/*
+	 * A torn page iOS left in an open block stays where it is: 12H321's
+	 * replay (s_cxt_replay_streams, 0x80dcf8c8) keeps the records before
+	 * it, types the block 6 (never appended to) and moves nothing; the
+	 * block is reclaimed once it holds no valid page (0x80dd65e4).
+	 */
+	bool torn_in_place;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -135,6 +142,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.writer = IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST),
 	.summary_sequences = true,
 	.unmeasured = true, .lwvm_pieces = true, .equal_sequences = true,
+	.torn_in_place = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -2289,11 +2297,14 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 			__set_bit(block, sftl->used);
 	__set_bit(0, sftl->used);
 	sftl_mark_mapped(sftl, sftl->used);
-	/* Move live data out of torn blocks before the first new write. */
+	/* Move live data out of torn blocks before the first new write, or,
+	 * where the native FTL leaves them in place, never write to them.
+	 */
 	for_each_set_bit(block, sftl->torn, sftl->geo->blocks) {
 		__set_bit(block, sftl->used);
 		__set_bit(block, sftl->abandoned);
-		sftl->evacuate = true;
+		if (!sftl->geo->torn_in_place)
+			sftl->evacuate = true;
 	}
 	sftl->writer_prepared = true;
 	return 0;
@@ -3817,7 +3828,8 @@ int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 		ret = -EIO;
 		goto unlock;
 	}
-	if (!sftl->native_context || sftl->geo->context_names != 1 || sftl->nr_torn ||
+	if (!sftl->native_context || sftl->geo->context_names != 1 ||
+	    (sftl->nr_torn && !sftl->geo->torn_in_place) ||
 	    sftl->evacuate || sftl->append_block != U32_MAX ||
 	    sftl->journal_sequence != sftl->sequence || !sftl->context.count ||
 	    !apple_sftl_layout_for_subblocks(sftl->geo->subblocks, &layout)) {
@@ -4209,6 +4221,7 @@ int apple_sftl_inspect(struct apple_sftl *sftl, size_t max_bytes,
 	info->lpages = sftl->geo->lpages;
 	info->nr_equal = sftl->nr_equal;
 	info->nr_torn = sftl->nr_torn;
+	info->torn_in_place = sftl->geo->torn_in_place;
 	info->append_block = sftl->append_block;
 	info->append_position = sftl->append_position;
 	info->checkpoint_start = sftl->checkpoint_start;

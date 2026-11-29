@@ -86,6 +86,7 @@ struct apple_sftl_inspect {
 	u32 append_block, append_position;
 	u64 checkpoint_start;
 	bool vfl_degraded, context_degraded, native_context;
+	bool torn_in_place;	/* torn blocks are left as they are, never evacuated */
 	u16 block_lanes[2088];
 	u8 roles[2086];
 	u8 block_flags[2086];

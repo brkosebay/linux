@@ -503,7 +503,7 @@ static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk 
 	header = kmalloc(APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
 	if (!insp || !lw || !header)
 		goto out;
-	if (apple_sftl_inspect(sftl->ftl, 0, insp, NULL) || insp->nr_torn ||
+	if (apple_sftl_inspect(sftl->ftl, 0, insp, NULL) || (insp->nr_torn && !insp->torn_in_place) ||
 	    insp->vfl_degraded || insp->context_degraded) {
 		dev_warn(&pdev->dev, "N42 fs-test: torn or degraded media, read-only\n");
 		goto out;

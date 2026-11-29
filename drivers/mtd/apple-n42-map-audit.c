@@ -2803,8 +2803,8 @@ static int n42_lwvm_create_op(struct apple_sftl *ftl, void *priv)
 	n42_wt_log(w, "before: ckpt=%llu seq=%llu jseq=%llu torn=%u vfl_deg=%d ctx_deg=%d ro=%d\n",
 		   info.checkpoint_sequence, info.sequence, info.journal_sequence,
 		   insp->nr_torn, insp->vfl_degraded, insp->context_degraded, info.read_only);
-	if (info.read_only || insp->nr_torn || insp->vfl_degraded || insp->context_degraded ||
-	    info.sequence != info.journal_sequence) {
+	if (info.read_only || (insp->nr_torn && !insp->torn_in_place) || insp->vfl_degraded ||
+	    insp->context_degraded || info.sequence != info.journal_sequence) {
 		n42_wt_log(w, "RESULT: REFUSED (writer not clean)\n");
 		ret = -EROFS;
 		goto free;
