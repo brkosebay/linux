@@ -1058,6 +1058,8 @@ struct sep_a9 {
 	bool xart_pending;		/* exactly one copied request, under lock */
 	bool xart_stopped;		/* terminal protocol fault, under lock */
 	bool xart_ran;			/* one-shot gate, writer holds cfg_lock + lock */
+	/* Never set: the responder is a boot-lifetime service next to SBIO and sks. */
+	bool xart_exclusive;
 	u8 xart_ep;			/* under lock */
 	u8 xart_phase;			/* enum sep_xart_phase, under lock */
 	u8 xart_flow_ns;		/* namespace selected by first GET */
@@ -2637,7 +2639,7 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 	*sep_status = 0;
 	if (!sep)
 		return -ENODEV;
-	if (READ_ONCE(sep->xart_ran))
+	if (READ_ONCE(sep->xart_exclusive))
 		return -EBUSY;
 
 	/*
@@ -2646,7 +2648,7 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 	 * complete multi-chunk transaction exactly like debugfs xfer does.
 	 */
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -2678,11 +2680,11 @@ int apple_sep_a9_sbio_next_notification(
 	memset(notification, 0, sizeof(*notification));
 	if (!sep)
 		return -ENODEV;
-	if (READ_ONCE(sep->xart_ran))
+	if (READ_ONCE(sep->xart_exclusive))
 		return -EBUSY;
 
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -2712,7 +2714,7 @@ EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_next_notification);
 /* One-way per-boot gate: safe to sample before any contended debugfs lock. */
 static bool sep_xart_blocks_unrelated_io(const struct sep_a9 *sep)
 {
-	return READ_ONCE(sep->xart_ran);
+	return READ_ONCE(sep->xart_exclusive);
 }
 
 static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
@@ -2799,7 +2801,7 @@ static ssize_t sep_dbg_log_read(struct file *file, char __user *ubuf,
 		return -ENOMEM;
 
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->lock);
 		kvfree(buf);
 		return -EBUSY;
@@ -2892,7 +2894,7 @@ static ssize_t sep_dbg_endpoints_read(struct file *file, char __user *ubuf,
 	len += scnprintf(buf + len, size - len,
 			 "# id   name  src     in_pages out_pages state\n");
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->lock);
 		kvfree(buf);
 		return -EBUSY;
@@ -2995,7 +2997,7 @@ static ssize_t sep_dbg_advertise_write(struct file *file,
 	sep_ool_word(ool, &a, &b, &c, &d);
 
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->lock);
 		return -EBUSY;
 	}
@@ -3069,7 +3071,7 @@ static ssize_t sep_dbg_send_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		ret = -EBUSY;
 	} else if (!sep->running) {
 		ret = -ENXIO;
@@ -3121,7 +3123,7 @@ static ssize_t sep_dbg_ool_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran)
+	if (sep->xart_exclusive)
 		ret = -EBUSY;
 	else
 		ret = sep->running ? sep_ep_alloc(sep, ep, send_len, recv_len) : -ENXIO;
@@ -3316,7 +3318,7 @@ static ssize_t sep_dbg_arts_manifest_write(struct file *file,
 		return 0;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -3467,7 +3469,7 @@ static ssize_t sep_dbg_arts_start_write(struct file *file,
 	if (kstrtouint(strim(buf), 0, &on) || on != 1)
 		return -EINVAL;
 	mutex_lock(&sep->cfg_lock);
-	ret = sep->xart_ran ? -EBUSY : sep_arts_manifest_start(sep);
+	ret = sep->xart_exclusive ? -EBUSY : sep_arts_manifest_start(sep);
 	mutex_unlock(&sep->cfg_lock);
 	return ret ? ret : count;
 }
@@ -3483,7 +3485,7 @@ static ssize_t sep_dbg_arts_start_read(struct file *file, char __user *ubuf,
 		return -EBUSY;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->cfg_lock);
 		return -EBUSY;
 	}
@@ -3661,7 +3663,7 @@ static ssize_t sep_dbg_fifo_read(struct file *file, char __user *ubuf,
 		return -ENOMEM;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->cfg_lock);
 		kfree(buf);
 		return -EBUSY;
@@ -4043,7 +4045,7 @@ static ssize_t sep_dbg_start_write(struct file *file, const char __user *ubuf,
 		return -EBUSY;
 
 	mutex_lock(&sep->cfg_lock);
-	if (on && sep->xart_ran) {
+	if (on && sep->xart_exclusive) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -4057,7 +4059,7 @@ static ssize_t sep_dbg_start_write(struct file *file, const char __user *ubuf,
 		mutex_lock(&sep->lock);
 		if (sep->xart_enabled)
 			sep_xart_stop_locked(sep);
-		else if (sep->xart_ran) {
+		else if (sep->xart_exclusive) {
 			sep_xart_wipe_private_locked(sep);
 			sep_xart_scrub_log_locked(sep);
 			if (!sep->xart_cleanup_confirmed &&
@@ -4267,7 +4269,7 @@ static ssize_t sep_dbg_wake_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);
-	ret = sep->xart_ran ? -EBUSY : sep_wake_test(sep);
+	ret = sep->xart_exclusive ? -EBUSY : sep_wake_test(sep);
 	mutex_unlock(&sep->cfg_lock);
 	return ret ? ret : count;
 }
@@ -4289,7 +4291,7 @@ static ssize_t sep_dbg_wake_read(struct file *file, char __user *ubuf,
 		return -ENOMEM;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->cfg_lock);
 		kfree(buf);
 		return -EBUSY;
@@ -4388,7 +4390,7 @@ static ssize_t sep_dbg_xfer_write(struct file *file, const char __user *ubuf,
 	}
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -4466,7 +4468,7 @@ static ssize_t sep_dbg_xfer_read(struct file *file, char __user *ubuf,
 		return -ENOMEM;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->cfg_lock);
 		kvfree(buf);
 		return -EBUSY;
@@ -4542,7 +4544,7 @@ static ssize_t sep_dbg_sbio_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);		/* with sep->lock: see lock order */
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->cfg_lock);
 		return -EBUSY;
 	}
@@ -4593,7 +4595,7 @@ static ssize_t sep_dbg_notify_read(struct file *file, char __user *ubuf,
 		return -ENOMEM;
 
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran) {
+	if (sep->xart_exclusive) {
 		mutex_unlock(&sep->lock);
 		kvfree(buf);
 		return -EBUSY;
@@ -4754,7 +4756,7 @@ static void sep_remove(struct platform_device *pdev)
 	else {
 		sep_xart_wipe_private_locked(sep);
 		sep_xart_scrub_log_locked(sep);
-		if (sep->xart_ran && !sep->xart_cleanup_confirmed &&
+		if (sep->xart_exclusive && !sep->xart_cleanup_confirmed &&
 		    (readl(sep->mbox + SEP_MBOX_SND_STS) & SEP_MBOX_STS_EMPTY)) {
 			sep_xart_wipe_all_locked(sep);
 			sep->xart_cleanup_confirmed = true;
