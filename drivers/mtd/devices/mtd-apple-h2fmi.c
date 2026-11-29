@@ -70,9 +70,12 @@ struct h2fmi_soc {
 /* A5 (P105): the measured platform, writes and SDR recovery as before. */
 static const struct h2fmi_soc h2fmi_s5l8940x = { };
 
-/* A6 (iPhone 5, N42): read-only bring-up. */
+/*
+ * A6 (iPhone 5, N42): read-only everywhere except under the fenced Step-1
+ * debugfs write-test Kconfig (program-only, no erase, no raw MTD writes).
+ */
 static const struct h2fmi_soc h2fmi_s5l8950x = {
-	.read_only = true,
+	.read_only = !IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST),
 	.reset_needs_param = true,
 	.clean_by_status = true,
 };
@@ -214,8 +217,10 @@ struct h2fmi {
 	bool reset_needed;	/* a transaction failed; reset before the next */
 	unsigned int resets;
 	bool read_only;		/* no program/erase command ever reaches a package */
+	bool no_erase;		/* program-only test mode: erase (6A D7) is refused */
+	bool raw_mtd_ro;	/* keep raw /dev/mtd* read-only even when SFTL can program */
 	bool sdr_allowed;	/* the packages may be reset to SDR */
-	bool clean_by_status;	/* a 49 page is erased whatever its data phase held */
+	bool clean_by_status;	/* a 49 page is erased within bounded disturb */
 	unsigned int clean_logged;
 };
 
@@ -254,6 +259,10 @@ static int h2fmi_cmd_write(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u8 op2
 	 */
 	if (fmi->read_only && (op == 0x8a || op == 0x17 || op == 0x79 || op == 0x6a)) {
 		dev_err(fmi->dev, "read-only: refusing NAND opcodes %02x %02x\n", op, op2);
+		return -EROFS;
+	}
+	if (fmi->no_erase && op == 0x6a) {
+		dev_err(fmi->dev, "no-erase mode: refusing NAND erase opcode %02x %02x\n", op, op2);
 		return -EROFS;
 	}
 	if (!fmi->sdr_allowed && (op == 0xff || op == 0xef || op == 0xe7)) {
@@ -1377,7 +1386,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	u8 status;
 	int ret;
 
-	if (fmi->read_only)
+	if (fmi->read_only || fmi->no_erase)
 		return -EROFS;
 	if (bus >= H2FMI_BUSES)
 		return -EINVAL;
@@ -1438,11 +1447,11 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	 * Erase follows the discovered geometry. SFTL verifies every erased
 	 * block blank in both views and checks its accounting before reuse.
 	 */
-	if (h2fmi_erase_geometry_valid(g))
+	if (!fmi->no_erase && h2fmi_erase_geometry_valid(g))
 		fmi->ppn_ops.erase_block = h2fmi_ppn_erase;
 	else
 		dev_info(fmi->dev,
-			 "PPN geometry %u CAUs x %u blocks x %u pages has no valid erase extent; reclamation stays off\n",
+			 "PPN geometry %u CAUs x %u blocks x %u pages: erase disabled; reclamation stays off\n",
 			 g->caus, g->blocks, g->pages);
 publish:
 	fmi->sftl = platform_device_register_data(fmi->dev, "apple-sftl",
@@ -1610,7 +1619,8 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 	/* Page metadata is MTD OOB.  Pages are programmed whole, data and OOB
 	 * together; there is no erase.  A read-only instance has no write
 	 * method at all, so the MTD core answers every write with an error. */
-	mtd->flags = fmi->read_only ? MTD_NO_ERASE : MTD_WRITEABLE | MTD_NO_ERASE;
+	mtd->flags = (fmi->read_only || fmi->raw_mtd_ro) ?
+		     MTD_NO_ERASE : MTD_WRITEABLE | MTD_NO_ERASE;
 	mtd->erasesize = g->pages * H2FMI_PAGE_DATA;
 	mtd->size = (u64)g->blocks * mtd->erasesize;
 	mtd->writesize = H2FMI_PAGE_DATA;
@@ -1628,7 +1638,7 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 
 	/* _read_oob only: add_mtd_device() rejects a driver that has both. */
 	mtd->_read_oob = h2fmi_mtd_read_oob;
-	if (!fmi->read_only)
+	if (!fmi->read_only && !fmi->raw_mtd_ro)
 		mtd->_write_oob = h2fmi_mtd_write_oob;
 	mtd->_block_isbad = h2fmi_mtd_block_isbad;
 
@@ -1686,8 +1696,9 @@ static int h2fmi_probe(struct platform_device *pdev)
 	/* Both guards hold from the first command on. */
 	fmi->read_only = soc->read_only;
 	fmi->sdr_allowed = !soc->reset_needs_param || sdr_reset;
-	/* Only a driver that can never program may take the status alone. */
-	fmi->clean_by_status = soc->clean_by_status && fmi->read_only;
+	/* Bounded 0x49 disturb tolerance on SanDisk N42 (read-only or Step-1 test). */
+	fmi->clean_by_status = soc->clean_by_status &&
+			       (fmi->read_only || IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST));
 	apple_ppn_access_init(&fmi->access);
 
 	ret = h2fmi_clocks(fmi);
@@ -1749,6 +1760,16 @@ static int h2fmi_probe(struct platform_device *pdev)
 	}
 	if (!h2fmi_geometry_writable(&fmi->bus[0].geometry))
 		fmi->read_only = true;
+	/*
+	 * Step-1 N42 write test: program-only through SFTL debugfs; keep erase
+	 * commands and raw /dev/mtd* writes physically disabled.
+	 */
+	if (IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) &&
+	    fmi->bus[0].geometry.caus == 2 &&
+	    fmi->bus[0].geometry.blocks == H2FMI_N42_BLOCKS) {
+		fmi->no_erase = true;
+		fmi->raw_mtd_ro = true;
+	}
 	fmi->ndies = H2FMI_BUSES * fmi->bus[0].geometry.caus;
 	fmi->mtd = devm_kcalloc(&pdev->dev, fmi->ndies, sizeof(*fmi->mtd), GFP_KERNEL);
 	fmi->die = devm_kcalloc(&pdev->dev, fmi->ndies, sizeof(*fmi->die), GFP_KERNEL);

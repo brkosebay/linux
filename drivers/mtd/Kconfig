@@ -241,6 +241,20 @@ config MTD_APPLE_SFTL_N42_CAPTURE
 	  /sys/kernel/debug/n42_sftl/* using only the read_page provider
 	  callback; no program or erase operations are reachable.
 
+config MTD_APPLE_SFTL_N42_WRITE_TEST
+	bool "Fenced iPhone 5 (N42) single-chunk debugfs SFTL write test"
+	depends on MTD_APPLE_SFTL && MTD_APPLE_SFTL_N42_CAPTURE && DEBUG_FS
+	default n
+	help
+	  Enable the Phase-3 Step-1 fenced debugfs write test for the iPhone 5
+	  (N42, S5L8950X) 16 GB 12H321 PPN NAND. Permits PPN page programming
+	  (no block erase, no raw MTD writes, no block-device write path on
+	  applesftl0) exclusively via /sys/kernel/debug/n42_sftl/write_test
+	  inside a hard LBA fence that defaults to empty (-EPERM) and is
+	  capped to the single free LwVM chunk 950 (LBAs 3891200..3895295).
+
+	  Leave disabled in all normal builds.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL

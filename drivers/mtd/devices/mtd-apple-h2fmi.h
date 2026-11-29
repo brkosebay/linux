@@ -93,13 +93,16 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 
 /*
  * Program and erase are offered only on the two P105 profiles they were
- * measured on. Any other accepted profile is read-only whatever the
- * platform compatible says.
+ * measured on, plus N42 (1056 blocks) strictly when the fenced Step-1
+ * write-test Kconfig is enabled (program only; erase stays disabled).
+ * Any other accepted profile is read-only whatever the compatible says.
  */
 static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
 {
 	return (g->caus == 2 && g->blocks == 1064) ||
-	       (g->caus == 8 && g->blocks == 2088);
+	       (g->caus == 8 && g->blocks == 2088) ||
+	       (IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) &&
+		g->caus == 2 && g->blocks == 1056);
 }
 
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,

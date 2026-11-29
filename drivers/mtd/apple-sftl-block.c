@@ -448,9 +448,19 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	/* Appending continues the journal; it must end where the map does. */
 	sftl->writable = provider->ops->program_page && !info.read_only &&
 			 info.sequence == info.journal_sequence;
+	/*
+	 * Step-1 N42 write test uses debugfs only: keep the block device
+	 * strictly read-only so no filesystem or raw block write can reach FTL.
+	 */
+	if (IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) && info.unmeasured) {
+		sftl->writable = false;
+		dev_info(&pdev->dev,
+			 "N42 write-test mode: block device kept read-only (debugfs write_test only)\n");
+	}
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
-	else if (provider->ops->program_page && !sftl->writable)
+	else if (provider->ops->program_page && !sftl->writable &&
+		 !(IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) && info.unmeasured))
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
 	if (sftl->writable)
 		limits.features |= BLK_FEAT_FUA;
@@ -527,6 +537,38 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	kfree(sftl->buffer);
 	kfree(sftl);
 }
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST)
+/*
+ * Serialize a Step-1 debugfs write/verify operation against the bound
+ * apple-sftl block instance so there is a single live FTL map owner.
+ * Caller holds device_lock(sftl_dev).
+ */
+int apple_sftl_block_exec(struct device *sftl_dev, apple_sftl_block_op_t fn, void *ctx)
+{
+	struct sftl_disk *sftl;
+	unsigned int noio_flags;
+	int ret;
+
+	if (!sftl_dev || !fn || !device_is_registered(sftl_dev) ||
+	    !device_is_bound(sftl_dev) ||
+	    strcmp(dev_driver_string(sftl_dev), SFTL_BLOCK_NAME))
+		return -ENODEV;
+	sftl = dev_get_drvdata(sftl_dev);
+	if (!sftl)
+		return -ENODEV;
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	if (sftl->dead || !sftl->ftl)
+		ret = -ENODEV;
+	else
+		ret = fn(sftl->ftl, ctx);
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_block_exec);
+#endif
 
 static struct platform_driver sftl_driver = {
 	.probe = sftl_disk_probe,

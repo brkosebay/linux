@@ -71,6 +71,7 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_flush(struct apple_sftl *sftl);
+void apple_sftl_set_write_fence(struct apple_sftl *sftl, u32 start, u32 end);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
 
 struct apple_sftl_inspect {
@@ -80,6 +81,7 @@ struct apple_sftl_inspect {
 	u16 vfl_pages, vfl_first, map_batch;
 	u32 stride, disk_pages, lpages;
 	u32 nr_equal, nr_torn;
+	u32 append_block, append_position;
 	u64 checkpoint_start;
 	bool vfl_degraded, context_degraded, native_context;
 	u16 block_lanes[2088];
@@ -93,6 +95,12 @@ struct apple_sftl_inspect {
 int apple_sftl_inspect(struct apple_sftl *sftl, size_t max_bytes,
 		       struct apple_sftl_inspect *info,
 		       struct apple_sftl_snapshot **snapshot_out);
+
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST)
+struct device;
+typedef int (*apple_sftl_block_op_t)(struct apple_sftl *ftl, void *ctx);
+int apple_sftl_block_exec(struct device *sftl_dev, apple_sftl_block_op_t fn, void *ctx);
+#endif
 
 #if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 void apple_sftl_test_enable_writer(struct apple_sftl *sftl);

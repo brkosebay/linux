@@ -130,7 +130,9 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.map_batch = APPLE_SFTL_16GB_MAP_BATCH,
 	.opaque_records = APPLE_SFTL_16GB_ACCOUNT_RECORDS,
 	.context_names = 1, .footer_max = 16,
-	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
+	.disk_pages = 3906250, .lpages = 3906266,
+	.writer = IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST),
+	.summary_sequences = true,
 	.unmeasured = true, .lwvm_pieces = true, .equal_sequences = true,
 };
 
@@ -205,6 +207,9 @@ struct apple_sftl {
 	struct mutex lock; /* serializes reads and the shared page buffer */
 	bool failed;
 	u32 nr_equal;	/* journal records that repeated the previous sequence */
+	bool write_fenced;
+	u32 write_fence_start;
+	u32 write_fence_end;
 #if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 	bool test_writer;
 #endif
@@ -2144,6 +2149,17 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	}
 	sftl_trace(sftl, "step 4 journal ok: sequence %llu, journal sequence %llu, %u runs, %u repeated sequences",
 		   sftl->sequence, sftl->journal_sequence, sftl->nr_runs, sftl->nr_equal);
+	/*
+	 * Under the N42 Step-1 write-test Kconfig, arm a default-empty LBA
+	 * fence so every logical write returns -EPERM until the debugfs test
+	 * explicitly arms its single free LwVM chunk range.
+	 */
+	if (IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST) &&
+	    sftl->geo == &sftl_16gb_n42) {
+		sftl->write_fenced = true;
+		sftl->write_fence_start = 0;
+		sftl->write_fence_end = 0;
+	}
 	kvfree(journal.items);
 	kfree(heads);
 	*out = sftl;
@@ -3460,6 +3476,14 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
 	mutex_lock(&sftl->lock);
+	if (sftl->write_fenced &&
+	    (sftl->write_fence_start >= sftl->write_fence_end ||
+	     logical_page < sftl->write_fence_start ||
+	     logical_page >= sftl->write_fence_end ||
+	     count > sftl->write_fence_end - logical_page)) {
+		ret = -EPERM;
+		goto out;
+	}
 	if (sftl->failed) {
 		ret = -EIO;
 		goto out;
@@ -3497,6 +3521,24 @@ int apple_sftl_flush(struct apple_sftl *sftl)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_flush);
+
+/*
+ * Restrict logical writes on this SFTL instance strictly to [start, end).
+ * Passing start >= end (e.g. 0, 0) sets an empty fence that refuses every
+ * write with -EPERM. Once fenced, the fence stays active for the lifetime
+ * of the instance.
+ */
+void apple_sftl_set_write_fence(struct apple_sftl *sftl, u32 start, u32 end)
+{
+	if (!sftl)
+		return;
+	mutex_lock(&sftl->lock);
+	sftl->write_fenced = true;
+	sftl->write_fence_start = start;
+	sftl->write_fence_end = end;
+	mutex_unlock(&sftl->lock);
+}
+EXPORT_SYMBOL_GPL(apple_sftl_set_write_fence);
 
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 {
@@ -3647,6 +3689,8 @@ int apple_sftl_inspect(struct apple_sftl *sftl, size_t max_bytes,
 	info->lpages = sftl->geo->lpages;
 	info->nr_equal = sftl->nr_equal;
 	info->nr_torn = sftl->nr_torn;
+	info->append_block = sftl->append_block;
+	info->append_position = sftl->append_position;
 	info->checkpoint_start = sftl->checkpoint_start;
 	info->vfl_degraded = sftl->vfl_degraded;
 	info->context_degraded = sftl->context_degraded;
