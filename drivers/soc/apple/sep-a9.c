@@ -1068,6 +1068,15 @@ struct sep_a9 {
 	u64 xart_request;		/* metadata only; never printed */
 	u8 *xart_request_data;		/* SEP_XART_MAX_PAYLOAD bytes, devm */
 	u8 *xart_record[SEP_XART_NS_COUNT]; /* volatile USER and SEP stores */
+	/* Volatile UUID-keyed lockers (AppleSEPXART ops 5/6/7), under lock. */
+	struct {
+		bool used;
+		u8 ns;
+		u8 uuid[16];
+		u16 len;
+		u8 *data;
+	} xart_locker[16];
+	u32 xart_locker_ops;
 	size_t xart_record_len[SEP_XART_NS_COUNT];
 	bool xart_record_valid[SEP_XART_NS_COUNT];
 	u32 xart_ok;
@@ -1712,9 +1721,20 @@ static bool sep_xart_rx(struct sep_a9 *sep, u64 msg)
 	if (request.op == SEP_XART_OP_GET_LOCKER ||
 	    request.op == SEP_XART_OP_SAVE_LOCKER ||
 	    request.op == SEP_XART_OP_DEL_LOCKER) {
-		sep_xart_stop_locked(sep);
-		dev_warn(sep->dev, "xart-ram: locker operation is unsupported; terminal safe-stop\n");
-		goto out;
+		/* The UUID (and, for a save, the data after it) is in the SEP->AP buffer. */
+		e = &sep->eps[sep->xart_ep];
+		if (request.len < 16 || request.len > SEP_XART_MAX_PAYLOAD ||
+		    (request.op == SEP_XART_OP_GET_LOCKER && request.len != 16) ||
+		    !e->recv || request.len > e->recv_len) {
+			sep_xart_stop_locked(sep);
+			dev_warn(sep->dev, "xart-ram: stopped on invalid locker request op %#x len %#x\n",
+				 request.op, request.len);
+			goto out;
+		}
+		dcache_inval_poc((unsigned long)e->recv,
+				 (unsigned long)e->recv + request.len);
+		memcpy(sep->xart_request_data, e->recv, request.len);
+		goto queue;
 	}
 	if (request.op != SEP_XART_OP_GET && request.op != SEP_XART_OP_SAVE) {
 		sep_xart_stop_locked(sep);
@@ -1745,6 +1765,7 @@ static bool sep_xart_rx(struct sep_a9 *sep, u64 msg)
 				 (unsigned long)e->recv + request.len);
 		memcpy(sep->xart_request_data, e->recv, request.len);
 	}
+queue:
 	sep->xart_request = msg;
 	sep->xart_pending = true;
 	sep->xart_pending_generation = sep->xart_generation;
@@ -1994,6 +2015,7 @@ static void sep_xart_work(struct work_struct *work)
 	u32 before = 0, generation = 0;
 	u64 raw = 0;
 	bool get = false, save = false, committed = false;
+	bool locker = false;
 	int ret = 0;
 
 	scratch = kvzalloc(SEP_XART_OOL_SIZE, GFP_KERNEL);
@@ -2033,6 +2055,56 @@ static void sep_xart_work(struct work_struct *work)
 		}
 	} else if (save) {
 		memcpy(scratch, sep->xart_request_data, request.len);
+	} else if (request.op == SEP_XART_OP_GET_LOCKER ||
+		   request.op == SEP_XART_OP_SAVE_LOCKER ||
+		   request.op == SEP_XART_OP_DEL_LOCKER) {
+		int slot = -1, free_slot = -1;
+		unsigned int i;
+
+		locker = true;
+		memcpy(scratch, sep->xart_request_data, request.len);
+		for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
+			if (!sep->xart_locker[i].used) {
+				if (free_slot < 0)
+					free_slot = i;
+			} else if (sep->xart_locker[i].ns == ns &&
+				   !memcmp(sep->xart_locker[i].uuid, scratch, 16)) {
+				slot = i;
+			}
+		}
+		if (request.op == SEP_XART_OP_SAVE_LOCKER &&
+		    sep_xart_crc16(scratch, request.len) != request.crc) {
+			ret = -EBADMSG;
+		} else if (request.op == SEP_XART_OP_GET_LOCKER) {
+			/* AppleSEPXART: found -> data at send OOL offset 0; not found -> length 0. */
+			if (slot >= 0 && sep->xart_locker[slot].len <= e->send_len) {
+				reply_len = sep->xart_locker[slot].len;
+				memcpy(e->send, sep->xart_locker[slot].data, reply_len);
+				dcache_clean_poc((unsigned long)e->send,
+						 (unsigned long)e->send + reply_len);
+			}
+		} else if (request.op == SEP_XART_OP_SAVE_LOCKER) {
+			u8 *copy = kmemdup(scratch + 16, request.len - 16 ?: 1, GFP_KERNEL);
+
+			if (slot < 0)
+				slot = free_slot;
+			if (!copy || slot < 0) {
+				kfree(copy);
+				ret = -ENOSPC;
+			} else {
+				kfree_sensitive(sep->xart_locker[slot].data);
+				sep->xart_locker[slot].data = copy;
+				sep->xart_locker[slot].len = request.len - 16;
+				sep->xart_locker[slot].ns = ns;
+				memcpy(sep->xart_locker[slot].uuid, scratch, 16);
+				sep->xart_locker[slot].used = true;
+			}
+		} else if (slot >= 0) {
+			kfree_sensitive(sep->xart_locker[slot].data);
+			memset(&sep->xart_locker[slot], 0, sizeof(sep->xart_locker[slot]));
+		}
+		dev_info(sep->dev, "xart-ram: locker op %#x ns %u len %#x: slot %d reply_len %#x ret %d\n",
+			 request.op, ns, request.len, slot, reply_len, ret);
 	} else {
 		ret = -EOPNOTSUPP;
 	}
@@ -2063,7 +2135,9 @@ static void sep_xart_work(struct work_struct *work)
 	} else if (sep->xart_enabled && !sep->xart_stopped &&
 		   sep->xart_pending && sep->xart_generation == generation &&
 		   sep->xart_pending_generation == generation) {
-		if (save) {
+		if (locker) {
+			sep->xart_locker_ops++;
+		} else if (save) {
 			memzero_explicit(sep->xart_record[ns],
 					 SEP_XART_MAX_PAYLOAD);
 			memcpy(sep->xart_record[ns], scratch, request.len);
