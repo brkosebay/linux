@@ -122,6 +122,16 @@ int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 				struct apple_sftl_checkpoint_report *report);
 #endif
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST) || \
+    IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
+int apple_sftl_set_reuse_dirty(struct apple_sftl *sftl, bool enable);
+int apple_sftl_reuse_plan(struct apple_sftl *sftl, u32 *block, u16 *lanes, u16 *wear);
+void apple_sftl_append_state(struct apple_sftl *sftl, u32 *block, u32 *position,
+			     u32 *reused);
+int apple_sftl_block_crc(struct apple_sftl *sftl, u32 block, u32 *crc);
+void apple_sftl_get_write_fence(struct apple_sftl *sftl, u32 *start, u32 *end);
+#endif
+
 #if IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 void apple_sftl_test_enable_writer(struct apple_sftl *sftl);
 #endif
