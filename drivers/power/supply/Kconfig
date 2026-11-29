@@ -277,7 +277,9 @@ config CHARGER_APPLE_PMU
 	help
 	  Raises the USB input current limit of the D1946 PMU (iPad mini 1,
 	  register 0x3d) and the D1972 PMU (iPhone 5, register 0x3f) the way
-	  iBoot and iOS do, so these devices charge under Linux. The driver
+	  iBoot and iOS do, so these devices charge under Linux. On the D1972
+	  it also sets the charge current and restarts an expired charge
+	  timer, as iOS does. The driver
 	  is armed by default; apple_pmu_charger.armed=0 on the kernel
 	  command line disables writes.
 
