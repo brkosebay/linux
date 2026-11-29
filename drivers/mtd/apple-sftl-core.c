@@ -197,6 +197,21 @@ struct apple_sftl {
 	bool failed;
 };
 
+/*
+ * Unmeasured profiles only (N42): name every refusal in the load path,
+ * with the function and line of the check and the values it compared,
+ * then return the error unchanged. Measured profiles log nothing new.
+ */
+#define sftl_trace(sftl, fmt, ...)						\
+	do {									\
+		if ((sftl)->geo->unmeasured)					\
+			dev_info((sftl)->ppn->dev, "load %s:%d: " fmt "\n",	\
+				 __func__, __LINE__, ##__VA_ARGS__);		\
+	} while (0)
+
+#define SFTL_BAD(sftl, err, fmt, ...)						\
+	({ sftl_trace(sftl, fmt " -> %d", ##__VA_ARGS__, (err)); (err); })
+
 static u32 sftl_stride(const struct apple_sftl *sftl)
 {
 	return sftl->geo->lanes * sftl->geo->pages * 4;
@@ -245,16 +260,21 @@ static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 	u8 status;
 	int ret;
 
+	status = 0;
 	ret = sftl->ppn->ops->read_page(sftl->ppn->priv, bus, cau, block,
 					 page, context, data, oob, &status);
 	if (ret)
-		return ret;
+		return SFTL_BAD(sftl, ret, "read lane %u (bus %u cau %u) block %u page %u %s: provider error, status %02x",
+				cau * 2 + bus, bus, cau, block, page, context ? "SLC" : "MLC", status);
 	/* Refresh requires a writer. A reader must not hide that requirement. */
 	if (status != 0x40 && status != 0x49)
-		return -EIO;
+		return SFTL_BAD(sftl, -EIO, "read lane %u (bus %u cau %u) block %u page %u %s: status %02x (%s), reader accepts 40/49",
+				cau * 2 + bus, bus, cau, block, page, context ? "SLC" : "MLC", status,
+				status == 0x42 ? "refresh" : status == 0x45 ? "retired" : "unknown");
 	if (status == 0x49 && (!sftl_erased(data, APPLE_PPN_PAGE_SIZE) ||
 			       !sftl_erased(oob, APPLE_PPN_OOB_SIZE)))
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "read lane %u block %u page %u %s: status 49 over programmed bytes, meta %8ph",
+				cau * 2 + bus, block, page, context ? "SLC" : "MLC", oob);
 	return 0;
 }
 
@@ -268,14 +288,16 @@ static int sftl_translate(struct apple_sftl *sftl, u32 address,
 	u16 bitmap;
 
 	if (address >= sftl_provider(sftl))
-		return -ERANGE;
+		return SFTL_BAD(sftl, -ERANGE, "address %#x beyond %u superblocks", address,
+				sftl->geo->subblocks);
 	*chunk = address & 3;
 	*block = address / sftl_stride(sftl);
 	offset = (address % sftl_stride(sftl)) / 4;
 	bitmap = sftl->lanes[*block];
 	count = hweight16(bitmap);
 	if (!count || offset / count >= sftl->geo->pages)
-		return -ERANGE;
+		return SFTL_BAD(sftl, -ERANGE, "address %#x: block %u lanes %#x, page %u",
+				address, *block, bitmap, count ? offset / count : 0);
 	*page = offset / count;
 	wanted = offset % count;
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
@@ -618,34 +640,41 @@ static int sftl_vfl_read_slot(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 			return ret;
 		if (sftl_erased(sftl->oob, sizeof(sftl->oob))) {
 			if (!sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE))
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "VFL group %u page %u copy %u: blank meta over data",
+						group, page, copy);
 			continue;
 		}
 		if (slot->copies) {
 			if (memcmp(scan->sample, sftl->page, APPLE_PPN_PAGE_SIZE) ||
 			    memcmp(scan->sample + APPLE_PPN_PAGE_SIZE, sftl->oob,
 				   sizeof(sftl->oob)))
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "VFL group %u page %u copy %u differs from copy 0 (copies %#x), meta %8ph",
+						group, page, copy, slot->copies, sftl->oob);
 		} else {
 			if (sftl->oob[0] != 0x20 || sftl->oob[3])
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "VFL group %u page %u copy %u: meta %8ph not 20 xx xx 00",
+						group, page, copy, sftl->oob);
 			slot->tag = sftl->oob[1];
 			slot->age = get_unaligned_le32(sftl->oob + 4);
 			if (slot->age < BIT(31))
-				return -EOPNOTSUPP;
+				return SFTL_BAD(sftl, -EOPNOTSUPP, "VFL group %u page %u: age %#x below 0x80000000",
+						group, page, slot->age);
 			if (slot->tag == SFTL_VFL_HEADER) {
 				if (sftl->oob[2] != 0xff)
-					return -EBADMSG;
+					return SFTL_BAD(sftl, -EBADMSG, "VFL group %u page %u header: meta[2] %02x not ff",
+							group, page, sftl->oob[2]);
 				for (i = 0; i < 8; i++) {
 					const u8 *row = sftl->page + 0x100 + 4 * i;
 					const struct apple_sftl_vfl_member *m = &source->members[i];
 
 					if (get_unaligned_le16(row) != m->block ||
 					    row[2] != m->lane || row[3])
-						return -EBADMSG;
+						return SFTL_BAD(sftl, -EBADMSG, "VFL group %u page %u header member %u: %4ph, seed says block %u lane %u",
+								group, page, i, row, m->block, m->lane);
 				}
 			} else if (!page || slot->tag >= sftl->geo->lanes || sftl->oob[2]) {
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "VFL group %u page %u: table tag %u (lanes %u), meta[2] %02x",
+						group, page, slot->tag, sftl->geo->lanes, sftl->oob[2]);
 			}
 			memcpy(scan->sample, sftl->page, APPLE_PPN_PAGE_SIZE);
 			memcpy(scan->sample + APPLE_PPN_PAGE_SIZE, sftl->oob,
@@ -670,7 +699,9 @@ static int sftl_vfl_reread(struct apple_sftl *sftl, struct sftl_vfl_scan *scan,
 		return ret;
 	if (!actual.copies || actual.copies != expected->copies ||
 	    actual.age != expected->age || actual.tag != expected->tag)
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "VFL reread group %u page %u: copies %#x age %#x tag %u, index had %#x %#x %u",
+				group, page, actual.copies, actual.age, actual.tag,
+				expected->copies, expected->age, expected->tag);
 	return 0;
 }
 
@@ -692,12 +723,15 @@ static int sftl_vfl_index(struct apple_sftl *sftl, struct sftl_vfl_scan *scan)
 				continue;
 			if (!scan->slots[group][0].copies ||
 			    (u64)slot->age + page != scan->slots[group][0].age)
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "VFL index group %u page %u: age %#x + page != page-0 age %#x (page 0 copies %#x)",
+						group, page, slot->age, scan->slots[group][0].age,
+						scan->slots[group][0].copies);
 			if (group && slot->age <= scan->slots[0][0].age) {
 				u32 other = scan->slots[0][0].age - slot->age;
 
 				if (other < sftl->geo->vfl_pages && scan->slots[0][other].copies)
-					return -EBADMSG;
+					return SFTL_BAD(sftl, -EBADMSG, "VFL index: group 1 page %u age %#x also in group 0 page %u",
+							page, slot->age, other);
 			}
 			if (slot->copies != 0xf) {
 				sftl->vfl_degraded = true;
@@ -714,7 +748,9 @@ static int sftl_vfl_index(struct apple_sftl *sftl, struct sftl_vfl_scan *scan)
 		if (scan->slots[group][0].copies != 0xf)
 			sftl->vfl_degraded = true;
 	}
-	return have_checkpoint ? 0 : -EBADMSG;
+	return have_checkpoint ? 0 :
+		SFTL_BAD(sftl, -EBADMSG, "VFL index: no complete header in %u pages of either group",
+			 sftl->geo->vfl_pages);
 }
 
 static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *scan,
@@ -747,11 +783,13 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 		u16 row = ref & 0x7fff;
 
 		if (row >= sftl->geo->vfl_pages)
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "VFL header lane %u table ref %#x: row %u >= vfl_pages %u",
+					lane, ref, row, sftl->geo->vfl_pages);
 		table = &scan->slots[ref >> 15][row];
 		/* A stale reference can point at the same lane in a later bank cycle. */
 		if (table->copies != 0xf || table->tag != lane || table->age <= header->age)
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "VFL header lane %u table ref %#x: copies %#x tag %u age %#x, header age %#x",
+					lane, ref, table->copies, table->tag, table->age, header->age);
 		refs[lane] = ref;
 	}
 	return 0;
@@ -773,7 +811,8 @@ static int sftl_vfl_same_table(struct apple_sftl *sftl, struct sftl_vfl_scan *sc
 	if (memcmp(scan->reference_data, scan->sample, 2 * subblocks) ||
 	    memcmp(scan->reference_data + 2 * blocks, scan->sample + 2 * blocks,
 		   APPLE_PPN_PAGE_SIZE - 2 * blocks))
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "VFL table ref %#x and group %u page %u differ in the superblock part",
+				ref, group, page);
 	/* Two trailing physical indices are outside every supported FTL
 	 * address. Older inactive marker flags can differ during rotation.
 	 */
@@ -782,7 +821,8 @@ static int sftl_vfl_same_table(struct apple_sftl *sftl, struct sftl_vfl_scan *sc
 		u16 new = get_unaligned_le16(scan->sample + 2 * block);
 
 		if (old != new && !(old & new & BIT(15)))
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "VFL table ref %#x vs group %u page %u: trailing block %u %#x vs %#x",
+					ref, group, page, block, old, new);
 	}
 	return 0;
 }
@@ -807,7 +847,8 @@ static int sftl_vfl_check_tail(struct apple_sftl *sftl, struct sftl_vfl_scan *sc
 			    (group == source->group && page == source->page))
 				continue;
 			if (slot->age == source->age)
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "VFL tail group %u page %u has the checkpoint age %#x",
+						group, page, slot->age);
 			sftl->vfl_degraded = true;
 			if (slot->tag != SFTL_VFL_HEADER) {
 				ret = sftl_vfl_same_table(sftl, scan, refs[slot->tag], group, page);
@@ -952,12 +993,12 @@ static int sftl_context_names(struct apple_sftl *sftl, const u8 *payload,
 	u32 names = get_unaligned_le32(payload), i;
 
 	if (!names || names > SFTL_MAX_CONTEXTS)
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "context names: count %u (max %u)", names, SFTL_MAX_CONTEXTS);
 	for (i = 0; i < names; i++) {
 		u32 name = get_unaligned_le32(payload + 4 + i * 4);
 
 		if (!name || name >= sftl->geo->subblocks)
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "context names: name %u is block %u, superblocks %u", i, name, sftl->geo->subblocks);
 		if (test_bit(name, sftl->reserved))
 			continue;
 		if (*count == SFTL_MAX_CONTEXTS)
@@ -986,10 +1027,11 @@ static int sftl_load_ranges(struct apple_sftl *sftl, const u8 *payload, u32 *cur
 
 	if (value == U32_MAX)
 		return *cursor == lpages && get_unaligned_le32(payload) == U32_MAX ?
-			0 : -EBADMSG;
+			0 : 
+			SFTL_BAD(sftl, -EBADMSG, "map end: cursor %u, lpages %u, first word %#x", *cursor, lpages, get_unaligned_le32(payload));
 	if (value != 0xfffffff0 || get_unaligned_le32(payload) != *cursor ||
 	    *cursor == lpages)
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "map record: marker %#x start %u, cursor %u, lpages %u", value, get_unaligned_le32(payload), *cursor, lpages);
 
 	for (offset = 8; offset < SFTL_CHUNK; offset += 8) {
 		u32 length = get_unaligned_le32(payload + offset + 4);
@@ -999,7 +1041,7 @@ static int sftl_load_ranges(struct apple_sftl *sftl, const u8 *payload, u32 *cur
 		if (value == U32_MAX)
 			break;
 		if (!length || length > lpages - *cursor)
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "map run at %u: length %u, cursor %u, lpages %u", offset, length, *cursor, lpages);
 		if (value == BIT(fls(sftl_provider(sftl) * 2 - 1) - 1) - 1)
 			value = SFTL_UNMAPPED;
 		ret = sftl_add_run(sftl, *cursor, *cursor + length, value);
@@ -1012,7 +1054,8 @@ static int sftl_load_ranges(struct apple_sftl *sftl, const u8 *payload, u32 *cur
 	 */
 	if (offset != SFTL_CHUNK && *cursor < lpages)
 		*short_range = true;
-	return offset == 8 ? -EBADMSG : 0;
+	return offset == 8 ?
+		SFTL_BAD(sftl, -EBADMSG, "map record at cursor %u has no runs", *cursor) : 0;
 }
 
 /* Native initial allocation takes an erased free block. A blank head alone
@@ -1030,7 +1073,7 @@ static int sftl_load_block_roles(struct apple_sftl *sftl, const u8 *meta, const 
 
 		if (selected) {
 			if (role == SFTL_CONTEXT && live)
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "block roles: block %u is context with %u live", block, live);
 			if ((role == SFTL_CLEAN_FREE || role == SFTL_DIRTY_FREE) && live)
 				role = 0;
 			sftl->roles[block] = role;
@@ -1063,7 +1106,7 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 
 		if (!first_sequence || (record->stamp & SFTL_SEQUENCE) != first_sequence + index ||
 		    order < previous_order || (record->address & 3) != (index & 3))
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "generation record %u at %#x: stamp %#llx, first sequence %llu, order %u after %u", index, record->address, record->stamp, first_sequence, order, previous_order);
 		previous_order = order;
 		ret = sftl_read_address(sftl, record->address, &chunk);
 		if (ret)
@@ -1071,12 +1114,12 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 		meta = sftl->oob + chunk * SFTL_META;
 		payload = sftl->page + chunk * SFTL_CHUNK;
 		if (sftl_stamp(meta) != record->stamp)
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "generation record %u at %#x: meta stamp %#llx, record %#llx", index, record->address, sftl_stamp(meta), record->stamp);
 		if (!index) {
 			u32 names = get_unaligned_le32(payload), k;
 
 			if (subtype != 1 || !names || names > SFTL_MAX_CONTEXTS)
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "generation base at %#x: subtype %u, %u names", record->address, subtype, get_unaligned_le32(payload));
 			at_base = !(record->address % stride) &&
 				  get_unaligned_le32(payload + 4) == record->address / stride;
 			for (k = 0; k < names; k++) {
@@ -1084,23 +1127,23 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 
 				if (!block || block >= subblocks ||
 				    !test_bit(block, sftl->reserved) || test_bit(block, named))
-					return -EBADMSG;
+					return SFTL_BAD(sftl, -EBADMSG, "generation base names block %u (superblocks %u, reserved %d, named %d)", block, subblocks, test_bit(block, sftl->reserved), test_bit(block, named));
 				__set_bit(block, named);
 			}
 		}
 		if (!test_bit(record->address / stride, named))
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "generation record %u at %#x: block %u not named by the base", index, record->address, record->address / stride);
 		if (index < 4 && subtype == 1) {
 			base_tags &= apple_sftl_native_context_tag_for(subblocks, index, meta);
 			if (index == 3) {
 				if (!at_base || !base_tags ||
 				    get_unaligned_le32(payload + SFTL_CHUNK - 4) != subblocks)
-					return -EBADMSG;
+					return SFTL_BAD(sftl, -EBADMSG, "generation native base at %#x: at_base %d, tags %d, last word %u, superblocks %u", record->address, at_base, base_tags, get_unaligned_le32(payload + SFTL_CHUNK - 4), subblocks);
 				native = true;
 			}
 		}
 		if (native && !apple_sftl_native_context_tag_for(subblocks, index, meta))
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "generation record %u at %#x: native tag mismatch, meta %16ph", index, record->address, meta);
 		if (native && subtype == 3) {
 			ret = sftl_load_block_roles(sftl, meta, payload, true);
 			if (ret)
@@ -1124,7 +1167,7 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 				 "context covers %u logical pages in %u records (native %d); profile expects %u in batches of %u\n",
 				 cursor, map_records, native, sftl->geo->lpages, sftl->geo->map_batch);
 		if (short_range)
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "generation: map ends short at %u of lpages %u", cursor, sftl->geo->lpages);
 		/* A partial program or a native aggregate that lost its tail does
 		 * not establish the next safe write sequence. Recover for reads.
 		 */
@@ -1148,7 +1191,7 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 	u64 base = 0;
 
 	if (!streams)
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u: no lanes", block);
 	for (pos = 0; pos < streams * sftl->geo->pages; pos++) {
 		u16 lane = BIT(pos % streams);
 		unsigned int chunk;
@@ -1165,17 +1208,17 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 		}
 		if (sftl_erased(sftl->oob, sizeof(sftl->oob))) {
 			if (!sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE))
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u position %u: blank meta over data", block, pos);
 			ended |= lane;
 			continue;
 		}
 		if (ended & lane)
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u position %u: data after an ended lane", block, pos);
 		if (!pos && (!get_unaligned_le32(sftl->page) ||
 		    get_unaligned_le32(sftl->page) > SFTL_MAX_CONTEXTS ||
 		    get_unaligned_le32(sftl->page + 4) != block ||
 		    get_unaligned_le32(sftl->page + APPLE_PPN_PAGE_SIZE - 4) != sftl->geo->subblocks))
-			return -EBADMSG;
+			return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u: base %8ph, last word %u, superblocks %u", block, sftl->page, get_unaligned_le32(sftl->page + APPLE_PPN_PAGE_SIZE - 4), sftl->geo->subblocks);
 		for (j = 0; j < 4; j++) {
 			const u8 *meta = sftl->oob + SFTL_META * j;
 			u32 offset = 4 * pos + j;
@@ -1184,7 +1227,7 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 			if (!apple_sftl_native_context_tag_for(sftl->geo->subblocks, offset, meta) ||
 			    sequence <= offset ||
 			    sequence >= selected || (base && sequence - offset != base))
-				return -EBADMSG;
+				return SFTL_BAD(sftl, -EBADMSG, "context remnant block %u offset %u: meta %16ph, base %llu, selected %llu", block, offset, meta, base, selected);
 			base = sequence - offset;
 		}
 	}
@@ -1208,8 +1251,10 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	for (block = 1; block < subblocks; block++) {
 		if (heads[block * SFTL_META] != 0x1f)
 			continue;
-		if (count == SFTL_MAX_CONTEXTS)
+		if (count == SFTL_MAX_CONTEXTS) {
+			sftl_trace(sftl, "context: more than %u blocks with a 1f head", SFTL_MAX_CONTEXTS);
 			goto out;
+		}
 		pending[count++] = block;
 		__set_bit(block, sftl->reserved);
 	}
@@ -1222,7 +1267,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		lanes = hweight16(sftl->lanes[block]);
 		pages = lanes * sftl->geo->pages;
 		if (!pages) {
-			ret = -EBADMSG;
+			ret = SFTL_BAD(sftl, -EBADMSG, "context block %u: no lanes", block);
 			goto out;
 		}
 		for (position = 0; position < pages; position++) {
@@ -1233,7 +1278,9 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			if (ret)
 				goto out;
 			if (sftl_erased(sftl->oob, sizeof(sftl->oob))) {
-				ret = sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) ? 0 : -EBADMSG;
+				ret = sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) ? 0 :
+				      SFTL_BAD(sftl, -EBADMSG, "context block %u position %u: blank meta over data",
+					       block, position);
 				if (ret)
 					goto out;
 				gap = true;
@@ -1241,7 +1288,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				continue;
 			}
 			if (blank_lanes & lane) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "context block %u position %u: data after a blank page on its lane", block, position);
 				goto out;
 			}
 			populated |= lane;
@@ -1253,14 +1300,14 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 
 				if (sftl_erased(meta, SFTL_META)) {
 					if (!sftl_erased(payload, SFTL_CHUNK)) {
-						ret = -EBADMSG;
+						ret = SFTL_BAD(sftl, -EBADMSG, "context block %u position %u chunk %u: blank chunk over data", block, position, chunk);
 						goto out;
 					}
 					empty = true;
 					continue;
 				}
 				if (empty || meta[0] != 0x1f || !meta[1] || meta[1] > 6) {
-					ret = -EBADMSG;
+					ret = SFTL_BAD(sftl, -EBADMSG, "context block %u position %u chunk %u: meta %16ph, not 1f with subtype 1..6", block, position, chunk, meta);
 					goto out;
 				}
 				if (meta[1] == 1 && !chunk) {
@@ -1275,13 +1322,15 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			}
 		}
 		if (test_bit(block, gapped) && hweight16(populated) == lanes) {
-			ret = -EBADMSG;
+			ret = SFTL_BAD(sftl, -EBADMSG, "context block %u: a gap but every lane populated", block);
 			goto out;
 		}
 	}
 	ret = -EBADMSG;
-	if (!records.count)
+	if (!records.count) {
+		sftl_trace(sftl, "context: no context records in %u blocks", count);
 		goto out;
+	}
 	sort(records.items, records.count, sizeof(*records.items), sftl_record_compare, NULL);
 	/* An interrupted lane-by-lane retirement can leave older fragments
 	 * without their base. They cannot provide a recovery root.
@@ -1291,14 +1340,22 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 
 		if (sftl_flags(r) == 1 && !(r->address & 3))
 			break;
-		if (!test_bit(r->address / stride, gapped))
+		if (!test_bit(r->address / stride, gapped)) {
+			sftl_trace(sftl, "context: record %u at %#x precedes every base, block not gapped",
+				   oldest, r->address);
 			goto out;
+		}
 	}
-	if (oldest == records.count)
+	if (oldest == records.count) {
+		sftl_trace(sftl, "context: no base record among %u", records.count);
 		goto out;
+	}
 	for (i = 1; i < records.count; i++)
-		if (!sftl_record_compare(&records.items[i - 1], &records.items[i]))
+		if (!sftl_record_compare(&records.items[i - 1], &records.items[i])) {
+			sftl_trace(sftl, "context: two records with sequence %llu",
+				   records.items[i].stamp & SFTL_SEQUENCE);
 			goto out;
+		}
 	for (end = records.count; end > oldest; end = first) {
 		first = end - 1;
 		while (first > oldest && (sftl_flags(&records.items[first]) != 1 ||
@@ -1313,7 +1370,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		sftl_clear_runs(sftl);
 	}
 	if (end == oldest) {
-		ret = -EBADMSG;
+		ret = SFTL_BAD(sftl, -EBADMSG, "context: every generation decoded short (oldest %u of %u records)", oldest, records.count);
 		goto out;
 	}
 	sftl_mark_mapped(sftl, sftl->checkpoint_used);
@@ -1328,7 +1385,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			if (sftl->roles[block] != SFTL_CONTEXT)
 				continue;
 			if (test_bit(block, sftl->checkpoint_used) || test_bit(block, sftl->vfl_reserved)) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "context: block %u has the context role but is in the checkpoint or the VFL", block);
 				goto out;
 			}
 			if (test_bit(block, sftl->unknown_lane_flags))
@@ -1351,7 +1408,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		if (test_bit(block, gapped)) {
 			if (i >= first || (sftl->native_context ?
 			    sftl->roles[block] != SFTL_CONTEXT : !test_bit(block, named))) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "context: gapped block %u holds record %u (selected generation starts at %u)", block, i, first);
 				goto out;
 			}
 			sftl->context_degraded = true;
@@ -1372,7 +1429,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			goto out;
 		meta = sftl->oob + chunk * SFTL_META;
 		if (sftl_stamp(meta) != r->stamp) {
-			ret = -EBADMSG;
+			ret = SFTL_BAD(sftl, -EBADMSG, "context: role record at %#x meta stamp %#llx, record %#llx", r->address, sftl_stamp(meta), r->stamp);
 			goto out;
 		}
 		start = get_unaligned_le16(meta + 8);
@@ -1445,7 +1502,8 @@ static int sftl_add_journal(const struct apple_sftl *sftl, struct sftl_records *
 	if (sequence <= checkpoint || sftl_erased(meta, SFTL_META))
 		return 0;
 	if (!sftl_journal_meta(sftl, meta))
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "journal record at %#x: meta %16ph not a data/trim record (checkpoint %llu)",
+				address, meta, checkpoint);
 	return sftl_record_add(journal, sftl_stamp(meta), get_unaligned_le32(meta + 8), address);
 }
 
@@ -1523,7 +1581,8 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	if (chunks < 4 || chunks > 32 || chunks % 4 || footer_meta[1] >> 1 != chunks ||
 	    get_unaligned_le16(footer_meta + 14) != 0xffff ||
 	    base != sftl_sequence(head) || !span || base + span > SFTL_SEQUENCE + 1)
-		return -EBADMSG;
+		return SFTL_BAD(sftl, -EBADMSG, "summary block %u: meta %16ph, head %16ph", block,
+				footer_meta, head);
 	*floor = max(*floor, base + span - 1);
 	if (base + span - 1 <= sftl->checkpoint_sequence) {
 		if (head[0] == 1 && base && base + span - 1 < sftl->checkpoint_start)
@@ -1540,7 +1599,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 			goto out;
 		for (chunk = 0; chunk < 4; chunk++)
 			if (memcmp(footer_meta, sftl->oob + chunk * SFTL_META, SFTL_META)) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "summary block %u page %u chunk %u: meta %16ph differs", block, pages - chunks / 4 + index, chunk, sftl->oob + chunk * SFTL_META);
 				goto out;
 			}
 		memcpy(footer + index * APPLE_PPN_PAGE_SIZE, sftl->page, APPLE_PPN_PAGE_SIZE);
@@ -1557,7 +1616,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 		if (relative < relative_end || length > U32_MAX - relative ||
 		    base + relative + length > SFTL_SEQUENCE + 1 ||
 		    length > pages * 4 - chunks - position) {
-			ret = -EBADMSG;
+			ret = SFTL_BAD(sftl, -EBADMSG, "summary block %u entry %u: relative %u length %u, end %u, position %u of %u", block, index / 16, relative, length, relative_end, position, pages * 4 - chunks);
 			goto out;
 		}
 		relative_end = relative + length;
@@ -1570,7 +1629,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 			if (sequence <= sftl->checkpoint_sequence)
 				continue;
 			if (key < 0xffff0000 && actual_key < key) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "summary block %u: key %#x wraps at offset %u", block, key, offset);
 				goto out;
 			}
 			if (actual_key == SFTL_TRIM) {
@@ -1580,7 +1639,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 				memcpy(meta, sftl->oob + chunk * SFTL_META, sizeof(meta));
 				if (meta[0] != 2 || meta[1] || sftl_sequence(meta) != sequence ||
 				    get_unaligned_le32(meta + 8) != SFTL_TRIM) {
-					ret = -EBADMSG;
+					ret = SFTL_BAD(sftl, -EBADMSG, "summary block %u trim at %#x: meta %16ph, sequence %llu", block, address, meta, sequence);
 					goto out;
 				}
 			} else {
@@ -1599,7 +1658,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 		}
 	}
 	if (!terminated || position != pages * 4 - chunks) {
-		ret = -EBADMSG;
+		ret = SFTL_BAD(sftl, -EBADMSG, "summary block %u: terminated %d, covers %u of %u positions", block, terminated, position, pages * 4 - chunks);
 		goto out;
 	}
 	/* 12H321 summaries can count their own chunks after the last run. The
@@ -1689,8 +1748,11 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			continue;
 		pages = hweight16(sftl->lanes[block]) * sftl->geo->pages;
 		ret = sftl_read_open(sftl, block * stride + (pages - 1) * 4, &chunk);
-		if (ret && ret != -EBADMSG)
+		if (ret && ret != -EBADMSG) {
+			sftl_trace(sftl, "journal block %u lanes %#x last page (%d)", block,
+				   sftl->lanes[block], ret);
 			goto out;
+		}
 		if (!ret && sftl->oob[0] == 0x1c) {
 			ret = sftl_footer(sftl, head, block, pages, journal, &floor);
 			if (ret)
@@ -1705,7 +1767,7 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				if (!sftl_journal_meta(sftl, sftl->oob + chunk * SFTL_META))
 					break;
 			if (chunk == 4) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "journal block %u: last page holds full records but no summary", block);
 				goto out;
 			}
 		}
@@ -1713,8 +1775,11 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			bool erased, records;
 
 			ret = sftl_read_open(sftl, block * stride + position * 4, &chunk);
-			if (ret && ret != -EBADMSG)
+			if (ret && ret != -EBADMSG) {
+				sftl_trace(sftl, "journal block %u lanes %#x position %u (%d)", block,
+					   sftl->lanes[block], position, ret);
 				goto out;
+			}
 			erased = !ret && sftl_erased(sftl->oob, sizeof(sftl->oob));
 			if (erased && !sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE))
 				ret = -EBADMSG;
@@ -1724,13 +1789,17 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 					ret = -EBADMSG;
 			/* Nothing may follow a torn page in its block. */
 			if (torn && (ret || !erased)) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "journal block %u position %u: data after a torn page", block, position);
 				goto out;
 			}
 			if (ret) {
+				sftl_trace(sftl, "journal block %u position %u torn (%d)", block, position, ret);
 				ret = sftl_note_torn(sftl, block, last);
-				if (ret)
+				if (ret) {
+					sftl_trace(sftl, "journal block %u: second torn page or %u torn blocks",
+						   block, sftl->nr_torn);
 					goto out;
+				}
 				torn = true;
 				complete_prefix = false;
 				continue;
@@ -1761,14 +1830,14 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				if (!complete_prefix ||
 				    !sftl_partial_footer(sftl, head, position, pages,
 							 next - base)) {
-					ret = -EBADMSG;
+					ret = SFTL_BAD(sftl, -EBADMSG, "journal block %u position %u: summary does not match the open block (complete %d, span %llu)", block, position, complete_prefix, next - base);
 					goto out;
 				}
 				partial_footer = true;
 				continue;
 			}
 			if (partial_footer && !sftl_erased(sftl->oob, sizeof(sftl->oob))) {
-				ret = -EBADMSG;
+				ret = SFTL_BAD(sftl, -EBADMSG, "journal block %u position %u: data after a partial summary", block, position);
 				goto out;
 			}
 			for (chunk = 0; chunk < 4; chunk++) {
@@ -1788,8 +1857,11 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		ret = -EBADMSG;
 		if (sequence == expected + 4 && sftl_take_torn(sftl, expected - 1))
 			expected = sequence;
-		if (sequence != expected++)
+		if (sequence != expected++) {
+			sftl_trace(sftl, "journal replay: record %u at %#x has sequence %llu, expected %llu (checkpoint %llu)",
+				   i, record->address, sequence, expected - 1, sftl->checkpoint_sequence);
 			goto out;
+		}
 		/* Context and summary chunks, and padding, map nothing. */
 		if (sftl_kind(record) == 0x1f || sftl_kind(record) == 0x1c ||
 		    record->key == SFTL_PAD)
@@ -1803,12 +1875,17 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				goto out;
 			ret = -EBADMSG;
 			if (sftl_stamp(sftl->oob + chunk * SFTL_META) != record->stamp ||
-			    get_unaligned_le32(sftl->oob + chunk * SFTL_META + 8) != record->key)
+			    get_unaligned_le32(sftl->oob + chunk * SFTL_META + 8) != record->key) {
+				sftl_trace(sftl, "journal trim at %#x: meta %16ph", record->address,
+					   sftl->oob + chunk * SFTL_META);
 				goto out;
+			}
 			payload = sftl->page + chunk * SFTL_CHUNK;
 			count = get_unaligned_le32(payload);
-			if (count > (SFTL_CHUNK - 4) / 8)
+			if (count > (SFTL_CHUNK - 4) / 8) {
+				sftl_trace(sftl, "journal trim at %#x: %u ranges", record->address, count);
 				goto out;
+			}
 			for (offset = 0; offset < count; offset++) {
 				u32 start = get_unaligned_le32(payload + 4 + offset * 8);
 				u32 length = get_unaligned_le32(payload + 8 + offset * 8);
@@ -1895,17 +1972,35 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	}
 	memset(heads, 0xff, geo->blocks * SFTL_META);
 	ret = sftl_vfl(sftl);
-	if (ret)
+	if (ret) {
+		sftl_trace(sftl, "step 1 VFL failed (%d)", ret);
 		goto failed;
+	}
+	if (geo->unmeasured) {
+		u32 listed = 0, partial = 0;
+
+		for (block = 0; block < geo->blocks; block++) {
+			listed += !!sftl->lanes[block];
+			partial += sftl->lanes[block] &&
+				   hweight16(sftl->lanes[block]) != geo->lanes;
+		}
+		sftl_trace(sftl, "step 1 VFL ok: %u blocks with lanes (%u not on every lane), degraded %d",
+			   listed, partial, sftl->vfl_degraded);
+	}
 	for (block = 1; block < geo->subblocks; block++) {
 		if (!sftl->lanes[block])
 			continue;
 		ret = sftl_read_open(sftl, block * sftl_stride(sftl), &chunk);
-		if (ret && ret != -EBADMSG)
+		if (ret && ret != -EBADMSG) {
+			sftl_trace(sftl, "step 2 block heads: block %u lanes %#x first page (%d)",
+				   block, sftl->lanes[block], ret);
 			goto failed;
+		}
 		/* A torn first page is scanned as an open block with no records. */
 		if (ret || (sftl_erased(sftl->oob, sizeof(sftl->oob)) &&
 			    !sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE))) {
+			sftl_trace(sftl, "step 2 block heads: block %u torn first page (%d), scanned as open",
+				   block, ret);
 			memset(heads + block * SFTL_META, 0, SFTL_META);
 			heads[block * SFTL_META] = 1;
 			continue;
@@ -1915,17 +2010,39 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		} else if (sftl->oob[0] == 0x1f || sftl->oob[0] == 1 || sftl->oob[0] == 2) {
 			memcpy(heads + block * SFTL_META, sftl->oob, SFTL_META);
 		} else {
-			ret = -EOPNOTSUPP;
+			ret = SFTL_BAD(sftl, -EOPNOTSUPP,
+				       "step 2 block heads: block %u head meta %16ph, type %02x not 1f/01/02/erased",
+				       block, sftl->oob, sftl->oob[0]);
 			goto failed;
 		}
 	}
+	if (geo->unmeasured) {
+		u32 kinds[4] = {};
+
+		for (block = 1; block < geo->subblocks; block++) {
+			u8 kind = heads[block * SFTL_META];
+
+			kinds[kind == 0x1f ? 0 : kind == 1 ? 1 : kind == 2 ? 2 : 3]++;
+		}
+		sftl_trace(sftl, "step 2 block heads ok: context %u, data %u, trim %u, blank/none %u",
+			   kinds[0], kinds[1], kinds[2], kinds[3]);
+	}
 	ret = sftl_context(sftl, heads, &journal);
-	if (ret)
+	if (ret) {
+		sftl_trace(sftl, "step 3 context failed (%d)", ret);
 		goto failed;
+	}
+	sftl_trace(sftl, "step 3 context ok: checkpoint sequence %llu, native %d, degraded %d, %u journal records from context",
+		   sftl->checkpoint_sequence, sftl->native_context, sftl->context_degraded,
+		   journal.count);
 	/* A map entry superseded by journal replay still belongs to the saved map. */
 	ret = sftl_journal(sftl, heads, &journal);
-	if (ret)
+	if (ret) {
+		sftl_trace(sftl, "step 4 journal failed (%d)", ret);
 		goto failed;
+	}
+	sftl_trace(sftl, "step 4 journal ok: sequence %llu, journal sequence %llu, %u runs",
+		   sftl->sequence, sftl->journal_sequence, sftl->nr_runs);
 	kvfree(journal.items);
 	kfree(heads);
 	*out = sftl;
@@ -1970,7 +2087,7 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 	}
 	run = sftl_find(sftl, logical_page);
 	if (!run) {
-		ret = -EBADMSG;
+		ret = SFTL_BAD(sftl, -EBADMSG, "read: logical page %u not in the map", logical_page);
 		goto failed;
 	}
 	if (run->provider == SFTL_UNMAPPED) {
@@ -1979,11 +2096,15 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 	}
 	address = run->provider + logical_page - run->start;
 	ret = sftl_read_address(sftl, address, &chunk);
-	if (ret)
+	if (ret) {
+		sftl_trace(sftl, "read: logical page %u at %#x (%d); reader stops", logical_page,
+			   address, ret);
 		goto failed;
+	}
 	meta = sftl->oob + chunk * SFTL_META;
 	if ((meta[0] != 1 && meta[0] != 2) || get_unaligned_le32(meta + 8) != logical_page) {
-		ret = -EBADMSG;
+		ret = SFTL_BAD(sftl, -EBADMSG, "read: logical page %u at %#x has meta %16ph",
+			       logical_page, address, meta);
 		goto failed;
 	}
 	memcpy(data, sftl->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
