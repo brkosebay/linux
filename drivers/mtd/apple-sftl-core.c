@@ -3996,7 +3996,7 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 		if (test_and_clear_bit(block, pool->runtime_retired))
 			reclaim_runtime_claimed++;
 		else
-			pr_info("apple-sftl: reclaimed block=%u wear=%u\n", block, sftl->wear[block]);
+			pr_debug("apple-sftl: reclaimed block=%u wear=%u\n", block, sftl->wear[block]);
 	}
 	sftl->reused++;
 	*claimed = block;
@@ -5091,7 +5091,7 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 out:
 	kvfree(keys);
 	gc_pages_moved += moved;
-	pr_info("apple-sftl: gc block=%u valid=%u moved=%u ms=%u ret=%d\n",
+	pr_debug("apple-sftl: gc block=%u valid=%u moved=%u ms=%u ret=%d\n",
 		block, before, moved, jiffies_to_msecs(jiffies - started), ret);
 	return ret;
 }

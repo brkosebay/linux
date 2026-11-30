@@ -2291,7 +2291,7 @@ done:
 			row, queued, completed);
 		ret = -EIO;
 	} else if (!ret && (queued != PPN_ST_GOOD || completed != PPN_ST_GOOD)) {
-		dev_info(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x (pass)\n",
+		dev_dbg(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x (pass)\n",
 			 row, queued, completed);
 	}
 	h2fmi_finish_transaction(fmi, b, &state, ret);

@@ -352,7 +352,7 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	writel(bite, wdt_base + WDT_BITE_TIME);
 	/* the bite lies past the counter's wrap: said once per turn or so */
 	if (bite < now)
-		pr_info("watchdog: ping across the wrap: CUR %#010x BITE %#010x\n", now, bite);
+		pr_debug("watchdog: ping across the wrap: CUR %#010x BITE %#010x\n", now, bite);
 	return 0;
 }
 
