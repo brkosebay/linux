@@ -23,13 +23,26 @@ config INPUT_APPLE_J120_COVER
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple-j120-cover.
 
+config INPUT_APPLE_AOP_BUTTON
+	tristate "Apple iPhone 7 Home button (AOP)"
+	depends on APPLE_AOP_T8010
+	help
+	  Report the solid-state Home button of the iPhone 7 and 7 Plus,
+	  whose press the Always-On Processor's firmware decides and sends,
+	  as KEY_HOMEPAGE, with its force on a second input device.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple-aop-button.
+
 config INPUT_APPLE_HOMER
-	tristate "Apple Homer solid-state Home button"
+	tristate "Apple Homer controller (iPhone 7)"
 	depends on OF && SERIAL_DEV_BUS && GPIOLIB
 	help
-	  Report the solid-state Home button of the iPhone 7 and 7 Plus.
-	  The button's force sensor is read by a small controller on a
-	  UART, which this driver starts and listens to.
+	  Start the small controller on a UART in the Home button module of
+	  the iPhone 7 and 7 Plus, and show its temperature and its position
+	  samples (most likely of the Taptic Engine's magnet) in sysfs and
+	  debugfs. It does not report the button: see
+	  INPUT_APPLE_AOP_BUTTON.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple-homer.
