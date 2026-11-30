@@ -377,6 +377,7 @@
 		wifi: wifi@4 {
 			compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
 			reg = <4>;
+			local-mac-address = [00 00 00 00 00 00];
 			/* Live ADT wlan: HOST_READY 0x0606 = 54, DEVICE_READY 0x0701 = 57 */
 			apple,host-ready-gpios = <&gpio 54 0>;
 			apple,device-ready-gpios = <&gpio 57 0>;
