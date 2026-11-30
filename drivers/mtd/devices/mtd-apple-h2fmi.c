@@ -2752,11 +2752,23 @@ static int h2fmi_multi_stage(struct h2fmi *fmi, struct h2fmi_batch *q)
 			return ret;
 		}
 		b->queue->rows[i] = cpu_to_le32(row);
-		memcpy(b->queue->meta[i], p->oob, APPLE_PPN_OOB_SIZE);
-		memcpy(b->queue_data + i * APPLE_PPN_PAGE_SIZE, p->data, APPLE_PPN_PAGE_SIZE);
 	}
 	h2fmi_save_ddr(b, &q->state);
 	return q->state.on == FMC_ON_DDR ? 0 : -EIO;
+}
+
+/* CPU stores finish before the payload descriptor is handed to CDMA. */
+static void h2fmi_pack_payload(struct h2fmi_batch *q)
+{
+	struct h2fmi_bus *b = q->b;
+	unsigned int i;
+
+	for (i = 0; i < q->n; i++) {
+		struct apple_ppn_program *p = q->page[i];
+
+		memcpy(b->queue->meta[i], p->oob, APPLE_PPN_OOB_SIZE);
+		memcpy(b->queue_data + i * APPLE_PPN_PAGE_SIZE, p->data, APPLE_PPN_PAGE_SIZE);
+	}
 }
 
 static void h2fmi_multi_finish(struct h2fmi *fmi, struct h2fmi_batch *q)
@@ -2850,8 +2862,10 @@ static void h2fmi_singles(struct h2fmi *fmi, struct h2fmi_batch *q)
 }
 
 /* One or both CE0 queues. With two buses the caller owns the mutexes in
- * recovery order. Both prep lists go out before the first prep wait, both
- * payload DMAs start before feeding, and both deselects precede collection.
+ * recovery order. Both prep lists go out before the first prep wait. Feed
+ * the first row as soon as its payload is ready, so that one sequencer
+ * can program while the CPU is packing the other bus's payload. Both
+ * deselects precede collection.
  */
 static void h2fmi_run_queues(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned int buses)
 {
@@ -2890,14 +2904,17 @@ static void h2fmi_run_queues(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned 
 		}
 	}
 	for (i = 0; i < buses; i++) {
-		if (!q[i].error)
-			q[i].error = h2fmi_multi_prep_done(fmi, &q[i]);
+		if (q[i].error)
+			continue;
+		h2fmi_pack_payload(&q[i]);
+		q[i].error = h2fmi_multi_prep_done(fmi, &q[i]);
 		if (!q[i].error) {
 			h2fmi_multi_payload(fmi, &q[i]);
+			h2fmi_multi_row(&q[i], 0);
 			rows = max(rows, q[i].n);
 		}
 	}
-	for (row = 0; row < rows; row++)
+	for (row = 1; row < rows; row++)
 		for (i = 0; i < buses; i++)
 			if (row < q[i].n && !q[i].error)
 				h2fmi_multi_row(&q[i], row);
