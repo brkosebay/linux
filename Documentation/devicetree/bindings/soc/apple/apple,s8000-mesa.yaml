@@ -4,13 +4,13 @@
 $id: http://devicetree.org/schemas/soc/apple/apple,s8000-mesa.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A9 Mesa (Touch ID) sensor
+title: Apple A9 and A10 Mesa (Touch ID) sensor
 
 maintainers:
   - Berkay Kösebay <berkaykosebay@gmail.com>
 
 description:
-  The Touch ID sensor of the A9 (S8000/S8003) iPads. It sits on its own SPI
+  The Touch ID sensor on A9 iPads and the T8010 iPhone 7. It sits on its own SPI
   bus, has a 1.8 V and a 3 V supply and an interrupt line, and talks to the
   Secure Enclave, which does all fingerprint matching; the AP powers the
   sensor and carries data between it and the SEP. The sensor's SPI mode,
@@ -23,7 +23,9 @@ allOf:
 
 properties:
   compatible:
-    const: apple,s8000-mesa
+    enum:
+      - apple,s8000-mesa
+      - apple,t8010-mesa
 
   reg:
     maxItems: 1
@@ -42,8 +44,22 @@ properties:
 
   vdd-3v0-supply:
     description:
-      3 V supply. Switched on 1 ms after the 1.8 V supply and off 1 ms
-      before it.
+      3 V supply. Switched on last and off first.
+
+  apple,power-on-1v8-3v0-delay-ms:
+    description: Time between enabling the 1.8 V and 3 V rails.
+    minimum: 1
+    maximum: 5000
+
+  apple,power-on-delay-ms:
+    description: Time from enabling the 3 V rail to the first sensor access.
+    minimum: 1
+    maximum: 5000
+
+  apple,power-off-3v0-1v8-delay-ms:
+    description: Time between disabling the 3 V and 1.8 V rails.
+    minimum: 1
+    maximum: 5000
 
   apple,power-off-delay-ms:
     description:
@@ -51,7 +67,6 @@ properties:
       switched off before it may be powered again.
     minimum: 1
     maximum: 5000
-    default: 1000
 
 required:
   - compatible
