@@ -99,6 +99,19 @@ properties:
       - "#clock-cells"
     additionalProperties: false
 
+  aop-button:
+    type: object
+    description:
+      The iPhone 7's Home button service. The firmware reads the button's
+      force and touch sensor, decides the click and reports it.
+    properties:
+      compatible:
+        const: apple,t8010-aop-button
+
+    required:
+      - compatible
+    additionalProperties: false
+
 patternProperties:
   "^(accel|gyro|compass|pressure)$":
     type: object
