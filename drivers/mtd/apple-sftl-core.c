@@ -185,6 +185,8 @@ struct sftl_records {
 /* Media certification belongs to one cold scan and its selected generation. */
 struct sftl_reclaim_pool {
 	u16 lanes[SFTL_MAX_SUBBLOCKS];
+	DECLARE_BITMAP(boot_retired, SFTL_MAX_SUBBLOCKS);
+	DECLARE_BITMAP(saved_live, SFTL_MAX_SUBBLOCKS);
 	u32 context_site;	/* zero until a suitable site is held */
 	bool context_claimed;
 };
@@ -1180,6 +1182,8 @@ static int sftl_load_block_roles(struct apple_sftl *sftl, const u8 *meta, const 
 		u16 live = get_unaligned_le16(payload + 2);
 
 		if (selected) {
+			if (sftl->pool)
+				__assign_bit(block, sftl->pool->saved_live, live != 0);
 			/* 12H321 saves a former context site it has since filled
 			 * with data as context (its scan types it from its pages);
 			 * live pages then make it data, as for a free role.
@@ -2367,6 +2371,32 @@ static int sftl_ios_replay(struct apple_sftl *sftl, struct sftl_ios_scan *ios)
 	return 0;
 }
 
+/* 0x80dd65e4: remove every still-mapped block from the scanned type-3/6
+ * set after replay of both data and trims, including cross-superblock runs.
+ */
+static void sftl_retire_boot_data(struct apple_sftl *sftl)
+{
+	DECLARE_BITMAP(mapped, SFTL_MAX_BLOCKS) = {};
+	u32 block;
+
+	sftl_mark_mapped(sftl, mapped);
+	bitmap_andnot(sftl->pool->boot_retired, sftl->pool->boot_retired, mapped,
+		      SFTL_MAX_SUBBLOCKS);
+	for_each_set_bit(block, sftl->pool->boot_retired, sftl_data_limit(sftl)) {
+		u8 role = sftl->roles[block];
+
+		if (sftl->tolerated || test_bit(block, sftl->reserved) ||
+		    test_bit(block, sftl->vfl_reserved) || role == 5 ||
+		    role == SFTL_CONTEXT || role == 8 || role > SFTL_DIRTY_FREE) {
+			__clear_bit(block, sftl->pool->boot_retired);
+			continue;
+		}
+		sftl->roles[block] = SFTL_DIRTY_FREE;
+		/* A verified old BTOC supplies the effective flags during certification. */
+		sftl->block_flags[block] = 0;
+	}
+}
+
 /* The journal on profiles that replay as 12H321 does (ios_replay). */
 static int sftl_journal_ios(struct apple_sftl *sftl, const u8 *heads)
 {
@@ -2403,6 +2433,8 @@ static int sftl_journal_ios(struct apple_sftl *sftl, const u8 *heads)
 			ret = sftl_footer(sftl, head, block, pages, NULL, &floor, &ios);
 			if (ret)
 				goto out;
+			if (sftl->pool)
+				__set_bit(block, sftl->pool->boot_retired); /* scanned type 3 */
 			continue;
 		}
 		/* A first page that did not read: type 2 or 9, not replayed. */
@@ -2411,10 +2443,17 @@ static int sftl_journal_ios(struct apple_sftl *sftl, const u8 *heads)
 		ret = sftl_ios_open(sftl, &ios, head, block, pages, &dumps);
 		if (ret)
 			goto out;
+		/* An unclosed saved stream keeps its owner. The other open-scan
+		 * entries are type 6 and will never be appended to.
+		 */
+		if (sftl->pool && sftl->roles[block] != SFTL_OPEN_DATA)
+			__set_bit(block, sftl->pool->boot_retired);
 	}
 	ret = sftl_ios_replay(sftl, &ios);
 	if (ret)
 		goto out;
+	if (sftl->pool)
+		sftl_retire_boot_data(sftl);
 	/* Every sequence on the medium stays used; iOS accepts the gaps. */
 	sftl->journal_sequence = max(floor, ios.high);
 	sftl->sequence = sftl->journal_sequence;
@@ -2784,6 +2823,14 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		sftl_trace(sftl, "step 2 block heads ok: context %u, data %u, trim %u, blank/none %u",
 			   kinds[0], kinds[1], kinds[2], kinds[3]);
 	}
+	if (reclaim && geo == &sftl_16gb_n42 && sftl_writer_enabled(sftl) &&
+	    !sftl->vfl_degraded && provider->ops->erase_block) {
+		sftl->pool = kzalloc(sizeof(*sftl->pool), GFP_KERNEL);
+		if (!sftl->pool) {
+			ret = -ENOMEM;
+			goto failed;
+		}
+	}
 	ret = sftl_context(sftl, heads, &journal);
 	if (ret) {
 		sftl_trace(sftl, "step 3 context failed (%d)", ret);
@@ -2792,6 +2839,10 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	sftl_trace(sftl, "step 3 context ok: checkpoint sequence %llu, native %d, degraded %d, %u journal records from context",
 		   sftl->checkpoint_sequence, sftl->native_context, sftl->context_degraded,
 		   journal.count);
+	if (sftl->pool && (!sftl->native_context || sftl->context_degraded)) {
+		kfree(sftl->pool);
+		sftl->pool = NULL;
+	}
 	/* A map entry superseded by journal replay still belongs to the saved map. */
 	ret = sftl_journal(sftl, heads, &journal);
 	if (ret) {
@@ -2812,14 +2863,7 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		sftl->write_fence_end = 0;
 		sftl->nr_write_fence_more = 0;
 	}
-	if (reclaim && geo == &sftl_16gb_n42 && sftl_writer_enabled(sftl) &&
-	    sftl->native_context && !sftl->context_degraded && !sftl->vfl_degraded &&
-	    provider->ops->erase_block) {
-		sftl->pool = kzalloc(sizeof(*sftl->pool), GFP_KERNEL);
-		if (!sftl->pool) {
-			ret = -ENOMEM;
-			goto failed;
-		}
+	if (sftl->pool) {
 		mutex_lock(&sftl->lock);
 		sftl_scan_reuse(sftl);
 		mutex_unlock(&sftl->lock);
@@ -3343,7 +3387,8 @@ static bool sftl_reuse_available(struct apple_sftl *sftl, u32 block)
 		!test_bit(block, sftl->used) && !test_bit(block, sftl->reserved) &&
 		!test_bit(block, sftl->vfl_reserved) && !test_bit(block, sftl->checkpoint_used) &&
 		!test_bit(block, sftl->fallback_live) && !test_bit(block, sftl->abandoned) &&
-		!test_bit(block, sftl->torn);
+		!test_bit(block, sftl->torn) &&
+		(!sftl->pool || !test_bit(block, sftl->pool->saved_live));
 }
 
 static int sftl_blank_ends(struct apple_sftl *sftl, u32 block, bool *blank)
@@ -3415,6 +3460,10 @@ static void sftl_scan_reuse(struct apple_sftl *sftl)
 			continue;
 		}
 		if (blank) {
+			if (test_bit(block, sftl->pool->boot_retired)) {
+				invalid++;
+				continue;
+			}
 			blanks++;
 		} else {
 			struct apple_sftl_gc_block victim = {
@@ -4821,6 +4870,12 @@ static int sftl_ckpt_reconcile(struct apple_sftl *sftl, struct apple_sftl_snapsh
 			continue;
 		}
 
+		if (sftl->pool && test_bit(block, sftl->pool->boot_retired)) {
+			e[0] = SFTL_DIRTY_FREE;
+			e[1] = sftl->block_flags[block];
+			continue;
+		}
+
 		/*
 		 * A block the old table saves as context that starts with a data
 		 * record is a former context site iOS refilled with data; its
@@ -4952,7 +5007,9 @@ int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 	e = snap->opaque[layout.sb_start + new_ctx / (SFTL_CHUNK / 8)].data +
 	    (new_ctx % (SFTL_CHUNK / 8)) * 8;
 	if ((e[0] != SFTL_CLEAN_FREE &&
-	     !(e[0] == SFTL_DIRTY_FREE && test_bit(new_ctx, sftl->linux_erased))) ||
+	     !(e[0] == SFTL_DIRTY_FREE && test_bit(new_ctx, sftl->linux_erased)) &&
+	     !(sftl->pool && test_bit(new_ctx, sftl->pool->boot_retired) &&
+	       sftl->pool->context_claimed)) ||
 	    new_ctx == rep->old_ctx) {
 		ret = -EBADMSG;
 		goto out;
