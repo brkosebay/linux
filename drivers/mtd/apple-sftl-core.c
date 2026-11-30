@@ -191,6 +191,44 @@ struct sftl_records {
 #define SFTL_GC_SAVES 4U
 #define SFTL_N42_SAVES 8U
 
+/* Each reason has its own rate limit. Selection guards count once per block
+ * per recovered state; media checks count failed attempts.
+ */
+#define SFTL_GC_REFUSAL(reason) \
+	static ulong gc_refused_##reason; \
+	module_param(gc_refused_##reason, ulong, 0444); \
+	static inline int gc_refuse_##reason(u32 block, int err) \
+	{ \
+		gc_refused_##reason++; \
+		pr_info_ratelimited("apple-sftl: gc refused " #reason " block=%u ret=%d\n", \
+				    block, err); \
+		return err; \
+	}
+
+SFTL_GC_REFUSAL(footer_header)
+SFTL_GC_REFUSAL(footer_replica)
+SFTL_GC_REFUSAL(footer_runs)
+SFTL_GC_REFUSAL(record_kind)
+SFTL_GC_REFUSAL(fallback)
+SFTL_GC_REFUSAL(replay)
+SFTL_GC_REFUSAL(lanes)
+SFTL_GC_REFUSAL(quarantine)
+SFTL_GC_REFUSAL(owner)
+SFTL_GC_REFUSAL(source_read)
+SFTL_GC_REFUSAL(map)
+SFTL_GC_REFUSAL(source_lba)
+SFTL_GC_REFUSAL(landing)
+SFTL_GC_REFUSAL(checkpoint)
+
+static int sftl_gc_read_error(u32 block, int err)
+{
+	if (err == -ERANGE)
+		return gc_refuse_lanes(block, err);
+	if (err == -EBADMSG || err == -EOPNOTSUPP)
+		return gc_refuse_source_read(block, err);
+	return err;
+}
+
 enum sftl_media_kind {
 	SFTL_MEDIA_NONE,
 	SFTL_MEDIA_OPEN,
@@ -201,6 +239,7 @@ enum sftl_media_kind {
 /* Media certification belongs to one cold scan and its selected generation. */
 struct sftl_reclaim_pool {
 	DECLARE_BITMAP(gc_pending, SFTL_MAX_SUBBLOCKS); /* pinned until verified save */
+	DECLARE_BITMAP(gc_excluded, SFTL_MAX_SUBBLOCKS); /* selection guard already counted */
 	DECLARE_BITMAP(gc_landings, SFTL_MAX_SUBBLOCKS); /* protected for the batch */
 	DECLARE_BITMAP(gc_unsupported, SFTL_MAX_SUBBLOCKS); /* current donor state */
 	u32 gc_site, gc_landing, gc_count; /* batch checkpoint and current copy destination */
@@ -1970,7 +2009,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 		return SFTL_BAD(sftl, -EBADMSG, "summary block %u: meta %16ph, head %16ph", block,
 				footer_meta, head);
 	if (ios && sftl->pool) {
-		sftl->pool->media_kind[block] = head[0] == 1 && base ?
+		sftl->pool->media_kind[block] = (head[0] == 1 || head[0] == 2) && base ?
 			SFTL_MEDIA_DATA_FOOTER : SFTL_MEDIA_CLOSED;
 		ios->block_high = base + span - 1;
 	}
@@ -3503,9 +3542,32 @@ static void sftl_copy_map(struct apple_sftl *sftl, struct apple_sftl_snapshot *s
 	snapshot->logical_pages = sftl->geo->lpages;
 }
 
-/* Verify the native summary against every chunk it describes.  A cold loader
- * can skip old footers, but their claimed sequence ceiling alone cannot
- * authorize erase. Unknown record kinds remain on media.
+/* Every counted slot has a unique physical position in this BTOC. Equal
+ * totals prove it accounts for every map reference, including the hidden tail.
+ */
+static u32 sftl_gc_mapped_run(struct apple_sftl *sftl, u32 key, u32 address, u32 length)
+{
+	u32 matched = 0;
+
+	while (length) {
+		const struct sftl_run *run = sftl_find(sftl, key);
+		u32 n;
+
+		if (!run)
+			break;
+		n = min(length, run->end - key);
+		if (run->provider != SFTL_UNMAPPED && run->provider + key - run->start == address)
+			matched += n;
+		key += n;
+		address += n;
+		length -= n;
+	}
+	return matched;
+}
+
+/* The N42 transactional collector checks the BTOC against the map, then
+ * reads the mapped chunks. Immediate erase still needs the old per-chunk
+ * and replay-cutoff proof.
  */
 static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_block *victim,
 			      unsigned long deadline, bool relocate, u8 *footer,
@@ -3516,13 +3578,14 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 	unsigned int chunk;
 	u8 trailer[SFTL_META];
 	bool gc = relocate && media_flags && sftl->pool;
-	u64 cutoff = gc ? sftl->pool->oldest_base : sftl->checkpoint_start;
+	u64 cutoff = sftl->checkpoint_start;
+	u32 matched = 0;
 	u64 base;
 	int ret;
 
 	ret = sftl_read_address(sftl, first + capacity - 4, &chunk);
 	if (ret)
-		return ret;
+		return gc ? sftl_gc_read_error(victim->block, ret) : ret;
 	memcpy(trailer, sftl->oob, SFTL_META);
 	chunks = get_unaligned_le16(trailer + 12);
 	if (media_flags && chunks == 0xffff)
@@ -3534,18 +3597,26 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 	    (sftl->native_context && !media_flags &&
 	     ((trailer[1] & 1) || sftl->block_flags[victim->block] != trailer[1])) ||
 	    get_unaligned_le16(trailer + 14) != 0xffff || !base || !span ||
-	    base + span - 1 >= cutoff)
+	    base + span > SFTL_SEQUENCE + 1)
+		return gc ? gc_refuse_footer_header(victim->block, -EOPNOTSUPP) : -EOPNOTSUPP;
+	if (!gc && base + span - 1 >= cutoff)
 		return -EOPNOTSUPP;
+	/* A replacement supersedes the selected map and its replay together.
+	 * A retained older base may still replay even an unmapped trim.
+	 */
+	if (gc && ((!cutoff && base + span >= sftl->pool->oldest_base) ||
+		   base + span - 1 > sftl->sequence))
+		return gc_refuse_replay(victim->block, -EOPNOTSUPP);
 	/* 12H321 skips only an exclusive end strictly below the replay base. */
-	if (media_flags && base + span >= cutoff)
+	if (!gc && media_flags && base + span >= cutoff)
 		return -EOPNOTSUPP;
 	for (i = 0; i < chunks; i += 4) {
 		ret = sftl_read_address(sftl, first + capacity - chunks + i, &chunk);
 		if (ret)
-			return ret;
+			return gc ? sftl_gc_read_error(victim->block, ret) : ret;
 		for (chunk = 0; chunk < 4; chunk++)
 			if (memcmp(sftl->oob + chunk * SFTL_META, trailer, SFTL_META))
-				return -EBADMSG;
+				return gc ? gc_refuse_footer_replica(victim->block, -EBADMSG) : -EBADMSG;
 		memcpy(footer + i * SFTL_CHUNK, sftl->page, APPLE_PPN_PAGE_SIZE);
 	}
 	for (i = 0; i < chunks * SFTL_CHUNK; i += SFTL_META) {
@@ -3556,9 +3627,11 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 
 		if (!length) {
 			if (position != capacity - chunks)
-				return -EBADMSG;
+				return gc ? gc_refuse_footer_runs(victim->block, -EBADMSG) : -EBADMSG;
+			if (gc && matched != sftl->pool->valid[victim->block])
+				return gc_refuse_map(victim->block, -EBADMSG);
 			if (media_flags) {
-				if (span != previous_end && span - previous_end != chunks)
+				if (!gc && span != previous_end && span - previous_end != chunks)
 					return -EBADMSG;
 				*media_flags = (chunks << 1) | (trailer[1] & 1);
 			}
@@ -3568,7 +3641,22 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 		}
 		if ((!position && relative) || relative < previous_end || relative >= span ||
 		    length > span - relative || length > capacity - chunks - position)
-			return -EBADMSG;
+			return gc ? gc_refuse_footer_runs(victim->block, -EBADMSG) : -EBADMSG;
+		if (gc) {
+			/* 0x80dd2ed0 walks the BTOC, reading payload only for
+			 * still-mapped data. Pads and trims have no mapped LBA;
+			 * their replay effect survives until the verified save.
+			 */
+			if (key < sftl->geo->lpages && length <= sftl->geo->lpages - key)
+				matched += sftl_gc_mapped_run(sftl, key, first + position, length);
+			else if (key == SFTL_TOK_UECC || key == SFTL_TOK_BLANK)
+				return gc_refuse_quarantine(victim->block, -EBADMSG);
+			else if (key != SFTL_PAD && key != SFTL_TRIM)
+				return gc_refuse_record_kind(victim->block, -EOPNOTSUPP);
+			position += length;
+			previous_end = relative + length;
+			continue;
+		}
 		if (key >= sftl->geo->lpages || length > sftl->geo->lpages - key)
 			return -EOPNOTSUPP;
 		for (j = 0; j < length; j++, position++) {
@@ -3585,23 +3673,22 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 			meta = sftl->oob + (position % 4) * SFTL_META;
 			/* Recognized native classes outside this operation are ineligible. */
 			if ((meta[0] == 2 && !meta[1]) ||
-			    (!gc && relocate && meta[0] == 1 && meta[1] == 1))
+			    (relocate && meta[0] == 1 && meta[1] == 1))
 				return -EOPNOTSUPP;
 			if (meta[0] != 1 || meta[1] > 1 ||
 			    sftl_sequence(meta) != seq ||
-			    (gc ? get_unaligned_le32(meta + 12) > seq >> 16 :
-			     !sftl_user_epoch_valid(sftl, meta, seq)) ||
+			    !sftl_user_epoch_valid(sftl, meta, seq) ||
 			    get_unaligned_le32(meta + 8) != key + j || high > seq >> 16)
 				return -EBADMSG;
 			/* A move preserves the individual verified OOB epoch. Other
 			 * users of this proof require agreement with the summary.
 			 */
-			if (!gc && get_unaligned_le32(meta + 12) != high)
+			if (get_unaligned_le32(meta + 12) != high)
 				return -EOPNOTSUPP;
 		}
 		previous_end = relative + length;
 	}
-	return -EBADMSG;
+	return gc ? gc_refuse_footer_runs(victim->block, -EBADMSG) : -EBADMSG;
 }
 
 static int sftl_block_blank(struct apple_sftl *sftl, u32 block, unsigned long deadline,
@@ -4115,6 +4202,8 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 	sftl->wear[block]++;
 	__set_bit(block, sftl->linux_erased);
 	if (pool) {
+		pool->media_kind[block] = SFTL_MEDIA_NONE;
+		pool->media_high[block] = 0;
 		sftl->block_flags[block] = 0;
 		__clear_bit(block, sftl->old_closed);
 		__clear_bit(block, sftl->candidates);
@@ -4920,7 +5009,7 @@ stop:
  * the user epoch it was first written with; every other record carries the
  * epoch of its new sequence.
  */
-static void sftl_stamp_page_at(struct apple_sftl *sftl, u8 *oob, bool relocated, u64 base)
+static void sftl_stamp_page_at(struct apple_sftl *sftl, u8 *oob, bool relocated, bool gc, u64 base)
 {
 	unsigned int chunk;
 
@@ -4931,14 +5020,9 @@ static void sftl_stamp_page_at(struct apple_sftl *sftl, u8 *oob, bool relocated,
 			    get_unaligned_le32(meta + 8) < sftl->geo->lpages;
 
 		put_unaligned_le64(sequence << 16 | get_unaligned_le16(meta), meta);
-		if (!keep)
+		if (!gc && !keep)
 			put_unaligned_le32(sequence >> 16, meta + 12);
 	}
-}
-
-static void sftl_stamp_page(struct apple_sftl *sftl, u8 *oob, bool relocated)
-{
-	sftl_stamp_page_at(sftl, oob, relocated, sftl->sequence);
 }
 
 /* A page programmed at the append point (@address) goes into the map and
@@ -4998,7 +5082,7 @@ static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob,
 	}
 	if (sftl->sequence > SFTL_SEQUENCE - 4)
 		return -EOVERFLOW;
-	sftl_stamp_page(sftl, oob, relocated);
+	sftl_stamp_page_at(sftl, oob, relocated, victim != 0, sftl->sequence);
 	address = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
 	ret = sftl_program_address(sftl, address, page, oob);
 	if (ret)
@@ -5082,18 +5166,22 @@ static int sftl_load_move(struct apple_sftl *sftl, const u32 *keys, u32 count, u
 
 		if (!run || run->provider == SFTL_UNMAPPED ||
 		    (victim && (run->provider + key - run->start) / sftl_stride(sftl) != victim))
-			return -EBADMSG;
+			return victim ? gc_refuse_map(victim, -EBADMSG) : -EBADMSG;
 		ret = sftl_read_address(sftl, run->provider + key - run->start, &chunk);
 		if (ret)
-			return ret;
+			return victim ? sftl_gc_read_error(victim, ret) : ret;
 		meta = sftl->oob + chunk * SFTL_META;
-		if ((meta[0] != 1 && meta[0] != 2) || get_unaligned_le32(meta + 8) != key)
-			return -EBADMSG;
-		if (victim && (meta[0] != 1 || meta[1] > 1 || !sftl_sequence(meta) ||
-			       get_unaligned_le32(meta + 12) > sftl_sequence(meta) >> 16))
-			return -EBADMSG;
+		if (meta[0] != 1 && meta[0] != 2)
+			return victim ? gc_refuse_record_kind(victim, -EBADMSG) : -EBADMSG;
+		if (get_unaligned_le32(meta + 8) != key)
+			return victim ? gc_refuse_source_lba(victim, -EBADMSG) : -EBADMSG;
 		memcpy(sftl->move + c * SFTL_CHUNK, sftl->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
 		memcpy(sftl->move_oob + c * SFTL_META, meta, SFTL_META);
+		/* s_write_stamp_relocated_meta (12H321): keep the subtype,
+		 * LBA and user word; type 2 denotes the final internal LBA.
+		 */
+		if (victim)
+			sftl->move_oob[c * SFTL_META] = key == sftl->geo->lpages - 1 ? 2 : 1;
 	}
 	return 0;
 }
@@ -5150,6 +5238,38 @@ static int sftl_append(struct apple_sftl *sftl, const u8 *page, u8 *oob, bool re
     IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
 static int sftl_gc_save(struct apple_sftl *sftl);
 
+/* A native data header and closed footer can supersede an old saved data
+ * role. Physical ownership, read failures and older recovery roots still win.
+ */
+static bool sftl_gc_excluded(struct apple_sftl *sftl, u32 block)
+{
+	struct sftl_reclaim_pool *pool = sftl->pool;
+	bool counted = test_bit(block, pool->gc_excluded);
+	u8 role = sftl->roles[block];
+
+	if (!sftl->lanes[block] || test_bit(block, sftl->unknown_lane_flags)) {
+		if (!counted)
+			gc_refuse_lanes(block, -ERANGE);
+	} else if (test_bit(block, sftl->abandoned) || test_bit(block, sftl->head_unread) ||
+		   test_bit(block, sftl->torn) || sftl->wear[block] >= 0xfffe) {
+		if (!counted)
+			gc_refuse_quarantine(block, -EOPNOTSUPP);
+	} else if (test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
+		   role == 5 || role == SFTL_CONTEXT || role == 8 || role > SFTL_DIRTY_FREE ||
+		   (!test_bit(block, pool->runtime_data) &&
+		    pool->media_kind[block] != SFTL_MEDIA_DATA_FOOTER)) {
+		if (!counted)
+			gc_refuse_owner(block, -EOPNOTSUPP);
+	} else if (test_bit(block, sftl->fallback_live)) {
+		if (!counted)
+			gc_refuse_fallback(block, -EOPNOTSUPP);
+	} else {
+		return false;
+	}
+	__set_bit(block, pool->gc_excluded);
+	return true;
+}
+
 static u32 sftl_gc_pick(struct apple_sftl *sftl, u32 room)
 {
 	struct sftl_reclaim_pool *pool = sftl->pool;
@@ -5160,17 +5280,18 @@ static u32 sftl_gc_pick(struct apple_sftl *sftl, u32 room)
 		u32 capacity = sftl_slots(sftl, sftl->lanes[block]);
 		u32 valid = pool->valid[block], score;
 
-		if (!capacity || round_up(valid, 4U) > room ||
+		if (!test_bit(block, pool->runtime_data) &&
+		    pool->media_kind[block] != SFTL_MEDIA_DATA_FOOTER &&
+		    sftl->roles[block] != SFTL_CLOSED_DATA)
+			continue;
+		if (test_bit(block, pool->gc_pending) || test_bit(block, pool->gc_landings) ||
+		    block == sftl->append_block || block == pool->gc_site ||
+		    block == pool->context_site || block == sftl->spare ||
+		    sftl_gc_excluded(sftl, block))
+			continue;
+		if (round_up(valid, 4U) > room ||
 		    round_up(valid, 4U) + sftl->geo->footer_max >= capacity ||
-		    sftl->roles[block] != SFTL_CLOSED_DATA ||
-		    (!test_bit(block, pool->runtime_data) && !test_bit(block, sftl->old_closed)) ||
-		    block == sftl->append_block || block == sftl->spare ||
-		    block == pool->context_site || block == pool->gc_site ||
-		    test_bit(block, pool->gc_landings) || test_bit(block, pool->gc_pending) ||
-		    test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
-		    test_bit(block, sftl->unknown_lane_flags) || test_bit(block, sftl->abandoned) ||
-		    test_bit(block, sftl->head_unread) || test_bit(block, sftl->torn) ||
-		    test_bit(block, sftl->fallback_live) || sftl->wear[block] >= 0xfffe)
+		    (!valid && pool->lanes[block] && sftl_reuse_available(sftl, block)))
 			continue;
 		if (test_bit(block, pool->gc_unsupported)) {
 			skipped = true;
@@ -5199,7 +5320,8 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 	int ret = 0;
 
 	gc_victims++;
-	if (!test_bit(block, pool->runtime_data)) {
+	if (!sftl->checkpoint_start || !test_bit(block, pool->runtime_data) ||
+	    !test_bit(block, sftl->linux_erased)) {
 		footer = kvmalloc(sftl->geo->footer_max * SFTL_CHUNK, GFP_NOIO);
 		if (!footer) {
 			ret = -ENOMEM;
@@ -5214,7 +5336,7 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 	if (ret)
 		goto out;
 	if (count != before) {
-		ret = -EBADMSG;
+		ret = gc_refuse_map(block, -EBADMSG);
 		goto check_donor;
 	}
 	/* Suppress runtime retirement even for replay-only donors until their
@@ -5230,12 +5352,15 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 		if (ret)
 			break;
 		ret = sftl_append_once(sftl, sftl->move, sftl->move_oob, true, block);
-		if (ret)
+		if (ret) {
+			if (ret == -EBADMSG || ret == -ERANGE || ret == -EOPNOTSUPP)
+				gc_refuse_landing(block, ret);
 			goto unpin;
+		}
 		moved += min(4U, count - moved);
 	}
 	if (!ret && (pool->valid[block] || sftl_block_mapped(sftl, block)))
-		ret = -EBADMSG;
+		ret = gc_refuse_map(block, -EBADMSG);
 	if (!ret) {
 		sftl->block_flags[block] = flags;
 		pool->gc_count++;
@@ -5590,7 +5715,7 @@ static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u
 		for (chunk = 0; chunk < 4; chunk++)
 			sftl_data_meta(oob + chunk * SFTL_META, 0,
 				       logical_page + 4 * k + min(chunk, n - 1));
-		sftl_stamp_page_at(sftl, oob, false, base + 4 * k);
+		sftl_stamp_page_at(sftl, oob, false, false, base + 4 * k);
 		prog[k].data = page;
 		prog[k].oob = oob;
 		prog[k].ret = 0;
@@ -6353,6 +6478,8 @@ static int sftl_gc_save(struct apple_sftl *sftl)
 
 	mutex_lock(&sftl_save_lock);
 	ret = sftl_write_checkpoint_locked(sftl, &report, true);
+	if (ret == -EOPNOTSUPP || ret == -EBADMSG || ret == -ERANGE)
+		gc_refuse_checkpoint(report.new_ctx == U32_MAX ? sftl->pool->gc_site : report.new_ctx, ret);
 	mutex_unlock(&sftl_save_lock);
 	return ret;
 }
