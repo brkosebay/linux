@@ -3428,6 +3428,18 @@ struct t16_fixture {
 	bool summary_own_span;	/* the new block's span counts its summary */
 	bool new_block;
 	bool open_repeat;	/* an open block starts on the summary's last sequence */
+	/* 12H321 replay cases: chunks of open blocks (T16_OPEN and above). */
+	const struct t16_chunk *chunks;
+	u32 nr_chunks;
+	u32 uecc_block, uecc_position;	/* position + 1 reads status 44 */
+};
+
+struct t16_chunk {
+	u32 block, slot;
+	u8 kind, flags, fill;
+	u64 seq;
+	u32 key, user;
+	u32 trim_start, trim_length;
 };
 
 static unsigned int t16_lanes(u32 block)
@@ -3624,6 +3636,24 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		put_unaligned_le32(T16_OPEN_LBA + slot, payload);
 		t16_meta(meta, 1, 0, sequence, T16_OPEN_LBA + slot, sequence >> 16);
 	}
+	if (block >= T16_OPEN) {
+		u32 i;
+
+		for (i = 0; i < f->nr_chunks; i++) {
+			const struct t16_chunk *c = &f->chunks[i];
+
+			if (c->block != block || c->slot != slot)
+				continue;
+			memset(payload, c->fill, 4096);
+			put_unaligned_le32(c->key, payload);
+			if (c->key == 0xffff0001) {
+				put_unaligned_le32(1, payload);
+				put_unaligned_le32(c->trim_start, payload + 4);
+				put_unaligned_le32(c->trim_length, payload + 8);
+			}
+			t16_meta(meta, c->kind, c->flags, c->seq, c->key, c->user);
+		}
+	}
 }
 
 static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
@@ -3653,6 +3683,9 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 			 data + chunk * 4096, oob + chunk * 16);
 	if (memchr_inv(oob, 0xff, APPLE_PPN_OOB_SIZE))
 		*status = 0x40;
+	/* A page that does not decode: H2FMI hands back its status alone. */
+	if (block == f->uecc_block && page * width + index + 1 == f->uecc_position)
+		*status = 0x44;
 	return 0;
 }
 
@@ -3799,6 +3832,257 @@ static void sftl_test_n42_repeated_sequence(struct kunit *test)
 	t16_expect_page(test, sftl, T16_OPEN_LBA + 3, 'r', T16_OPEN_LBA + 3);
 	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
 	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+/* The iPhone 5 geometry on the 16 GB fixture. */
+static void t16_n42(struct t16_fixture *f)
+{
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+}
+
+/* The last sequence the fixture's new block and its summary use. */
+static u64 t16_last(void)
+{
+	return T16_CONTEXT_BASE + T16_RECORDS + t16_new_slots() + T16_SUMMARY - 1;
+}
+
+static struct apple_sftl_inspect *t16_inspect(struct kunit *test, struct apple_sftl *sftl)
+{
+	struct apple_sftl_inspect *insp = kunit_kzalloc(test, sizeof(*insp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, insp);
+	KUNIT_ASSERT_EQ(test, apple_sftl_inspect(sftl, 0, insp, NULL), 0);
+	return insp;
+}
+
+static void t16_expect_unmapped(struct kunit *test, struct apple_sftl *sftl, u32 lba)
+{
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, lba, data), 0);
+	KUNIT_EXPECT_TRUE(test, !memchr_inv(data, 0, 4096));
+}
+
+/*
+ * 12H321 garbage collection copies data with subtype 1 and keeps the
+ * original write's user epoch; after the checkpoint such copies replay
+ * like any data (s_btoc_read checks neither). A kind-2 subtype-1 chunk with
+ * a real LBA is data too; the later copy of the hidden LBA wins. The P105
+ * 16 GB profile keeps refusing the medium.
+ */
+static void sftl_test_n42_ios_relocated_copy(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u64 s = t16_last() + 1;
+	const struct t16_chunk chunks[] = {
+		{ T16_OPEN, 0, 1, 1, 'm', s + 0, T16_NEW_LBA + 0, 3 },
+		{ T16_OPEN, 1, 1, 1, 'm', s + 1, T16_NEW_LBA + 1, 3 },
+		{ T16_OPEN, 2, 1, 1, 'm', s + 2, T16_NEW_LBA + 2, 3 },
+		{ T16_OPEN, 3, 1, 1, 'm', s + 3, T16_NEW_LBA + 3, 3 },
+		{ T16_OPEN, 4, 2, 1, 'g', s + 4, T16_LPAGES - 1, (s + 4) >> 16 },
+		{ T16_OPEN, 5, 2, 1, 'h', s + 5, T16_LPAGES - 1, (s + 5) >> 16 },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_LT(test, 3U, (u32)(s >> 16));
+	f->chunks = chunks;
+	f->nr_chunks = ARRAY_SIZE(chunks);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+
+	t16_n42(f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.tolerated);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, s + 5);
+	KUNIT_EXPECT_EQ(test, info.sequence, s + 5);
+	KUNIT_EXPECT_EQ(test, t16_inspect(test, sftl)->nr_torn, 0U);
+	t16_expect_page(test, sftl, T16_NEW_LBA, 'm', T16_NEW_LBA);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'm', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 4, 'n', T16_NEW_LBA + 4);
+	t16_expect_page(test, sftl, T16_LPAGES - 1, 'h', T16_LPAGES - 1);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Sequence gaps replay as they are (s_cxt_replay_streams has no contiguity
+ * check): here 568 sequences are missing before an open block that also
+ * holds a trim. The next write goes after the highest sequence.
+ */
+static void sftl_test_n42_ios_gap(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u64 s = t16_last() + 1 + 568;
+	const struct t16_chunk chunks[] = {
+		{ T16_OPEN, 0, 1, 0, 'p', s + 0, T16_OPEN_LBA + 0, (s + 0) >> 16 },
+		{ T16_OPEN, 1, 1, 0, 'p', s + 1, T16_OPEN_LBA + 1, (s + 1) >> 16 },
+		{ T16_OPEN, 2, 1, 0, 'p', s + 2, T16_OPEN_LBA + 2, (s + 2) >> 16 },
+		{ T16_OPEN, 3, 1, 0, 'p', s + 3, T16_OPEN_LBA + 3, (s + 3) >> 16 },
+		{ T16_OPEN, 4, 2, 0, 0, s + 4, 0xffff0001, (s + 4) >> 16, T16_NEW_LBA + 5, 1 },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->chunks = chunks;
+	f->nr_chunks = ARRAY_SIZE(chunks);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+
+	t16_n42(f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.tolerated);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, s + 4);
+	KUNIT_EXPECT_EQ(test, info.sequence, s + 4);
+	t16_expect_page(test, sftl, T16_OPEN_LBA, 'p', T16_OPEN_LBA);
+	t16_expect_page(test, sftl, T16_OPEN_LBA + 3, 'p', T16_OPEN_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 4, 'n', T16_NEW_LBA + 4);
+	t16_expect_unmapped(test, sftl, T16_NEW_LBA + 5);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 6, 'n', T16_NEW_LBA + 6);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Two copies of one LBA in two open blocks: the higher sequence wins, not
+ * the block replayed last, nor the newer user epoch.
+ */
+static void sftl_test_n42_ios_conflict_order(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u64 s = t16_last() + 1;
+	const struct t16_chunk chunks[] = {
+		{ T16_OPEN + 1, 0, 1, 0, 'a', s + 0, 3100, (s + 0) >> 16 },
+		{ T16_OPEN + 1, 1, 1, 0, 'a', s + 1, 3101, (s + 1) >> 16 },
+		{ T16_OPEN + 1, 2, 1, 0, 'a', s + 2, 3102, (s + 2) >> 16 },
+		{ T16_OPEN + 1, 3, 1, 0, 'a', s + 3, 3103, (s + 3) >> 16 },
+		{ T16_OPEN + 1, 4, 1, 1, 'z', s + 20, 3200, 1 },
+		{ T16_OPEN, 0, 1, 0, 'y', s + 4, 3200, (s + 4) >> 16 },
+		{ T16_OPEN, 1, 1, 0, 'b', s + 5, 3300, (s + 5) >> 16 },
+		{ T16_OPEN, 2, 1, 0, 'b', s + 6, 3301, (s + 6) >> 16 },
+		{ T16_OPEN, 3, 1, 0, 'b', s + 7, 3302, (s + 7) >> 16 },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->chunks = chunks;
+	f->nr_chunks = ARRAY_SIZE(chunks);
+	t16_n42(f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, s + 20);
+	KUNIT_EXPECT_EQ(test, t16_inspect(test, sftl)->nr_equal, 0U);
+	t16_expect_page(test, sftl, 3200, 'z', 3200);
+	t16_expect_page(test, sftl, 3103, 'a', 3103);
+	t16_expect_page(test, sftl, 3302, 'b', 3302);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * Data in an open block below the highest data end so far is a media error
+ * ("weaveSeq non-monotonic, treating as media error"): not applied, and
+ * with no block left to enter a stream, replay stops there.
+ */
+static void sftl_test_n42_ios_non_monotonic(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	struct apple_sftl_inspect *insp;
+	u64 s = t16_last() + 1;
+	const struct t16_chunk chunks[] = {
+		{ T16_OPEN + 1, 0, 1, 0, 'a', s + 0, 3100, (s + 0) >> 16 },
+		{ T16_OPEN + 1, 1, 1, 0, 'a', s + 1, 3101, (s + 1) >> 16 },
+		{ T16_OPEN + 1, 2, 1, 0, 'a', s + 2, 3102, (s + 2) >> 16 },
+		{ T16_OPEN + 1, 3, 1, 0, 'a', s + 3, 3103, (s + 3) >> 16 },
+		{ T16_OPEN, 0, 1, 0, 'x', s + 2, 3400, (s + 2) >> 16 },
+		{ T16_OPEN, 1, 1, 0, 'x', s + 3, 3401, (s + 3) >> 16 },
+		{ T16_OPEN, 2, 1, 0, 'w', s + 10, 3500, (s + 10) >> 16 },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->chunks = chunks;
+	f->nr_chunks = ARRAY_SIZE(chunks);
+	t16_n42(f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	insp = t16_inspect(test, sftl);
+	KUNIT_EXPECT_EQ(test, insp->nr_equal, 1U);
+	KUNIT_EXPECT_EQ(test, insp->nr_torn, 1U);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, s + 10);
+	t16_expect_page(test, sftl, 3100, 'a', 3100);
+	t16_expect_page(test, sftl, 3103, 'a', 3103);
+	t16_expect_unmapped(test, sftl, 3400);
+	t16_expect_unmapped(test, sftl, 3401);
+	t16_expect_unmapped(test, sftl, 3500);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * A page that does not decode, then more data in the same open block. The
+ * load goes on. With every block already in a stream the uECC token stops
+ * replay ("exiting early to be coherent"); with blocks still to come it is
+ * passed over and the data after it is applied.
+ */
+static void sftl_test_n42_ios_uecc_then_data(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u64 s = t16_last() + 1;
+	struct t16_chunk *chunks = kunit_kcalloc(test, 20, sizeof(*chunks), GFP_KERNEL);
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, chunks);
+	for (i = 0; i < 8; i++)
+		chunks[i] = (struct t16_chunk) { T16_OPEN, i, 1, 0, 'p', s + i, 3000 + i,
+						 (s + i) >> 16 };
+	for (i = 12; i < 16; i++)
+		chunks[i - 4] = (struct t16_chunk) { T16_OPEN, i, 1, 0, 'q', s + i, 3000 + i,
+						     (s + i) >> 16 };
+	f->chunks = chunks;
+	f->nr_chunks = 12;
+	f->uecc_block = T16_OPEN;
+	f->uecc_position = 3;
+	KUNIT_EXPECT_LT(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+
+	t16_n42(f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.tolerated);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, s + 15);
+	KUNIT_EXPECT_EQ(test, t16_inspect(test, sftl)->nr_torn, 1U);
+	t16_expect_page(test, sftl, 3000, 'p', 3000);
+	t16_expect_page(test, sftl, 3007, 'p', 3007);
+	t16_expect_unmapped(test, sftl, 3012);
+	t16_expect_unmapped(test, sftl, 3015);
+	apple_sftl_free(sftl);
+
+	/* Four more open blocks after it: the token no longer ends replay. */
+	for (i = 0; i < 4; i++)
+		chunks[12 + i] = (struct t16_chunk) { T16_OPEN + 1 + i, 0, 1, 0, 'e',
+						      s + 20 + i, 3600 + i, (s + 20 + i) >> 16 };
+	f->nr_chunks = 16;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, s + 23);
+	KUNIT_EXPECT_EQ(test, t16_inspect(test, sftl)->nr_torn, 1U);
+	t16_expect_page(test, sftl, 3007, 'p', 3007);
+	t16_expect_page(test, sftl, 3012, 'q', 3012);
+	t16_expect_page(test, sftl, 3015, 'q', 3015);
+	t16_expect_page(test, sftl, 3600, 'e', 3600);
+	t16_expect_page(test, sftl, 3603, 'e', 3603);
 	apple_sftl_free(sftl);
 }
 
@@ -4777,6 +5061,11 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_second_bootstrap),
 	KUNIT_CASE(sftl_test_16gb_context_rules),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
+	KUNIT_CASE(sftl_test_n42_ios_relocated_copy),
+	KUNIT_CASE(sftl_test_n42_ios_gap),
+	KUNIT_CASE(sftl_test_n42_ios_conflict_order),
+	KUNIT_CASE(sftl_test_n42_ios_non_monotonic),
+	KUNIT_CASE(sftl_test_n42_ios_uecc_then_data),
 	KUNIT_CASE(sftl_test_n42_vfl_single_bank_healthy),
 	KUNIT_CASE(sftl_test_n42_writer_append_and_gc),
 	KUNIT_CASE(sftl_test_n42_write_fence_and_pattern),

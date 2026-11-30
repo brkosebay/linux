@@ -96,6 +96,12 @@ struct sftl_geometry {
 	 * stale context sites at boot and reuses them for data.
 	 */
 	bool stale_context_role;
+	/*
+	 * Replay the journal as 12H321 does (sftl_journal_ios): blocks in
+	 * order of their first sequence, four streams merged by sequence,
+	 * gaps accepted, record validity from type and LBA alone.
+	 */
+	bool ios_replay;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -148,7 +154,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.writer = IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST),
 	.summary_sequences = true,
 	.unmeasured = true, .lwvm_pieces = true, .equal_sequences = true,
-	.torn_in_place = true, .stale_context_role = true,
+	.torn_in_place = true, .stale_context_role = true, .ios_replay = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -239,6 +245,10 @@ struct apple_sftl {
 	 */
 	bool reuse_dirty;
 	u32 reused;
+	/* sftl_journal_ios: blocks whose first page did not read (12H321
+	 * types them 2 or 9 unless their last page is a summary).
+	 */
+	DECLARE_BITMAP(head_unread, SFTL_MAX_BLOCKS);
 	DECLARE_BITMAP(linux_erased, SFTL_MAX_SUBBLOCKS);
 	DECLARE_BITMAP(fallback_live, SFTL_MAX_SUBBLOCKS);
 };
@@ -1666,9 +1676,76 @@ static int sftl_remember_user_seq(struct apple_sftl *sftl, u32 block, const u8 *
 	return 0;
 }
 
-static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
-		       u32 pages, struct sftl_records *journal, u64 *floor)
+/*
+ * 12H321 journal replay (sftl_journal_ios). The records of one block, as
+ * its block TOC lists them (s_btoc_read, 0x80dcf0f8): a closed block's
+ * summary entries, or runs built from an open block's chunk metadata.
+ * A run is one LBA (or token) range with consecutive sequences; seq is
+ * absolute. Tokens: SFTL_TOK_UECC for a chunk the scan could not use,
+ * SFTL_TOK_BLANK for an erased chunk.
+ */
+#define SFTL_TOK_UECC	0xffffff00U
+#define SFTL_TOK_BLANK	0xffffffffU
+#define SFTL_IOS_STREAMS 4U	/* min(4, S+0xebc = 6) in s_cxt_replay_streams */
+#define SFTL_IOS_BATCH	256U	/* chunks per metadata batch in s_btoc_read */
+#define SFTL_IOS_BATCH_BLANKS 64U
+
+struct sftl_ios_run {
+	u64 seq;
+	u32 key, address, count;
+};
+
+struct sftl_ios_block {
+	u64 base, end;		/* first sequence; base + span, or U64_MAX if open */
+	u32 block, first, nr;	/* runs[first .. first + nr) */
+	bool closed;
+};
+
+struct sftl_ios_scan {
+	struct sftl_ios_run *runs;
+	u32 nr_runs, capacity;
+	struct sftl_ios_block *blocks;
+	u32 nr_blocks;
+	u64 threshold;		/* the loaded context's base sequence */
+	u64 high;		/* highest sequence of a usable record */
+};
+
+static int sftl_ios_add(struct sftl_ios_scan *ios, u64 seq, u32 key, u32 address, u32 count)
 {
+	struct sftl_ios_run *new;
+	u32 capacity;
+
+	if (ios->nr_runs == SFTL_MAX_PROVIDER)
+		return -E2BIG;
+	if (ios->nr_runs == ios->capacity) {
+		capacity = min_t(u32, max(ios->capacity * 2, 1024U), SFTL_MAX_PROVIDER);
+		new = kvrealloc(ios->runs, array_size(capacity, sizeof(*new)), GFP_KERNEL);
+		if (!new)
+			return -ENOMEM;
+		ios->runs = new;
+		ios->capacity = capacity;
+	}
+	ios->runs[ios->nr_runs++] = (struct sftl_ios_run) {
+		.seq = seq, .key = key, .address = address, .count = count,
+	};
+	if (key < SFTL_TOK_UECC)
+		ios->high = max(ios->high, seq + count - 1);
+	return 0;
+}
+
+/*
+ * With ios set (12H321 replay), the summary's entries become the block's
+ * runs as they stand: s_btoc_read reads no chunk metadata of a closed
+ * block, so trim chunks are not checked here, and the summary's own
+ * sequences are no records. A block whose summary ends below the loaded
+ * context's base sequence is skipped, as s_cxt_replay_streams skips its
+ * diff entry.
+ */
+static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
+		       u32 pages, struct sftl_records *journal, u64 *floor,
+		       struct sftl_ios_scan *ios)
+{
+	bool covered = false;
 	u8 footer_meta[16];
 	u8 *footer;
 	u32 chunks, span, index, position = 0, relative_end = 0;
@@ -1690,7 +1767,9 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	if (base + span - 1 <= sftl->checkpoint_sequence) {
 		if (head[0] == 1 && base && base + span - 1 < sftl->checkpoint_start)
 			__set_bit(block, sftl->old_closed);
-		return 0;
+		if (!ios || base + span < ios->threshold)
+			return 0;
+		covered = true;
 	}
 	footer = kmalloc(chunks * SFTL_CHUNK, GFP_KERNEL);
 	if (!footer)
@@ -1707,6 +1786,11 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 			}
 		memcpy(footer + index * APPLE_PPN_PAGE_SIZE, sftl->page, APPLE_PPN_PAGE_SIZE);
 	}
+	if (ios)
+		ios->blocks[ios->nr_blocks++] = (struct sftl_ios_block) {
+			.base = base, .end = base + span, .block = block,
+			.first = ios->nr_runs, .closed = true,
+		};
 	for (index = 0; index < chunks * SFTL_CHUNK; index += 16) {
 		u32 relative = get_unaligned_le32(footer + index);
 		u32 key = get_unaligned_le32(footer + index + 8);
@@ -1723,6 +1807,23 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 			goto out;
 		}
 		relative_end = relative + length;
+		if (ios) {
+			u32 address = block * sftl_stride(sftl) + position;
+
+			/* s_btoc_read: "0 == btoc->weaveSeqAdd" (panic). */
+			if ((!index && relative) ||
+			    (key < 0xffff0000 && key + (length - 1) < key)) {
+				ret = SFTL_BAD(sftl, -EBADMSG, "summary block %u entry %u: relative %u key %#x length %u",
+					       block, index / 16, relative, key, length);
+				goto out;
+			}
+			ret = sftl_ios_add(ios, base + relative, key, address, length);
+			if (ret)
+				goto out;
+			ios->blocks[ios->nr_blocks - 1].nr++;
+			position += length;
+			continue;
+		}
 		for (offset = 0; offset < length; offset++, position++) {
 			u64 sequence = base + relative + offset;
 			u32 actual_key = key >= 0xffff0000 ? key : key + offset;
@@ -1767,7 +1868,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	/* 12H321 summaries can count their own chunks after the last run. The
 	 * sequences belong to the summary and to no record of another block.
 	 */
-	if (sftl->geo->summary_sequences && span == relative_end + chunks) {
+	if (!ios && sftl->geo->summary_sequences && span == relative_end + chunks) {
 		u32 address = block * sftl_stride(sftl) + pages * 4 - chunks, k;
 
 		for (k = 0; k < chunks; k++) {
@@ -1781,7 +1882,7 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 				goto out;
 		}
 	}
-	ret = sftl_remember_user_seq(sftl, block, footer, index / SFTL_META);
+	ret = covered ? 0 : sftl_remember_user_seq(sftl, block, footer, index / SFTL_META);
 out:
 	kfree(footer);
 	return ret;
@@ -1898,6 +1999,373 @@ static void sftl_diag_dump(struct apple_sftl *sftl, const u8 *head, u32 block, u
 			sftl->page + chunk * (APPLE_PPN_PAGE_SIZE / 4));
 }
 
+enum sftl_ios_page { SFTL_IOS_META, SFTL_IOS_BLANK, SFTL_IOS_UECC };
+
+/*
+ * Read one page as 12H321's block scan sees it (s_btoc_scan_status_cb,
+ * 0x80dcf06c): an erased status makes every chunk blank and its bytes are
+ * not looked at; a page that does not decode makes every chunk a "uECC"
+ * token ("S_TOK_UECC vba:... status:..."); a good page, refresh requested
+ * or not, hands its metadata on. A provider that fails twice stops the
+ * load: that is a Linux read path problem, not a flash state.
+ */
+static int sftl_ios_read(struct apple_sftl *sftl, u32 address, enum sftl_ios_page *state,
+			 unsigned int *chunk)
+{
+	unsigned int bus, cau, block, page, tries;
+	u8 status = 0;
+	int ret;
+
+	ret = sftl_translate(sftl, address, &bus, &cau, &block, &page, chunk);
+	if (ret)
+		return ret;
+	for (tries = 0; tries < 2; tries++) {
+		status = 0;
+		ret = sftl->ppn->ops->read_page(sftl->ppn->priv, bus, cau, block, page, false,
+						sftl->page, sftl->oob, &status);
+		if (status == 0x49) {
+			*state = SFTL_IOS_BLANK;
+			return 0;
+		}
+		if (ret == -EBADMSG) {
+			*state = SFTL_IOS_UECC;
+			return 0;
+		}
+		if (!ret) {
+			if (status == 0x40 || status == 0x42) {
+				*state = SFTL_IOS_META;
+				return 0;
+			}
+			sftl_trace(sftl, "ios scan: block %u page %u lane %u status %02x taken as uECC",
+				   block, page, cau * 2 + bus, status);
+			*state = SFTL_IOS_UECC;
+			return 0;
+		}
+		if (ret == -ENOMEM || ret == -ERANGE || ret == -EINVAL)
+			break;
+	}
+	return SFTL_BAD(sftl, ret, "ios scan: block %u page %u lane %u: provider error, status %02x",
+			block, page, cau * 2 + bus, status);
+}
+
+/*
+ * An open block's runs, as s_btoc_read builds them from chunk metadata
+ * read in batches of 256 chunks:
+ *   - an erased chunk is SFTL_TOK_BLANK;
+ *   - a chunk whose type is not 1 or 2, or whose LBA is at or past the
+ *     logical page count and below 0xffff0000, is SFTL_TOK_UECC
+ *     ("BTOC stomping lba"). The subtype (meta[1]) and the user word
+ *     (meta[12..15]) are not looked at; the user word only feeds the
+ *     block's user sequence statistics (0x80dce85c);
+ *   - a run goes on while the LBA (or the same token) and the sequence go
+ *     on; blanks join regardless of sequence; every uECC token is a run of
+ *     its own. Token runs carry the block's first sequence;
+ *   - the block's very last chunk starts a run that is never emitted, and a
+ *     batch with exactly 64 blank chunks ends the scan, dropping the run
+ *     still open.
+ * Nothing stops at a bad chunk: what follows is listed too.
+ */
+static int sftl_ios_open(struct apple_sftl *sftl, struct sftl_ios_scan *ios, const u8 *head,
+			 u32 block, u32 pages, u32 *dumps)
+{
+	u32 stride = sftl_stride(sftl), slots = pages * 4, index, blanks = 0;
+	u64 base = sftl_sequence(head);
+	struct sftl_ios_block *entry = &ios->blocks[ios->nr_blocks++];
+	struct { u64 start; u32 key, address, count; } run = {};
+	enum sftl_ios_page state = SFTL_IOS_UECC;
+	unsigned int chunk;
+	int ret;
+
+	*entry = (struct sftl_ios_block) {
+		.base = base, .end = U64_MAX, .block = block, .first = ios->nr_runs,
+	};
+	for (index = 0; index < slots; index++) {
+		const u8 *meta = sftl->oob + (index % 4) * SFTL_META;
+		u64 seq = sftl_sequence(meta);
+		u32 key;
+		bool split;
+
+		if (!(index % 4)) {
+			ret = sftl_ios_read(sftl, block * stride + index, &state, &chunk);
+			if (ret)
+				return ret;
+			seq = sftl_sequence(meta);
+		}
+		if (state == SFTL_IOS_BLANK) {
+			key = SFTL_TOK_BLANK;
+		} else if (state == SFTL_IOS_UECC) {
+			key = SFTL_TOK_UECC;
+		} else {
+			key = get_unaligned_le32(meta + 8);
+			if ((key >= sftl->geo->lpages && key < 0xffff0000) ||
+			    ((u8)(meta[0] - 1) > 1 && key != SFTL_TOK_BLANK))
+				key = SFTL_TOK_UECC;
+		}
+		if (key == SFTL_TOK_UECC && diag_journal && *dumps < 16 && index % 4 == 0) {
+			sftl_diag_dump(sftl, head, block, index / 4, state);
+			++*dumps;
+		}
+		blanks += key == SFTL_TOK_BLANK;
+		split = index == slots - 1 || !run.count ||
+			(run.key < 0xffff0000 && run.key + run.count != key) ||
+			(run.key >= 0xffff0000 && run.key != key) ||
+			(((run.start + run.count) & SFTL_SEQUENCE) != seq && run.key != SFTL_TOK_BLANK) ||
+			run.key == SFTL_TOK_UECC;
+		if (split) {
+			if (run.count) {
+				u32 rel = run.key >= SFTL_TOK_UECC ? 0 : (u32)run.start - (u32)base;
+
+				ret = sftl_ios_add(ios, base + rel, run.key, run.address, run.count);
+				if (ret)
+					return ret;
+				entry->nr++;
+			}
+			run.start = seq;
+			run.key = key;
+			run.address = block * stride + index;
+			run.count = 1;
+		} else {
+			run.count++;
+		}
+		if ((index + 1) % SFTL_IOS_BATCH == 0) {
+			if (blanks == SFTL_IOS_BATCH_BLANKS)
+				break;
+			blanks = 0;
+		}
+	}
+	return 0;
+}
+
+static int sftl_ios_block_compare(const void *a, const void *b)
+{
+	const struct sftl_ios_block *left = a, *right = b;
+
+	if (left->base != right->base)
+		return left->base < right->base ? -1 : 1;
+	return left->block < right->block ? -1 : left->block > right->block;
+}
+
+/* A trim chunk: s_cxt_replay_streams reads only the run's first chunk and
+ * skips it when the read does not decode.
+ */
+static int sftl_ios_trim(struct apple_sftl *sftl, u32 address)
+{
+	enum sftl_ios_page state;
+	unsigned int chunk;
+	const u8 *payload;
+	u32 count, offset;
+	int ret;
+
+	ret = sftl_ios_read(sftl, address, &state, &chunk);
+	if (ret)
+		return ret;
+	if (state != SFTL_IOS_META) {
+		sftl_trace(sftl, "ios replay: trim at %#x does not read (%d), skipped", address, state);
+		return 0;
+	}
+	payload = sftl->page + chunk * SFTL_CHUNK;
+	count = get_unaligned_le32(payload);
+	if (count > (SFTL_CHUNK - 4) / 8)
+		return SFTL_BAD(sftl, -EBADMSG, "ios replay: trim at %#x: %u ranges", address, count);
+	for (offset = 0; offset < count; offset++) {
+		u32 start = get_unaligned_le32(payload + 4 + offset * 8);
+		u32 length = get_unaligned_le32(payload + 8 + offset * 8);
+
+		if (!length)
+			continue;
+		ret = sftl_replace(sftl, start, length, SFTL_UNMAPPED);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/*
+ * s_cxt_replay_streams (0x80dcf8c8). The blocks (the diff list, sorted by
+ * first sequence in s_cxt_scan_diff 0x80dd010c) feed four streams; the run
+ * with the lowest sequence among the streams' current runs goes next.
+ * A stream takes the next block in list order when its block runs out;
+ * blocks whose summary ends below the context's base sequence are passed
+ * over. Per run:
+ *   - data below the highest data end so far ("weaveSeq non-monotonic"):
+ *     in an open block it becomes a uECC token ("treating as media
+ *     error"), in a closed block it is applied ("ignoring the fact"); the
+ *     panic there needs PE_i_can_has_debugger;
+ *   - a sequence at or past a closed block's end panics ("weaveSeq exceeds
+ *     block maximum");
+ *   - at or below the context's base sequence nothing is applied; a data,
+ *     pad or trim run there after data was applied panics;
+ *   - data is mapped, trims unmap, pads do nothing; once replay stopped,
+ *     nothing more is applied;
+ *   - a uECC token types its block 6 and, when no block is left to enter a
+ *     stream, stops replay ("uECC in stream ...; exiting early to be
+ *     coherent!"); a blank token only types its block 6.
+ * There is no check that sequences are contiguous: gaps replay as they
+ * are. The next write sequence is the highest of the context's and the
+ * highest data end.
+ */
+static int sftl_ios_replay(struct apple_sftl *sftl, struct sftl_ios_scan *ios)
+{
+	struct { struct sftl_ios_block *blk; u32 cursor, left; } slot[SFTL_IOS_STREAMS] = {};
+	u32 next = 0, filled = 0, applied = 0, mono = 0, i;
+	u64 max_end = 0;
+	bool stopped = false;
+	int ret;
+
+	sort(ios->blocks, ios->nr_blocks, sizeof(*ios->blocks), sftl_ios_block_compare, NULL);
+	while (filled < min(ios->nr_blocks, SFTL_IOS_STREAMS) && next < ios->nr_blocks) {
+		struct sftl_ios_block *blk = &ios->blocks[next++];
+
+		if (blk->end < ios->threshold)
+			continue;
+		slot[filled].blk = blk;
+		slot[filled].cursor = blk->first;
+		slot[filled++].left = blk->nr;
+	}
+	for (;;) {
+		const struct sftl_ios_run *run;
+		struct sftl_ios_block *blk;
+		u64 best = U64_MAX;
+		int pick = -1;
+		u32 key;
+
+		for (i = 0; i < SFTL_IOS_STREAMS; i++)
+			if (slot[i].left && ios->runs[slot[i].cursor].seq < best) {
+				best = ios->runs[slot[i].cursor].seq;
+				pick = i;
+			}
+		if (pick < 0)
+			break;
+		run = &ios->runs[slot[pick].cursor];
+		blk = slot[pick].blk;
+		key = run->key;
+		if (key < 0xffff0000 && run->seq < max_end) {
+			mono++;
+			sftl_trace(sftl, "ios replay: lba %#x count %u at %#x (block %u, %s) has sequence %llu below %llu, %s",
+				   key, run->count, run->address, blk->block,
+				   blk->closed ? "closed" : "open", run->seq, max_end,
+				   blk->closed ? "applied" : "taken as uECC");
+			if (!blk->closed)
+				key = SFTL_TOK_UECC;
+		}
+		if (run->seq >= blk->end) {
+			ret = SFTL_BAD(sftl, -EBADMSG, "ios replay: lba %#x at %#x (block %u) has sequence %llu, block maximum %llu",
+				       key, run->address, blk->block, run->seq, blk->end);
+			if (!diag_journal)
+				return ret;
+			sftl->tolerated = true;
+		} else if (run->seq <= ios->threshold) {
+			if (key != SFTL_TOK_UECC && key != SFTL_TOK_BLANK && applied) {
+				ret = SFTL_BAD(sftl, -EBADMSG, "ios replay: lba %#x at %#x (block %u) has sequence %llu, at or below context %llu, after %u applied runs",
+					       key, run->address, blk->block, run->seq, ios->threshold, applied);
+				if (!diag_journal)
+					return ret;
+				sftl->tolerated = true;
+			}
+		} else if (key < 0xffff0000) {
+			if (!stopped) {
+				ret = sftl_replace(sftl, key, run->count, run->address);
+				if (ret)
+					return ret;
+				applied++;
+			}
+		} else if (key == SFTL_TOK_UECC) {
+			if (!test_bit(blk->block, sftl->torn)) {
+				__set_bit(blk->block, sftl->torn);
+				sftl->nr_torn++;
+			}
+			if (!stopped && next >= ios->nr_blocks) {
+				stopped = true;
+				sftl_trace(sftl, "ios replay: uECC token at %#x (block %u, sequence %llu): replay stops, later records are not applied",
+					   run->address, blk->block, run->seq);
+			}
+		} else if (key == SFTL_TRIM) {
+			if (!stopped) {
+				ret = sftl_ios_trim(sftl, run->address);
+				if (ret)
+					return ret;
+			}
+		} else if (key != SFTL_PAD && key != SFTL_TOK_BLANK) {
+			sftl_trace(sftl, "ios replay: unknown lba %#x at %#x (block %u)", key,
+				   run->address, blk->block);
+		}
+		if (key < 0xffff0000)
+			max_end = max(max_end, run->seq + run->count);
+		slot[pick].cursor++;
+		if (--slot[pick].left || next >= ios->nr_blocks)
+			continue;
+		while (next < ios->nr_blocks && ios->blocks[next].end < ios->threshold)
+			next++;
+		if (next < ios->nr_blocks) {
+			slot[pick].blk = &ios->blocks[next];
+			slot[pick].cursor = ios->blocks[next].first;
+			slot[pick].left = ios->blocks[next++].nr;
+		}
+	}
+	sftl->nr_equal = mono;
+	sftl_trace(sftl, "ios replay: %u blocks, %u runs, %u applied, %u non-monotonic, %u torn blocks, stopped %d, data end %llu, context base %llu",
+		   ios->nr_blocks, ios->nr_runs, applied, mono, sftl->nr_torn, stopped, max_end,
+		   ios->threshold);
+	return 0;
+}
+
+/* The journal on profiles that replay as 12H321 does (ios_replay). */
+static int sftl_journal_ios(struct apple_sftl *sftl, const u8 *heads)
+{
+	struct sftl_ios_scan ios = {};
+	u64 floor = sftl->checkpoint_sequence;
+	u32 block, pages, dumps = 0, stride = sftl_stride(sftl);
+	int ret;
+
+	ios.threshold = sftl->context.count ?
+		sftl->context.items[0].stamp & SFTL_SEQUENCE : sftl->checkpoint_sequence;
+	ios.blocks = kvzalloc(array_size(sftl->geo->subblocks, sizeof(*ios.blocks)), GFP_KERNEL);
+	if (!ios.blocks)
+		return -ENOMEM;
+	for (block = 1; block < sftl->geo->subblocks; block++) {
+		const u8 *head = heads + block * SFTL_META;
+		bool unread = test_bit(block, sftl->head_unread);
+		enum sftl_ios_page state;
+		unsigned int chunk;
+		u8 summary[SFTL_META];
+
+		if (!sftl->lanes[block] || (!unread && head[0] != 1 && head[0] != 2))
+			continue;
+		pages = hweight16(sftl->lanes[block]) * sftl->geo->pages;
+		/* s_cxt_scan_diff: a good last chunk of type 0x1c closes the block. */
+		ret = sftl_ios_read(sftl, block * stride + (pages - 1) * 4, &state, &chunk);
+		if (ret)
+			goto out;
+		if (state == SFTL_IOS_META && sftl->oob[3 * SFTL_META] == 0x1c &&
+		    get_unaligned_le32(sftl->oob + 3 * SFTL_META + 8) < 0xfffffffe) {
+			if (unread) {
+				memcpy(summary, sftl->oob, sizeof(summary));
+				head = summary;
+			}
+			ret = sftl_footer(sftl, head, block, pages, NULL, &floor, &ios);
+			if (ret)
+				goto out;
+			continue;
+		}
+		/* A first page that did not read: type 2 or 9, not replayed. */
+		if (unread)
+			continue;
+		ret = sftl_ios_open(sftl, &ios, head, block, pages, &dumps);
+		if (ret)
+			goto out;
+	}
+	ret = sftl_ios_replay(sftl, &ios);
+	if (ret)
+		goto out;
+	/* Every sequence on the medium stays used; iOS accepts the gaps. */
+	sftl->journal_sequence = max(floor, ios.high);
+	sftl->sequence = sftl->journal_sequence;
+out:
+	kvfree(ios.runs);
+	kvfree(ios.blocks);
+	return ret;
+}
+
 static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_records *journal)
 {
 	u64 floor = sftl->checkpoint_sequence, expected = floor + 1;
@@ -1905,6 +2373,9 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	u32 block, position, i, pages, stride = sftl_stride(sftl);
 	unsigned int chunk;
 	int ret;
+
+	if (sftl->geo->ios_replay)
+		return sftl_journal_ios(sftl, heads);
 
 	for (block = 1; block < sftl->geo->subblocks; block++) {
 		const u8 *head = heads + block * SFTL_META;
@@ -1921,7 +2392,7 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			goto out;
 		}
 		if (!ret && sftl->oob[0] == 0x1c) {
-			ret = sftl_footer(sftl, head, block, pages, journal, &floor);
+			ret = sftl_footer(sftl, head, block, pages, journal, &floor, NULL);
 			if (ret)
 				goto out;
 			continue;
@@ -2214,6 +2685,13 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 			    !sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE))) {
 			sftl_trace(sftl, "step 2 block heads: block %u torn first page (%d), scanned as open",
 				   block, ret);
+			/* 12H321 types it 2 (uECC) or 9 (blank status); only a
+			 * summary in its last page brings it into replay.
+			 */
+			if (geo->ios_replay) {
+				__set_bit(block, sftl->head_unread);
+				continue;
+			}
 			memset(heads + block * SFTL_META, 0, SFTL_META);
 			heads[block * SFTL_META] = 1;
 			continue;
@@ -2222,6 +2700,11 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 			__set_bit(block, sftl->candidates);
 		} else if (sftl->oob[0] == 0x1f || sftl->oob[0] == 1 || sftl->oob[0] == 2) {
 			memcpy(heads + block * SFTL_META, sftl->oob, SFTL_META);
+		} else if (geo->ios_replay) {
+			/* s_cxt_scan_diff logs the type and makes the block type 2. */
+			sftl_trace(sftl, "step 2 block heads: block %u head meta %16ph, type %02x: not replayed",
+				   block, sftl->oob, sftl->oob[0]);
+			__set_bit(block, sftl->head_unread);
 		} else {
 			ret = SFTL_BAD(sftl, -EOPNOTSUPP,
 				       "step 2 block heads: block %u head meta %16ph, type %02x not 1f/01/02/erased",
