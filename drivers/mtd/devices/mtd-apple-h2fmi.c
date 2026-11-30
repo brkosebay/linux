@@ -41,6 +41,8 @@
 #include <linux/math64.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/panic.h>
+#include <linux/workqueue.h>
 #include <linux/mtd/apple-ppn-access.h>
 #include <linux/mtd/apple-ppn.h>
 #include <linux/ktime.h>
@@ -79,6 +81,17 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
 	.reset_needs_param = true,
 	.clean_by_status = true,
 };
+
+static unsigned int stop_panic_secs = 30;
+module_param(stop_panic_secs, uint, 0644);
+MODULE_PARM_DESC(stop_panic_secs,
+		 "Where the packages cannot be reset (S5L8950X without sdr_reset), panic this many seconds after a failed transaction stopped the controller, so the watchdog/panic restart brings the device back to its own OS instead of a dead disk (0: never)");
+
+static void h2fmi_stop_panic(struct work_struct *work)
+{
+	panic("apple-h2fmi: the NAND controller stopped after a failed transaction %u s ago",
+	      stop_panic_secs);
+}
 
 static bool sdr_reset;
 module_param(sdr_reset, bool, 0444);
@@ -205,6 +218,8 @@ struct h2fmi_die {
 
 struct h2fmi {
 	struct device *dev;
+	/* Panic a while after the controller stopped, where nothing can reset it. */
+	struct delayed_work stop_panic;
 	struct h2fmi_bus bus[H2FMI_BUSES];
 	struct mtd_info *mtd;
 	struct h2fmi_die *die;
@@ -779,6 +794,11 @@ static int h2fmi_recover(struct h2fmi *fmi)
 		for (i = 0; i < H2FMI_BUSES; i++)
 			fmi->bus[i].failed = true;
 		dev_err(fmi->dev, "PPN transaction failed and no reset is allowed, stopping\n");
+		if (stop_panic_secs) {
+			dev_emerg(fmi->dev, "NAND stopped: panic in %u s (then the restart)\n",
+				  stop_panic_secs);
+			schedule_delayed_work(&fmi->stop_panic, stop_panic_secs * HZ);
+		}
 		fmi->reset_needed = false;
 		ret = -EIO;
 	} else if (fmi->reset_needed) {
@@ -1719,6 +1739,7 @@ static int h2fmi_probe(struct platform_device *pdev)
 	/* Both guards hold from the first command on. */
 	fmi->read_only = soc->read_only;
 	fmi->sdr_allowed = !soc->reset_needs_param || sdr_reset;
+	INIT_DELAYED_WORK(&fmi->stop_panic, h2fmi_stop_panic);
 	/* Bounded 0x49 disturb tolerance on SanDisk N42 (read-only or Step-1 test). */
 	fmi->clean_by_status = soc->clean_by_status &&
 			       (fmi->read_only || IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_WRITE_TEST));
