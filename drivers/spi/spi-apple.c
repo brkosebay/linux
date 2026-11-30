@@ -25,9 +25,12 @@
 #include <linux/property.h>
 #include <linux/pm_runtime.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/property.h>
 #include <linux/scatterlist.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
+
+#include "spi-apple-s8000-phase.h"
 
 #define APPLE_SPI_CTRL			0x000
 #define APPLE_SPI_CTRL_RUN		BIT(0)
@@ -841,6 +844,8 @@ static int apple_spi_transfer_one_legacy_pio(struct spi_controller *ctlr,
 	const u8 *tx = t->tx_buf;
 	u8 *rx = t->rx_buf;
 	u32 cfg, div, status, tx_level, rx_level, word_delay;
+	u32 phase;
+	u64 phase_word_delay;
 	int delay_ns, ret = 0;
 
 	if (!t->len)
@@ -865,6 +870,22 @@ static int apple_spi_transfer_one_legacy_pio(struct spi_controller *ctlr,
 		cfg |= APPLE_SPI_CFG_CPHA;
 	if (device->mode & SPI_CPOL)
 		cfg |= APPLE_SPI_CFG_CPOL;
+
+	/* Per-child opt-in; all other SPI clients retain their existing path. */
+	if (device_property_present(&device->dev,
+				    "apple,s8000-spi-clock-phase")) {
+		ret = device_property_read_u32(&device->dev,
+					       "apple,s8000-spi-clock-phase",
+					       &phase);
+		if (ret)
+			return ret;
+		phase_word_delay = word_delay;
+		ret = s8000_spi_apply_phase(device->mode, phase, &cfg,
+					    &phase_word_delay);
+		if (ret)
+			return ret;
+		word_delay = phase_word_delay;
+	}
 
 	reg_write(spi, APPLE_SPI_CTRL, 0);
 	if (spi->hw->spi_v1) {
