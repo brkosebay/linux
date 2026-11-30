@@ -76,7 +76,7 @@
 			compatible = "apple,d2333-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
-			gpio-reserved-ranges = <0 8>, <9 1>, <12 9>;
+			gpio-reserved-ranges = <0 8>, <9 1>, <12 7>, <20 1>;
 		};
 
 		rtc@500 {
@@ -260,6 +260,21 @@
 			compatible = "ti,bq27545-hdq";
 			monitored-battery = <&battery_info>;
 		};
+	};
+};
+
+/*
+ * The solid-state Home button. iBoot leaves the UART pins muxed. Left out
+ * until read on a phone: the trigger type of the controller's reset
+ * notification (AOP GPIO 28) and the polarity of its bootstrap line (GPIO
+ * 203), which only a flash rewrite needs.
+ */
+&serial7 {
+	status = "okay";
+
+	button {
+		compatible = "apple,homer";
+		reset-gpios = <&pmu_gpio 19 GPIO_ACTIVE_LOW>;
 	};
 };
 
