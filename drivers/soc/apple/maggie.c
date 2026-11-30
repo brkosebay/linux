@@ -121,8 +121,17 @@ static int maggie_power(struct maggie *m, bool on)
 
 	lockdep_assert_held(&m->lock);
 	if (on) {
-		if (m->power++)
+		if (m->power) {
+			m->power++;
 			return 0;
+		}
+		/* No AOP request behind stop_after's back (status, reg). */
+		if (READ_ONCE(stop_after) < MAGGIE_STEP_REGISTERS) {
+			dev_warn(&m->spi->dev, "AOP clock and enable refused: stop_after %u\n",
+				 READ_ONCE(stop_after));
+			return -EPERM;
+		}
+		m->power++;
 		ret = apple_spuapp_mclk(m->spuapp, true);
 		if (!ret) {
 			ret = apple_spuapp_maggie_enable(m->spuapp, true);
