@@ -189,6 +189,41 @@
 	      <0x2 0x10e00000 0x0 0xd8000>;
 	firmware-name = "apple/aop-t8010.bin", "apple/aop-t8010-ext.bin";
 	status = "okay";
+
+	/*
+	 * The AP's handle on the Home button haptics. The node name is the
+	 * name the firmware announces the service under. The bootloader adds
+	 * "apple,spkamp-config-arc" and "apple,spkamp-config-btmspk" from
+	 * the Apple device tree (SPUApp: spkamp-config_arc, _btmspk).
+	 */
+	aop_spuapp: SPUApp {
+		compatible = "apple,d10-aop-spuapp";
+	};
+};
+
+/*
+ * Maggie, the haptics FPGA (Apple device tree: arm-io/spi1/maggie-arc, chip
+ * select 1 = GPIO 177, reset GPIO 22, done GPIO 26). The first chip select
+ * of the bus is the audio codec's (GPIO 131), which has no driver here.
+ * SPI mode and rate are those of an iCE40 configuration port; Apple's own
+ * were not read. The bootloader adds "apple,maggie-coefficients" from the
+ * Apple device tree (maggie_coefficients).
+ */
+&spi1 {
+	cs-gpios = <&pinctrl_ap 131 GPIO_ACTIVE_LOW>,
+		   <&pinctrl_ap 177 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	maggie: fpga@1 {
+		compatible = "apple,maggie-d10";
+		reg = <1>;
+		spi-max-frequency = <4000000>;
+		spi-cpol;
+		spi-cpha;
+		reset-gpios = <&pinctrl_ap 22 GPIO_ACTIVE_LOW>;
+		done-gpios = <&pinctrl_ap 26 GPIO_ACTIVE_HIGH>;
+		apple,spuapp = <&aop_spuapp>;
+	};
 };
 
 /* No audio service in the iPhone 7 AOP: the microphones are on the codec. */
