@@ -296,6 +296,24 @@ static u32 apple_spi_t8010_word_delay(struct apple_spi *spi,
 	return word_delay;
 }
 
+static int apple_spi_apply_child_phase(struct spi_device *device,
+				       u32 *cfg, u32 *word_delay)
+{
+	u64 cycles = *word_delay;
+	u32 phase;
+	int ret;
+
+	if (!device_property_present(&device->dev, "apple,s8000-spi-clock-phase"))
+		return 0;
+	ret = device_property_read_u32(&device->dev, "apple,s8000-spi-clock-phase", &phase);
+	if (ret)
+		return ret;
+	ret = s8000_spi_apply_phase(device->mode, phase, cfg, &cycles);
+	if (!ret)
+		*word_delay = cycles;
+	return ret;
+}
+
 static u32 apple_spi_t8010_tx_level(struct apple_spi *spi, u32 status)
 {
 	return FIELD_GET(APPLE_SPI_STATUS_T8010_TXFIFO, status);
@@ -490,7 +508,7 @@ static int apple_spi_transfer_one_t8010_dma(struct spi_controller *ctlr,
 	unsigned long deadline;
 	unsigned long timeout;
 	dma_cookie_t cookie;
-	u32 div;
+	u32 div, word_delay;
 	u32 cfg;
 	u32 status;
 	int ret;
@@ -511,11 +529,14 @@ static int apple_spi_transfer_one_t8010_dma(struct spi_controller *ctlr,
 	if (ret)
 		return ret;
 
-	reg_write(spi, APPLE_SPI_CLKDIV, div);
-	reg_write(spi, APPLE_SPI_WORD_DELAY,
-		  apple_spi_t8010_word_delay(spi, device, true));
-	reg_write(spi, APPLE_SPI_STATUS, APPLE_SPI_T8010_DESC_STATUS_CFG);
 	cfg = apple_spi_t8010_dma_config(spi, device, bits_per_word);
+	word_delay = apple_spi_t8010_word_delay(spi, device, true);
+	ret = apple_spi_apply_child_phase(device, &cfg, &word_delay);
+	if (ret)
+		return ret;
+	reg_write(spi, APPLE_SPI_CLKDIV, div);
+	reg_write(spi, APPLE_SPI_WORD_DELAY, word_delay);
+	reg_write(spi, APPLE_SPI_STATUS, APPLE_SPI_T8010_DESC_STATUS_CFG);
 	reg_write(spi, APPLE_SPI_CFG,
 		  cfg & ~FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_DMA));
 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_T8010_ENABLE);
@@ -713,7 +734,7 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 	unsigned int bytes_per_word, words, tx_done = 0, rx_done = 0;
 	unsigned int delay_us, speed_hz, tx_space, rx_level;
 	bool use_descriptor;
-	u32 cfg, div, status;
+	u32 cfg, div, status, word_delay;
 	int ret;
 
 	if (!bits_per_word)
@@ -736,16 +757,19 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 
 	use_descriptor = spi->hw->has_descriptor_dma &&
 			 apple_spi_t8010_uses_descriptor(t, words);
-	reg_write(spi, APPLE_SPI_CLKDIV, div);
-	reg_write(spi, APPLE_SPI_WORD_DELAY,
-		  apple_spi_t8010_word_delay(spi, device, use_descriptor));
-	apple_spi_t8010_prepare_xfer(spi, use_descriptor);
-
 	cfg = spi->hw->spi_v1 ?
 		apple_spi_t7000_config(device, bits_per_word) :
 		apple_spi_t8010_config(spi, device, bits_per_word, use_descriptor);
 	if (use_descriptor)
 		cfg &= ~(APPLE_SPI_T8010_DESC_CFG_DEFAULT | BIT(0));
+
+	word_delay = apple_spi_t8010_word_delay(spi, device, use_descriptor);
+	ret = apple_spi_apply_child_phase(device, &cfg, &word_delay);
+	if (ret)
+		return ret;
+	reg_write(spi, APPLE_SPI_CLKDIV, div);
+	reg_write(spi, APPLE_SPI_WORD_DELAY, word_delay);
+	apple_spi_t8010_prepare_xfer(spi, use_descriptor);
 
 	reg_write(spi, APPLE_SPI_RXCNT, words);
 	reg_write(spi, APPLE_SPI_TXCNT, words);
@@ -819,8 +843,6 @@ static int apple_spi_transfer_one_legacy_pio(struct spi_controller *ctlr,
 	const u8 *tx = t->tx_buf;
 	u8 *rx = t->rx_buf;
 	u32 cfg, div, status, tx_level, rx_level, word_delay;
-	u32 phase;
-	u64 phase_word_delay;
 	int delay_ns, ret = 0;
 
 	if (!t->len)
@@ -846,21 +868,9 @@ static int apple_spi_transfer_one_legacy_pio(struct spi_controller *ctlr,
 	if (device->mode & SPI_CPOL)
 		cfg |= APPLE_SPI_CFG_CPOL;
 
-	/* Per-child opt-in; all other SPI clients retain their existing path. */
-	if (device_property_present(&device->dev,
-				    "apple,s8000-spi-clock-phase")) {
-		ret = device_property_read_u32(&device->dev,
-					       "apple,s8000-spi-clock-phase",
-					       &phase);
-		if (ret)
-			return ret;
-		phase_word_delay = word_delay;
-		ret = s8000_spi_apply_phase(device->mode, phase, &cfg,
-					    &phase_word_delay);
-		if (ret)
-			return ret;
-		word_delay = phase_word_delay;
-	}
+	ret = apple_spi_apply_child_phase(device, &cfg, &word_delay);
+	if (ret)
+		return ret;
 
 	reg_write(spi, APPLE_SPI_CTRL, 0);
 	if (spi->hw->spi_v1) {
