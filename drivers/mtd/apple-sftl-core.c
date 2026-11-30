@@ -14,6 +14,7 @@
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
@@ -2848,6 +2849,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 	struct apple_sftl *sftl;
 	const struct sftl_geometry *geo = NULL;
 	struct sftl_records journal = {};
+	ktime_t start = ktime_get(), vfl, heads_done, context, replay, end;
 	u8 *heads;
 	u32 block;
 	unsigned int chunk;
@@ -2891,6 +2893,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		sftl_trace(sftl, "step 1 VFL failed (%d)", ret);
 		goto failed;
 	}
+	vfl = ktime_get();
 	if (geo->unmeasured) {
 		u32 listed = 0, partial = 0;
 
@@ -2954,6 +2957,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		sftl_trace(sftl, "step 2 block heads ok: context %u, data %u, trim %u, blank/none %u",
 			   kinds[0], kinds[1], kinds[2], kinds[3]);
 	}
+	heads_done = ktime_get();
 	if (reclaim && geo == &sftl_16gb_n42 && sftl_writer_enabled(sftl) &&
 	    !sftl->vfl_degraded && provider->ops->erase_block) {
 		sftl->pool = kzalloc(sizeof(*sftl->pool), GFP_KERNEL);
@@ -2984,6 +2988,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		}
 	}
 	/* A map entry superseded by journal replay still belongs to the saved map. */
+	context = ktime_get();
 	ret = sftl_journal(sftl, heads, &journal);
 	if (ret) {
 		sftl_trace(sftl, "step 4 journal failed (%d)", ret);
@@ -3003,6 +3008,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		sftl->write_fence_end = 0;
 		sftl->nr_write_fence_more = 0;
 	}
+	replay = ktime_get();
 	if (!deadline && sftl->pool) {
 		mutex_lock(&sftl->lock);
 		sftl_scan_reuse(sftl);
@@ -3010,6 +3016,11 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 	}
 	kvfree(journal.items);
 	kfree(heads);
+	end = ktime_get();
+	pr_info("apple-sftl: load ms vfl=%lld heads=%lld context=%lld replay=%lld reclaim=%lld total=%lld\n",
+		ktime_ms_delta(vfl, start), ktime_ms_delta(heads_done, vfl),
+		ktime_ms_delta(context, heads_done), ktime_ms_delta(replay, context),
+		ktime_ms_delta(end, replay), ktime_ms_delta(end, start));
 	*out = sftl;
 	return 0;
 failed:
