@@ -628,6 +628,7 @@ struct mesa_a9 {
 	u32 power_off_ms;
 
 	atomic_t irq_count;
+	wait_queue_head_t irq_wait;
 	unsigned long last_irq;
 
 	unsigned int status_attempts;
@@ -931,6 +932,7 @@ static irqreturn_t mesa_a9_irq(int irq, void *data)
 
 	atomic_inc(&mesa->irq_count);
 	WRITE_ONCE(mesa->last_irq, jiffies);
+	wake_up(&mesa->irq_wait);
 
 	return IRQ_HANDLED;
 }
@@ -2384,6 +2386,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	unsigned int seen_flags11 = ~0U, seen_context = ~0U;
 	bool started = false;
 	int pause_ret, relay_ret = 0, ret;
+	int irqs;
 
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
@@ -2434,9 +2437,10 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		     st.flags9 != seen_flags9 || st.flags11 != seen_flags11 ||
 		     st.context != seen_context) && logged < 32) {
 			dev_info(&mesa->spi->dev,
-				 "capture: poll %u state=%#x status=%#x flags9=%#x flags11=%#x context=%u\n",
+				 "capture: poll %u state=%#x status=%#x flags9=%#x flags11=%#x context=%u irqs=%d\n",
 				 polls, st.state, st.status, st.flags9,
-				 st.flags11, st.context);
+				 st.flags11, st.context,
+				 atomic_read(&mesa->irq_count));
 			seen_state = st.state;
 			seen_status = st.status;
 			seen_flags9 = st.flags9;
@@ -2451,7 +2455,14 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			}
 			break;
 		}
-		msleep(poll_ms);
+		/*
+		 * Apple reads the status when the sensor interrupts.  Wake on the interrupt when there is
+		 * one; the poll interval stays as the fallback until the interrupt is proven on hardware.
+		 */
+		irqs = atomic_read(&mesa->irq_count);
+		wait_event_timeout(mesa->irq_wait,
+				   atomic_read(&mesa->irq_count) != irqs,
+				   msecs_to_jiffies(poll_ms));
 	}
 	if (polls == max_polls) {
 		ret = -ETIMEDOUT;
@@ -3251,6 +3262,7 @@ static int mesa_a9_probe(struct spi_device *spi)
 	mesa->capture_result = -ENODATA;
 	mesa->relay_result = -ENODATA;
 	mutex_init(&mesa->lock);
+	init_waitqueue_head(&mesa->irq_wait);
 	spi_set_drvdata(spi, mesa);
 
 	/* Named supplies, in the same order the power-on sequence uses. */

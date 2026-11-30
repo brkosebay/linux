@@ -39,5 +39,7 @@
 		vdd-3v0-supply = <&mesa_3v0>;
 		vdd-1v8-supply = <&mesa_1v8>;
 		apple,power-off-delay-ms = <1000>;
+		/* ADT mesa: interrupt-parent gpio, interrupts [44 3]. 3 = both edges. */
+		interrupts-extended = <&pinctrl_ap 44 3>;
 	};
 };
