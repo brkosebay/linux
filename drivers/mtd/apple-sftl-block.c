@@ -11,6 +11,7 @@
 #include <linux/platform_device.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 
 #include "apple-sftl.h"
 #include "apple-sftl-provider.h"
@@ -33,6 +34,7 @@ struct sftl_disk {
 	struct gendisk *disk;
 	struct mutex io_lock; /* serializes requests using buffer */
 	u8 *buffer;
+	struct page *write_source[APPLE_SFTL_WRITE_MAX];
 	unsigned int id;
 	bool dead;
 	bool writable;
@@ -82,6 +84,11 @@ static void sftl_set_limits(struct queue_limits *limits)
 	unsigned int sectors = clamp(max_sectors, 128U, SFTL_MAX_SECTORS);
 
 	limits->max_hw_sectors = sectors;
+	/* Allow adjacent bios to merge up to both bus queues even with the
+	 * small readahead hint below. Otherwise blk_validate_limits()
+	 * applies the generic 1280 KiB request cap.
+	 */
+	limits->max_user_sectors = sectors;
 	/* 4 KiB segments: enough of them to fill a whole request. */
 	limits->max_segments = max_t(unsigned int, BLK_MAX_SEGMENTS,
 				     sectors / (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT));
@@ -305,11 +312,43 @@ out:
 
 static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int count)
 {
+	struct page **pages = sftl->write_source;
+	const u8 *data = sftl->buffer;
+	void *mapped = NULL;
+	unsigned int i;
+	int ret;
+
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
-	if (sftl->n42_install && (first == 0 || (first <= 4095 && first + count > 4095)))
-		return count == 1 ? sftl_n42_header_write(sftl, first) : -EPERM;
+	if (sftl->n42_install && (first == 0 || (first <= 4095 && first + count > 4095))) {
+		if (count != 1)
+			return -EPERM;
+		if (pages[0])
+			memcpy_from_page(sftl->buffer, pages[0], 0, SFTL_LOGICAL_BYTES);
+		return sftl_n42_header_write(sftl, first);
+	}
 #endif
-	return apple_sftl_write_multi(sftl->ftl, first, sftl->buffer, count);
+	/* The bios own these pages until request completion. Present whole
+	 * pages to the synchronous writer without copying the batch into the
+	 * block bounce buffer before it is packed into the two bus DMAs.
+	 */
+	if (count >= APPLE_PPN_PAGE_SIZE / SFTL_LOGICAL_BYTES) {
+		for (i = 0; i < count && pages[i]; i++)
+			;
+		if (i == count)
+			mapped = vm_map_ram(pages, count, NUMA_NO_NODE);
+	}
+	if (mapped) {
+		data = mapped;
+	} else {
+		for (i = 0; i < count; i++)
+			if (pages[i])
+				memcpy_from_page(sftl->buffer + i * SFTL_LOGICAL_BYTES,
+						 pages[i], 0, SFTL_LOGICAL_BYTES);
+	}
+	ret = apple_sftl_write_multi(sftl->ftl, first, data, count);
+	if (mapped)
+		vm_unmap_ram(mapped, count);
+	return ret;
 }
 
 /* Preserve untouched sectors at both ends and collect up to one
@@ -363,13 +402,18 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 						return ret;
 					write_reads++;
 				}
-				count++;
+				sftl->write_source[count++] = NULL;
 				cached = logical;
 			}
-			mapped = kmap_local_page(bvec.bv_page);
-			memcpy(sftl->buffer + (count - 1) * SFTL_LOGICAL_BYTES + offset,
-			       mapped + bvec.bv_offset + done, length);
-			kunmap_local(mapped);
+			if (PAGE_SIZE == SFTL_LOGICAL_BYTES && length == PAGE_SIZE &&
+			    !bvec.bv_offset && !done) {
+				sftl->write_source[count - 1] = bvec.bv_page;
+			} else {
+				mapped = kmap_local_page(bvec.bv_page);
+				memcpy(sftl->buffer + (count - 1) * SFTL_LOGICAL_BYTES + offset,
+				       mapped + bvec.bv_offset + done, length);
+				kunmap_local(mapped);
+			}
 			done += length;
 			position += length;
 		}
