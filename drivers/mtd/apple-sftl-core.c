@@ -1931,7 +1931,7 @@ static int sftl_ios_add(struct sftl_ios_scan *ios, u64 seq, u32 key, u32 address
  */
 static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 		       u32 pages, struct sftl_records *journal, u64 *floor,
-		       struct sftl_ios_scan *ios)
+		       struct sftl_ios_scan *ios, bool tail_checked)
 {
 	bool covered = false;
 	u8 footer_meta[16];
@@ -1970,9 +1970,12 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	footer = kmalloc(chunks * SFTL_CHUNK, GFP_KERNEL);
 	if (!footer)
 		return -ENOMEM;
-	/* The caller just read the last page to identify this summary. */
-	for (index = chunks / 4; index-- > 0; ) {
-		if (index != chunks / 4 - 1) {
+	/* A strict successful tail read already checked this physical page.
+	 * The iOS scan also accepts refresh status; reread those tails with
+	 * the original strict footer policy before consuming their contents.
+	 */
+	for (index = chunks / 4; index-- > 0;) {
+		if (!tail_checked || index != chunks / 4 - 1) {
 			ret = sftl_read_address(sftl, block * sftl_stride(sftl) +
 						(pages - chunks / 4 + index) * 4, &chunk);
 			if (ret)
@@ -2238,7 +2241,7 @@ enum sftl_ios_page { SFTL_IOS_META, SFTL_IOS_BLANK, SFTL_IOS_UECC };
  * load: that is a Linux read path problem, not a flash state.
  */
 static int sftl_ios_read(struct apple_sftl *sftl, u32 address, enum sftl_ios_page *state,
-			 unsigned int *chunk)
+			 unsigned int *chunk, bool *strict)
 {
 	unsigned int bus, cau, block, page, tries;
 	u8 status = 0;
@@ -2264,6 +2267,8 @@ static int sftl_ios_read(struct apple_sftl *sftl, u32 address, enum sftl_ios_pag
 		if (!ret) {
 			if (status == 0x40 || status == 0x42) {
 				*state = SFTL_IOS_META;
+				if (strict)
+					*strict = status == 0x40;
 				return 0;
 			}
 			sftl_trace(sftl, "ios scan: block %u page %u lane %u status %02x taken as uECC",
@@ -2316,7 +2321,7 @@ static int sftl_ios_open(struct apple_sftl *sftl, struct sftl_ios_scan *ios, con
 		bool split;
 
 		if (!(index % 4)) {
-			ret = sftl_ios_read(sftl, block * stride + index, &state, &chunk);
+			ret = sftl_ios_read(sftl, block * stride + index, &state, &chunk, NULL);
 			if (ret)
 				return ret;
 			seq = sftl_sequence(meta);
@@ -2386,7 +2391,7 @@ static int sftl_ios_trim(struct apple_sftl *sftl, u32 address)
 	u32 count, offset;
 	int ret;
 
-	ret = sftl_ios_read(sftl, address, &state, &chunk);
+	ret = sftl_ios_read(sftl, address, &state, &chunk, NULL);
 	if (ret)
 		return ret;
 	if (state != SFTL_IOS_META) {
@@ -2580,7 +2585,7 @@ static int sftl_ios_scan_block(struct apple_sftl *sftl, struct sftl_ios_scan *io
 			       const u8 *head, u32 block, u64 *floor, u32 *dumps)
 {
 	u32 pages, stride = sftl_stride(sftl);
-	bool unread = test_bit(block, sftl->head_unread);
+	bool unread = test_bit(block, sftl->head_unread), tail_checked = false;
 	enum sftl_ios_page state;
 	unsigned int chunk;
 	u8 summary[SFTL_META];
@@ -2591,7 +2596,7 @@ static int sftl_ios_scan_block(struct apple_sftl *sftl, struct sftl_ios_scan *io
 		return 0;
 	pages = hweight16(sftl->lanes[block]) * sftl->geo->pages;
 	/* s_cxt_scan_diff: a good last chunk of type 0x1c closes the block. */
-	ret = sftl_ios_read(sftl, block * stride + (pages - 1) * 4, &state, &chunk);
+	ret = sftl_ios_read(sftl, block * stride + (pages - 1) * 4, &state, &chunk, &tail_checked);
 	if (ret)
 		return ret;
 	if (state == SFTL_IOS_META && sftl->oob[3 * SFTL_META] == 0x1c &&
@@ -2600,7 +2605,7 @@ static int sftl_ios_scan_block(struct apple_sftl *sftl, struct sftl_ios_scan *io
 			memcpy(summary, sftl->oob, sizeof(summary));
 			head = summary;
 		}
-		ret = sftl_footer(sftl, head, block, pages, NULL, floor, ios);
+		ret = sftl_footer(sftl, head, block, pages, NULL, floor, ios, tail_checked);
 		if (ret)
 			return ret;
 		if (sftl->pool) {
@@ -2686,7 +2691,7 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			goto out;
 		}
 		if (!ret && sftl->oob[0] == 0x1c) {
-			ret = sftl_footer(sftl, head, block, pages, journal, &floor, NULL);
+			ret = sftl_footer(sftl, head, block, pages, journal, &floor, NULL, true);
 			if (ret)
 				goto out;
 			continue;
