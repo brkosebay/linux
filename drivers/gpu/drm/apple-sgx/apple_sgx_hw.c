@@ -72,6 +72,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/seq_file.h>
@@ -2203,7 +2204,6 @@ static int sgx_fb_copy_safe(struct apple_sgx *sgx, u32 sx, u32 sy, u32 dx, u32 d
 
 /* fbcon on the GPU: simplefb's operations, with fills and copies replaced;
  * whatever the engine cannot do goes back to simplefb's (CPU) versions. */
-extern struct fb_info *registered_fb[FB_MAX];	/* fbmem.c; both built in */
 static struct apple_sgx *sgx_fbcon;
 static struct fb_ops sgx_fbcon_ops;
 static const struct fb_ops *sgx_fbcon_cpu;
@@ -2214,7 +2214,7 @@ static void sgx_fbcon_fillrect(struct fb_info *info, const struct fb_fillrect *r
 
 	if (info->fix.visual == FB_VISUAL_TRUECOLOR || info->fix.visual == FB_VISUAL_DIRECTCOLOR)
 		c = ((u32 *)info->pseudo_palette)[r->color];
-	if (r->rop != ROP_COPY ||
+	if (!sgx_fbcon || r->rop != ROP_COPY ||
 	    sgx_fb_fill(sgx_fbcon, r->dx, r->dy, r->width, r->height, c, BLT_ATOMIC))
 		sgx_fbcon_cpu->fb_fillrect(info, r);
 }
@@ -2223,22 +2223,46 @@ static void sgx_fbcon_copyarea(struct fb_info *info, const struct fb_copyarea *a
 {
 	/* glyphs the CPU drew must be in memory before the GPU reads them */
 	wmb();
-	if (sgx_fb_copy_safe(sgx_fbcon, a->sx, a->sy, a->dx, a->dy, a->width, a->height))
+	if (!sgx_fbcon ||
+	    sgx_fb_copy_safe(sgx_fbcon, a->sx, a->sy, a->dx, a->dy, a->width, a->height))
 		sgx_fbcon_cpu->fb_copyarea(info, a);
 }
 
 static void sgx_fbcon_hook(struct apple_sgx *sgx)
 {
-	struct fb_info *info = registered_fb[0];
+	struct device_node *np;
+	struct platform_device *pdev;
+	struct fb_info *info;
 
-	if (sgx->fb_hooked || !sgx->fb_w || !info || info->fix.smem_start != sgx->fb_pa)
+	if (sgx->fb_hooked || !sgx->fb_w)
 		return;
-	sgx_fbcon_cpu = info->fbops;
-	sgx_fbcon_ops = *info->fbops;
-	sgx_fbcon_ops.fb_fillrect = sgx_fbcon_fillrect;
-	sgx_fbcon_ops.fb_copyarea = sgx_fbcon_copyarea;
-	sgx_fbcon = sgx;
+	np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
+	if (!np)
+		return;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return;
+	device_lock(&pdev->dev);
+	if (!pdev->dev.driver || strcmp(pdev->dev.driver->name, "simple-framebuffer"))
+		goto out;
+	info = platform_get_drvdata(pdev);
+	if (!info || info->fix.smem_start != sgx->fb_pa)
+		goto out;
+	/* The opt-in fbcon hook installs module callbacks for the life of
+	 * the console. Keep their code resident once it is activated. */
 	console_lock();
+	if (info->fbops != &sgx_fbcon_ops) {
+		if (!sgx_fbcon_cpu && !try_module_get(THIS_MODULE)) {
+			console_unlock();
+			goto out;
+		}
+		sgx_fbcon_cpu = info->fbops;
+		sgx_fbcon_ops = *info->fbops;
+		sgx_fbcon_ops.fb_fillrect = sgx_fbcon_fillrect;
+		sgx_fbcon_ops.fb_copyarea = sgx_fbcon_copyarea;
+	}
+	sgx_fbcon = sgx;
 	info->fbops = &sgx_fbcon_ops;
 	info->flags |= FBINFO_HWACCEL_COPYAREA | FBINFO_HWACCEL_FILLRECT;
 	/* fbcon picks its scroll mode on a switch: copies instead of redraws */
@@ -2247,6 +2271,9 @@ static void sgx_fbcon_hook(struct apple_sgx *sgx)
 	console_unlock();
 	sgx->fb_hooked = true;
 	dev_info(sgx->dev, "fbcon: fills and copies on the GPU\n");
+out:
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
 }
 
 /* "bench N": N fills of 64x64 in the top-left corner, timed */
@@ -2644,6 +2671,10 @@ static void apple_sgx_remove(struct platform_device *pdev)
 	cancel_work_sync(&sgx->boot_work);
 	apple_sgx_drm_fini(sgx);
 	debugfs_remove_recursive(sgx->debugfs);
+	console_lock();
+	if (sgx_fbcon == sgx)
+		sgx_fbcon = NULL;
+	console_unlock();
 }
 
 static const struct of_device_id apple_sgx_of_match[] = {

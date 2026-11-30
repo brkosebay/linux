@@ -1314,6 +1314,7 @@ static const struct of_device_id hx_touch_of_match[] = {
     { .compatible = "apple,z2-multitouch" },
     { },
 };
+MODULE_DEVICE_TABLE(of, hx_touch_of_match);
 
 static const struct spi_device_id hx_touch_spi_id[] = {
     { "z2-multitouch" },
