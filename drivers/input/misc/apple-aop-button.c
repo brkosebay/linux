@@ -28,11 +28,16 @@
  * slot of an entry is the haptic asset the AOP plays for that state; this
  * driver leaves it at -1, no click. The button's touch path and its sensor
  * setup only run once the service is enabled (command 0x24), which the
- * firmware's own "service active" event also does.
+ * firmware's own "service active" event also does, and the sensor is only
+ * sampled periodically with a report interval (property 0) set.
+ *
+ * Writing 1 or 0 to the "simulate" attribute hands the firmware a click
+ * result of its own format (command 0x25): a report without the sensor.
  */
 
 #include <linux/array_size.h>
 #include <linux/input.h>
+#include <linux/kstrtox.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
@@ -40,13 +45,24 @@
 #include <linux/platform_device.h>
 #include <linux/printk.h>
 #include <linux/soc/apple/aop.h>
+#include <linux/sysfs.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
 /* EPIC commands of the service (the subtype; data follows a le32 0) */
 #define AOP_BUTTON_CMD_ENABLE		0x24	/* u8: button sensor on or off */
+#define AOP_BUTTON_CMD_INJECT		0x25	/* one click-algorithm result */
+#define AOP_BUTTON_INJECT_LEN		0x78
+
+/* Offsets in a click-algorithm result (the firmware's copy at Button+0x528) */
+#define AOP_BUTTON_INJ_TOUCH		0x08
+#define AOP_BUTTON_INJ_STATE		0x09
+#define AOP_BUTTON_INJ_PROGRESS		0x0a
+#define AOP_BUTTON_INJ_COUNT		0x0f
+#define AOP_BUTTON_INJ_TERMINAL		0x10
 
 /* Service properties */
+#define AOP_BUTTON_PROP_REPORT_INTERVAL	0x00	/* le32 us: the sampling timer */
 #define AOP_BUTTON_PROP_CLICK_STATE	0xd8	/* struct aop_button_click_state */
 #define AOP_BUTTON_PROP_VERBOSE		0x28	/* u8: log click events to syslog */
 
@@ -98,6 +114,15 @@ struct aop_button_click_state {
 static bool activate = true;
 module_param(activate, bool, 0444);
 MODULE_PARM_DESC(activate, "Send the service's enable command (0x24) at probe");
+
+/*
+ * The firmware samples the button sensor on a timer whose period is the
+ * service's report interval (property 0); with 0 it only samples once per
+ * finger-detect event. iOS sends the interval its user space asks for.
+ */
+static unsigned int report_interval_us = 10000;
+module_param(report_interval_us, uint, 0444);
+MODULE_PARM_DESC(report_interval_us, "Sampling period sent to the AOP (property 0), in microseconds");
 
 static bool verbose;
 module_param(verbose, bool, 0444);
@@ -217,9 +242,59 @@ static int apple_aop_button_configure(struct apple_aop_button *button)
 	return 0;
 }
 
+static int apple_aop_button_set_u32(struct apple_aop_button *button, u32 key, u32 value)
+{
+	__le32 le = cpu_to_le32(value);
+
+	return apple_aop_set_property(button->service, key, &le, sizeof(le));
+}
+
+/*
+ * Hand the firmware one click-algorithm result, as its click algorithm does:
+ * a single click, down (1) or up (0). It goes through the firmware's click
+ * table and report path, without the sensor.
+ */
+static ssize_t simulate_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct apple_aop_button *button = dev_get_drvdata(dev);
+	u8 msg[4 + AOP_BUTTON_INJECT_LEN] = { };	/* le32 0, then the result */
+	u8 *res = msg + 4;
+	bool down;
+	int ret;
+
+	ret = kstrtobool(buf, &down);
+	if (ret)
+		return ret;
+
+	/* Timestamp 0: the firmware takes the current time */
+	res[AOP_BUTTON_INJ_TOUCH] = down;
+	res[AOP_BUTTON_INJ_STATE] = down;
+	put_unaligned_le32(down ? 0x10000 : 0, res + AOP_BUTTON_INJ_PROGRESS);
+	res[AOP_BUTTON_INJ_COUNT] = 1;
+	res[AOP_BUTTON_INJ_TERMINAL] = !down;
+
+	ret = apple_aop_call(button->service, AOP_BUTTON_CMD_INJECT, msg, sizeof(msg), NULL, 0);
+	if (ret) {
+		dev_warn(dev, "inject command returned %#x\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	return count;
+}
+static DEVICE_ATTR_WO(simulate);
+
+static struct attribute *apple_aop_button_attrs[] = {
+	&dev_attr_simulate.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(apple_aop_button);
+
 static void apple_aop_button_stop(void *data)
 {
 	struct apple_aop_button *button = data;
+
+	/* As iOS does when the service powers down: stop the sampling timer */
+	apple_aop_button_set_u32(button, AOP_BUTTON_PROP_REPORT_INTERVAL, 0);
 
 	/*
 	 * The service stays enabled and the table stays filled: the firmware
@@ -245,6 +320,7 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	button->dev = dev;
 	button->service = service;
+	platform_set_drvdata(pdev, button);
 
 	button->keys = devm_input_allocate_device(dev);
 	if (!button->keys)
@@ -292,6 +368,11 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = apple_aop_button_set_u32(button, AOP_BUTTON_PROP_REPORT_INTERVAL,
+				       report_interval_us);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot set the report interval\n");
+
 	if (activate) {
 		ret = apple_aop_button_command(button, AOP_BUTTON_CMD_ENABLE, 1);
 		if (ret)
@@ -313,6 +394,7 @@ static struct platform_driver apple_aop_button_driver = {
 	.driver = {
 		.name = "apple-aop-button",
 		.of_match_table = apple_aop_button_of_match,
+		.dev_groups = apple_aop_button_groups,
 	},
 	.probe = apple_aop_button_probe,
 };
