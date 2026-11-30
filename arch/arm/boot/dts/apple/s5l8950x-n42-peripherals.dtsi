@@ -13,6 +13,7 @@
  * capture and the iPhone5,2 10.3.4 (14G61) ADT and kernelcache.
  */
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 
 / {
@@ -20,6 +21,29 @@
 		bluetooth0 = &bluetooth;
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi;
+	};
+
+	touchclk: touch-clock {
+		compatible = "pwm-clock";
+		#clock-cells = <0>;
+		pwms = <&pwm 2 30518 0>;
+		clock-output-names = "touchclk";
+		clock-frequency = <32768>;
+	};
+
+	vibrator_supply: regulator-vibrator {
+		compatible = "regulator-fixed";
+		regulator-name = "vibrator-enable";
+		gpio = <&gpio 95 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <2000>;
+	};
+
+	vibrator {
+		compatible = "pwm-vibrator";
+		pwms = <&pwm 1 31250 0>;
+		pwm-names = "enable";
+		vcc-supply = <&vibrator_supply>;
 	};
 
 	/*
@@ -150,24 +174,18 @@
 		clock-output-names = "dwi_ps";
 	};
 
-	/*
-	 * Touch 32768 Hz reference clock: PWM channel 2 (live ADT
-	 * /arm-io/pwm/grape-clk, reg = 2, default-hz = 32768; multi-touch
-	 * function-clock_enable = Cmwp).  PMGR gate is index 0x49 = 0xf101124.
-	 *
-	 * Note: the vibrator (live ADT /arm-io/pwm/vibrator, PWM ch 1,
-	 * default-hz = 32000, enable = SoC GPIO 95 = 0x0b07) shares this
-	 * 0x33500000 MMIO window and is deferred until PWM is split into a
-	 * shared provider.
-	 */
-	touchclk: touchclk@3500000 {
-		compatible = "apple,s5l8940x-pwm-clk";
+	pwm_ps: pwm-ps@f101124 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		reg = <0xf101124 0x4>;
 		#clock-cells = <0>;
-		reg = <0x3500000 0x1000>, <0xf101124 0x4>;
 		clocks = <&refclk24mhz>;
-		clock-output-names = "touchclk";
-		clock-frequency = <32768>;
-		apple,pwm-channel = <2>;
+	};
+
+	pwm: pwm@3500000 {
+		compatible = "apple,s5l8950x-pwm";
+		reg = <0x3500000 0x1000>;
+		clocks = <&pwm_ps>;
+		#pwm-cells = <3>;
 	};
 
 	/*

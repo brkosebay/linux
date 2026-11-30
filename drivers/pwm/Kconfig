@@ -551,6 +551,14 @@ config PWM_RZ_MTU3
 	  To compile this driver as a module, choose M here: the module
 	  will be called pwm-rz-mtu3.
 
+config PWM_S5L
+	tristate "Apple S5L8950X PWM support"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	depends on COMMON_CLK && HAS_IOMEM
+	help
+	  Enable the three-channel PWM controller used for the vibrator
+	  and touchscreen reference clock on Apple's S5L8950X.
+
 config PWM_SAMSUNG
 	tristate "Samsung PWM support"
 	depends on PLAT_SAMSUNG || ARCH_S5PV210 || ARCH_EXYNOS || COMPILE_TEST
