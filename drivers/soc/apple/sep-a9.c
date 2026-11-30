@@ -5291,6 +5291,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 {
 	struct sep_boot *b = sep->boot;
 	struct resource r;
+	u64 tz_base = 0, tz_size = 0;
 	dma_addr_t dma;
 	struct page *fw;
 	void *root;
