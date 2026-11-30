@@ -4118,6 +4118,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	void __user *user = (void __user *)arg;
 	size_t len = _IOC_SIZE(cmd);
 	u64 generation = 0;
+	bool admin = false;
 	void *buf = NULL;
 	int ret;
 
@@ -4130,8 +4131,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case SEP_BIO_A9_CATACOMB_LOAD:
 	case SEP_BIO_A9_IDENTITIES_GET:
 	case SEP_BIO_A9_IDENTITIES_SET:
-		if (!capable(CAP_SYS_ADMIN))
-			return -EPERM;
+		admin = true;
 		break;
 	case SEP_BIO_GET_INFO:
 	case SEP_BIO_LIST:
@@ -4144,26 +4144,39 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	default:
 		return -ENOTTY;
 	}
+	mutex_lock(&sep_bio_lock);
+	if (bio_detached || !bio_online) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!bio_ops && (cmd == SEP_BIO_ENROL_START || cmd == SEP_BIO_VERIFY_START ||
+			 cmd == SEP_BIO_DELETE || cmd == SEP_BIO_DELETE_ALL || cmd == SEP_BIO_ATTEST)) {
+		ret = -ENOSYS;
+		goto out;
+	}
+	if (admin && !capable(CAP_SYS_ADMIN)) {
+		ret = -EPERM;
+		goto out;
+	}
 	if (len) {
 		buf = kzalloc(len, GFP_KERNEL);
-		if (!buf)
-			return -ENOMEM;
+		if (!buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
 		if ((_IOC_DIR(cmd) & _IOC_WRITE) && copy_from_user(buf, user, len)) {
-			kfree_sensitive(buf);
-			return -EFAULT;
+			ret = -EFAULT;
+			goto out;
 		}
 	}
-	mutex_lock(&sep_bio_lock);
-	if (bio_detached || !bio_online)
-		ret = -ENODEV;
-	else
-		ret = sep_bio_dispatch(cmd, buf, &generation);
+	ret = sep_bio_dispatch(cmd, buf, &generation);
 	if (!ret && (_IOC_DIR(cmd) & _IOC_READ)) {
 		if (copy_to_user(user, buf, len))
 			ret = -EFAULT;
 		else if (bio_ops && (cmd == SEP_BIO_ENROL_POLL || cmd == SEP_BIO_VERIFY_POLL))
 			bio_ops->ack(bio_priv, generation);
 	}
+out:
 	mutex_unlock(&sep_bio_lock);
 	kfree_sensitive(buf);
 	return ret;

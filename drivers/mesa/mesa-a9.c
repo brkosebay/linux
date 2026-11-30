@@ -3192,7 +3192,11 @@ static void mesa_bio_reset_ids(struct mesa_a9 *mesa)
 	struct mesa_a9_bio *bio = &mesa->bio;
 
 	mutex_lock(&bio->lock);
-	mesa_bio_clear_op(bio);
+	/* A raw debugfs reset can precede a queued worker taking mesa->lock. */
+	if (bio->active)
+		WRITE_ONCE(bio->cancel, true);
+	else
+		mesa_bio_clear_op(bio);
 	memset(&bio->ids, 0, sizeof(bio->ids));
 	bio->global_loaded = false;
 	bio->user_loaded = false;
@@ -3423,8 +3427,12 @@ static ssize_t mesa_a9_sbio_raw_write(struct file *file, const char __user *ubuf
 	mutex_lock(&mesa->lock);
 	ret = mesa_a9_sbio_xfer(req[0], count > 1 ? req + 1 : NULL, count - 1,
 				reply + 12, MESA_A9_SBIO_RAW_MAX, &out_len, &status);
-	if (!ret && req[0] == 0x6d && count >= 1 + 0x40)
-		mesa_bio_loaded(mesa, get_unaligned_le32(req + 9) == U32_MAX);
+	if (!ret && req[0] == 0x6d && count >= 1 + 0x40) {
+		u32 uid = get_unaligned_le32(req + 9);
+
+		if (uid == U32_MAX || (uid == MESA_A9_USER_ID && !memchr_inv(req + 13, 0, 20)))
+			mesa_bio_loaded(mesa, uid == U32_MAX);
+	}
 	if (!ret && req[0] == 0x2d && count == 5 && get_unaligned_le32(req + 1) == U32_MAX)
 		mesa_bio_reset_ids(mesa);
 	put_unaligned_le32(ret, reply);
