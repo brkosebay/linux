@@ -36,14 +36,19 @@
  */
 
 #include <linux/array_size.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/errno.h>
 #include <linux/input.h>
 #include <linux/kstrtox.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/printk.h>
+#include <linux/seq_file.h>
 #include <linux/soc/apple/aop.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
@@ -60,6 +65,9 @@
 #define AOP_BUTTON_INJ_PROGRESS		0x0a
 #define AOP_BUTTON_INJ_COUNT		0x0f
 #define AOP_BUTTON_INJ_TERMINAL		0x10
+
+/* Generic service commands (firmware dispatcher 0x0101ded0) */
+#define AOP_CMD_GET_PROPERTY		0x0a	/* le32 key; reply: the value */
 
 /* Service properties */
 #define AOP_BUTTON_PROP_REPORT_INTERVAL	0x00	/* le32 us: the sampling timer */
@@ -289,6 +297,61 @@ static struct attribute *apple_aop_button_attrs[] = {
 };
 ATTRIBUTE_GROUPS(apple_aop_button);
 
+static int apple_aop_get_property(const struct apple_aop_service *service, u32 key,
+				  void *value, size_t len)
+{
+	u8 req[8] = { };	/* le32 0, then the key */
+
+	put_unaligned_le32(key, req + 4);
+	return apple_aop_call(service, AOP_CMD_GET_PROPERTY, req, sizeof(req), value, len);
+}
+
+/* Read back properties of a service: return code and the first bytes */
+static void apple_aop_show_properties(struct seq_file *s,
+				      const struct apple_aop_service *service,
+				      const u32 *keys, unsigned int count, size_t len)
+{
+	u8 value[32];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < count; i++) {
+		memset(value, 0, sizeof(value));
+		ret = apple_aop_get_property(service, keys[i], value, min(len, sizeof(value)));
+		seq_printf(s, "%#04x: %d %*phN\n", keys[i], ret, (int)min(len, sizeof(value)), value);
+	}
+}
+
+static void apple_aop_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+/* A debugfs directory per child, named after the device */
+static struct dentry *apple_aop_debugfs_dir(struct device *dev)
+{
+	struct dentry *dir = debugfs_create_dir(dev_name(dev), NULL);
+
+	if (IS_ERR(dir) || devm_add_action_or_reset(dev, apple_aop_debugfs_remove, dir))
+		return NULL;
+	return dir;
+}
+
+/*
+ * Button properties worth reading back (getProperty 0x0100b800): 0 report
+ * interval (+0xe54), 0xd4 button down (+0x60d), 0xd5 (+0x600), 0xd9 disabled
+ * by property 0xd9 (+0xe58), 0xdd asset timer, 0xd0 and 0xd1 two counters.
+ */
+static int apple_aop_button_props_show(struct seq_file *s, void *unused)
+{
+	static const u32 keys[] = { 0x00, 0xd4, 0xd5, 0xd9, 0xdd, 0xd0, 0xd1 };
+	struct apple_aop_button *button = dev_get_drvdata(s->private);
+
+	apple_aop_show_properties(s, button->service, keys, ARRAY_SIZE(keys), 9);
+	seq_printf(s, "reports %lu\n", button->reports);
+	return 0;
+}
+
 static void apple_aop_button_stop(void *data)
 {
 	struct apple_aop_button *button = data;
@@ -309,6 +372,7 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	const struct apple_aop_service *service = dev_get_platdata(dev);
 	struct apple_aop_button *button;
+	struct dentry *dir;
 	u8 on = 1;
 	int ret;
 
@@ -379,10 +443,189 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 			dev_warn(dev, "enable command returned %#x\n", ret);
 	}
 
+	dir = apple_aop_debugfs_dir(dev);
+	if (dir)
+		debugfs_create_devm_seqfile(dev, "properties", dir, apple_aop_button_props_show);
+
 	dev_info(dev, "Home button ready on endpoint %#x channel %u%s\n",
 		 service->endpoint, service->channel, activate ? ", enabled" : "");
 	return 0;
 }
+
+/*
+ * "turtle": the AOP's AD7149 service (AD7149.cpp), which samples the button's
+ * capacitance sensor for the button service. iOS hands it the unit's factory
+ * calibration from syscfg (AppleSPU table fffffff006d8e668), then the
+ * calibration state (property 0x3d). The firmware takes 0x0b (48 bytes),
+ * 0xd0 (16), 0xd1 (28) and 0xd6 (56), each with its own magic and checksum,
+ * and rejects 0xd5. Property 0x3d, any value, marks its calibration complete
+ * and stops its 60 s fallback timer (0x01056788); without it the fallback
+ * marks it complete uncalibrated. It samples nothing before either.
+ */
+static const struct apple_aop_calibration apple_aop_turtle_calibration[] = {
+	{ "apple,bt-pico-cal", 0x0b, 1 },
+	{ "apple,orb-offset-cal", 0xd0, 1 },
+	{ "apple,bt-inverse-filter-cal", 0xd1, 1 },
+	{ "apple,turtle-temperature-cal", 0xd5, 0 },
+	{ "apple,turtle-hot-probe-cal", 0xd6, 1 },
+};
+
+struct apple_aop_svc {
+	const struct apple_aop_service *service;
+	struct mutex lock; /* mesa: one reset notice pair at a time */
+};
+
+/* AD7149 properties (getProperty, firmware vtable 0x01072914 slot 7) */
+static int apple_aop_turtle_props_show(struct seq_file *s, void *unused)
+{
+	static const u32 keys[] = { 0x00, 0x0f, 0x10, 0x11, 0xd2 };
+	struct apple_aop_svc *child = dev_get_drvdata(s->private);
+
+	apple_aop_show_properties(s, child->service, keys, ARRAY_SIZE(keys), 4);
+	return 0;
+}
+
+static int apple_aop_turtle_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	const struct apple_aop_service *service = dev_get_platdata(dev);
+	struct apple_aop_svc *child;
+	struct dentry *dir;
+	int ret;
+
+	if (!service)
+		return -ENODEV;
+	child = devm_kzalloc(dev, sizeof(*child), GFP_KERNEL);
+	if (!child)
+		return -ENOMEM;
+	child->service = service;
+	mutex_init(&child->lock);
+	platform_set_drvdata(pdev, child);
+
+	ret = apple_aop_calibrate(service, dev, apple_aop_turtle_calibration,
+				  ARRAY_SIZE(apple_aop_turtle_calibration));
+	if (ret)
+		dev_warn(dev, "calibration state not sent: %d\n", ret);
+
+	dir = apple_aop_debugfs_dir(dev);
+	if (dir)
+		debugfs_create_devm_seqfile(dev, "properties", dir, apple_aop_turtle_props_show);
+	return 0;
+}
+
+static const struct of_device_id apple_aop_turtle_of_match[] = {
+	{ .compatible = "apple,t8010-aop-turtle" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_aop_turtle_of_match);
+
+static struct platform_driver apple_aop_turtle_driver = {
+	.driver = {
+		.name = "apple-aop-turtle",
+		.of_match_table = apple_aop_turtle_of_match,
+	},
+	.probe = apple_aop_turtle_probe,
+};
+
+/*
+ * "mesa": the AOP's side of the Touch ID sensor (Mesa.cpp). The button
+ * service samples nothing until this service has read "reset complete"
+ * (bit 3 of the sensor's status) and broadcast it (event 6, 0x01016d80).
+ * It only reads the sensor after the AP's reset notices: command 0x20
+ * ("reset begin", before the AP turns the sensor's rails off) and 0x21
+ * ("reset end", 10 ms after they are back on), as iOS's AppleSPUMesaDriver
+ * sends them around every power cycle. 0x21 without 0x20 stops the AOP
+ * firmware (assert in 0x0101715c), so they only go out as a pair.
+ *
+ * Writing 1 to "reset_notify" sends the pair, without a power cycle: the
+ * Touch ID sensor's rails are not under this driver's control.
+ */
+#define AOP_MESA_CMD_RESET_BEGIN	0x20
+#define AOP_MESA_CMD_RESET_END		0x21
+
+static int apple_aop_mesa_command(struct apple_aop_svc *child, u16 command)
+{
+	u8 buf[4] = { };	/* le32 0, no data */
+
+	return apple_aop_call(child->service, command, buf, sizeof(buf), NULL, 0);
+}
+
+static ssize_t reset_notify_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct apple_aop_svc *child = dev_get_drvdata(dev);
+	bool go;
+	int ret;
+
+	ret = kstrtobool(buf, &go);
+	if (ret)
+		return ret;
+	if (!go)
+		return count;
+
+	mutex_lock(&child->lock);
+	ret = apple_aop_mesa_command(child, AOP_MESA_CMD_RESET_BEGIN);
+	/*
+	 * A command whose answer is late still took effect (seen with 0x24 and
+	 * 0x25), so a timeout still needs the end notice; any other failure
+	 * means the begin notice was not taken, and an end notice alone
+	 * would stop the firmware.
+	 */
+	if (ret && ret != -ETIMEDOUT) {
+		mutex_unlock(&child->lock);
+		dev_warn(dev, "reset begin returned %#x, no reset end sent\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	if (ret)
+		dev_warn(dev, "reset begin timed out, sending reset end anyway\n");
+	msleep(10);
+	ret = apple_aop_mesa_command(child, AOP_MESA_CMD_RESET_END);
+	mutex_unlock(&child->lock);
+	if (ret) {
+		dev_warn(dev, "reset end returned %#x\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	return count;
+}
+static DEVICE_ATTR_WO(reset_notify);
+
+static struct attribute *apple_aop_mesa_attrs[] = {
+	&dev_attr_reset_notify.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(apple_aop_mesa);
+
+static int apple_aop_mesa_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	const struct apple_aop_service *service = dev_get_platdata(dev);
+	struct apple_aop_svc *child;
+
+	if (!service)
+		return -ENODEV;
+	child = devm_kzalloc(dev, sizeof(*child), GFP_KERNEL);
+	if (!child)
+		return -ENOMEM;
+	child->service = service;
+	mutex_init(&child->lock);
+	platform_set_drvdata(pdev, child);
+	return 0;
+}
+
+static const struct of_device_id apple_aop_mesa_of_match[] = {
+	{ .compatible = "apple,t8010-aop-mesa" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_aop_mesa_of_match);
+
+static struct platform_driver apple_aop_mesa_driver = {
+	.driver = {
+		.name = "apple-aop-mesa",
+		.of_match_table = apple_aop_mesa_of_match,
+		.dev_groups = apple_aop_mesa_groups,
+	},
+	.probe = apple_aop_mesa_probe,
+};
 
 static const struct of_device_id apple_aop_button_of_match[] = {
 	{ .compatible = "apple,t8010-aop-button" },
@@ -398,7 +641,25 @@ static struct platform_driver apple_aop_button_driver = {
 	},
 	.probe = apple_aop_button_probe,
 };
-module_platform_driver(apple_aop_button_driver);
+static struct platform_driver *const apple_aop_button_drivers[] = {
+	&apple_aop_button_driver,
+	&apple_aop_turtle_driver,
+	&apple_aop_mesa_driver,
+};
 
-MODULE_DESCRIPTION("Apple AOP Home button (iPhone 7)");
+static int __init apple_aop_button_init(void)
+{
+	return platform_register_drivers(apple_aop_button_drivers,
+					 ARRAY_SIZE(apple_aop_button_drivers));
+}
+module_init(apple_aop_button_init);
+
+static void __exit apple_aop_button_exit(void)
+{
+	platform_unregister_drivers(apple_aop_button_drivers,
+				    ARRAY_SIZE(apple_aop_button_drivers));
+}
+module_exit(apple_aop_button_exit);
+
+MODULE_DESCRIPTION("Apple AOP Home button, AD7149 and Mesa services (iPhone 7)");
 MODULE_LICENSE("Dual MIT/GPL");
