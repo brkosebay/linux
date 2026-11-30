@@ -1785,6 +1785,8 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	memcpy(footer_meta, sftl->oob, sizeof(footer_meta));
 	base = sftl_sequence(footer_meta);
 	chunks = get_unaligned_le16(footer_meta + 12);
+	if (reclaim && sftl->geo == &sftl_16gb_n42 && chunks == 0xffff)
+		chunks = footer_meta[1] >> 1;
 	span = get_unaligned_le32(footer_meta + 8);
 	if (chunks < 4 || chunks > 32 || chunks % 4 || footer_meta[1] >> 1 != chunks ||
 	    get_unaligned_le16(footer_meta + 14) != 0xffff ||
@@ -3010,7 +3012,8 @@ static void sftl_copy_map(struct apple_sftl *sftl, struct apple_sftl_snapshot *s
  * authorize erase. Unknown record kinds remain on media.
  */
 static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_block *victim,
-			      unsigned long deadline, bool relocate)
+			      unsigned long deadline, bool relocate, u8 *footer,
+			      u8 *media_flags)
 {
 	u32 first = victim->block * sftl_stride(sftl), capacity = sftl_slots(sftl, victim->lanes);
 	u32 chunks, span, i, position = 0, previous_end = 0;
@@ -3024,13 +3027,19 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 		return ret;
 	memcpy(trailer, sftl->oob, SFTL_META);
 	chunks = get_unaligned_le16(trailer + 12);
+	if (media_flags && chunks == 0xffff)
+		chunks = trailer[1] >> 1;
 	span = get_unaligned_le32(trailer + 8);
 	base = sftl_sequence(trailer);
 	if (trailer[0] != 0x1c || chunks < 4 || chunks > sftl->geo->footer_max ||
 	    chunks % 4 || trailer[1] >> 1 != chunks ||
-	    (sftl->native_context && ((trailer[1] & 1) || sftl->block_flags[victim->block] != trailer[1])) ||
+	    (sftl->native_context && !media_flags &&
+	     ((trailer[1] & 1) || sftl->block_flags[victim->block] != trailer[1])) ||
 	    get_unaligned_le16(trailer + 14) != 0xffff || !base || !span ||
 	    base + span - 1 >= sftl->checkpoint_start)
+		return -EOPNOTSUPP;
+	/* 12H321 skips only an exclusive end strictly below the replay base. */
+	if (media_flags && base + span >= sftl->checkpoint_start)
 		return -EOPNOTSUPP;
 	for (i = 0; i < chunks; i += 4) {
 		ret = sftl_read_address(sftl, first + capacity - chunks + i, &chunk);
@@ -3039,10 +3048,10 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 		for (chunk = 0; chunk < 4; chunk++)
 			if (memcmp(sftl->oob + chunk * SFTL_META, trailer, SFTL_META))
 				return -EBADMSG;
-		memcpy(sftl->footer + i * SFTL_CHUNK, sftl->page, APPLE_PPN_PAGE_SIZE);
+		memcpy(footer + i * SFTL_CHUNK, sftl->page, APPLE_PPN_PAGE_SIZE);
 	}
 	for (i = 0; i < chunks * SFTL_CHUNK; i += SFTL_META) {
-		const u8 *entry = sftl->footer + i;
+		const u8 *entry = footer + i;
 		u32 relative = get_unaligned_le32(entry), high = get_unaligned_le32(entry + 4);
 		u32 key = get_unaligned_le32(entry + 8), length = get_unaligned_le32(entry + 12);
 		u32 j;
@@ -3050,6 +3059,11 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 		if (!length) {
 			if (position != capacity - chunks)
 				return -EBADMSG;
+			if (media_flags) {
+				if (span != previous_end && span - previous_end != chunks)
+					return -EBADMSG;
+				*media_flags = (chunks << 1) | (trailer[1] & 1);
+			}
 			victim->last_sequence = base + span - 1;
 			victim->footer_chunks = chunks;
 			return 0;
@@ -3213,7 +3227,7 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			ret = -EBADMSG;
 			break;
 		}
-		ret = sftl_verify_closed(sftl, &victim, deadline, false);
+		ret = sftl_verify_closed(sftl, &victim, deadline, false, sftl->footer, NULL);
 		if (!ret)
 			ret = apple_sftl_gc_plan_retired(&active, &saved, &victim,
 							  cold->checkpoint_start);
@@ -3380,7 +3394,9 @@ static int sftl_hold_context(struct apple_sftl *sftl)
 static void sftl_scan_reuse(struct apple_sftl *sftl)
 {
 	DECLARE_BITMAP(mapped, SFTL_MAX_BLOCKS) = {};
-	u32 block, blank_count = 0, excluded = 0, nonblank = 0, errors = 0;
+	u32 block, blanks = 0, programmed = 0, excluded = 0, cutoff = 0;
+	u32 unclosed = 0, invalid = 0, unsupported = 0, errors = 0;
+	u8 *footer = NULL;
 	bool blank;
 
 	sftl_mark_mapped(sftl, mapped);
@@ -3395,16 +3411,47 @@ static void sftl_scan_reuse(struct apple_sftl *sftl)
 			errors++;
 			continue;
 		}
-		if (!blank) {
-			nonblank++;
-			continue;
+		if (blank) {
+			blanks++;
+		} else {
+			struct apple_sftl_gc_block victim = {
+				.block = block, .lanes = sftl->lanes[block], .closed = true,
+			};
+			u8 flags;
+			int ret;
+
+			/* No complete single-generation cutoff means no erase proof. */
+			if (!sftl->checkpoint_start || sftl->tolerated) {
+				cutoff++;
+				continue;
+			}
+			if (!test_bit(block, sftl->old_closed)) {
+				unclosed++;
+				continue;
+			}
+			if (!footer)
+				footer = kvmalloc(sftl->geo->footer_max * SFTL_CHUNK, GFP_KERNEL);
+			ret = footer ? sftl_verify_closed(sftl, &victim, jiffies + SFTL_CLAIM_TIMEOUT,
+							  false, footer, &flags) : -ENOMEM;
+			if (ret) {
+				if (ret == -EBADMSG)
+					invalid++;
+				else if (ret == -EOPNOTSUPP)
+					unsupported++;
+				else
+					errors++;
+				continue;
+			}
+			sftl->block_flags[block] = flags;
+			programmed++;
 		}
 		sftl->pool->lanes[block] = sftl->lanes[block];
-		blank_count++;
 	}
+	kvfree(footer);
 	sftl_hold_context(sftl);
-	pr_info("apple-sftl: reclaim blank=%u programmed=0 excluded=%u nonblank=%u read_errors=%u reservation=%u\n",
-		blank_count, excluded, nonblank, errors, sftl->pool->context_site);
+	pr_info("apple-sftl: reclaim blank=%u programmed=%u excluded=%u cutoff=%u no_old_footer=%u invalid=%u unsupported=%u errors=%u reservation=%u\n",
+		blanks, programmed, excluded, cutoff, unclosed, invalid, unsupported, errors,
+		sftl->pool->context_site);
 }
 
 /*
@@ -3413,7 +3460,8 @@ static void sftl_scan_reuse(struct apple_sftl *sftl)
  * type-9 block is erased again before reuse (s_sb erase 0x80dd650c:
  * type 1, wear + 1). On the iPhone 5 the dirty-free pool is such erased
  * blocks, not blocks holding a closed footer, so it is the free space a
- * writer that leaves the native clean pool alone can take.
+ * writer that leaves the native clean pool alone can take. With reclaim
+ * enabled, the cold scan also certifies obsolete data against its BTOC.
  *
  * A candidate is a saved dirty-free data site, not reserved, named by no
  * checkpoint, free or dirty-free with no live pages in any fallback
@@ -3858,7 +3906,7 @@ static int sftl_compact(struct apple_sftl *sftl, u32 landing, unsigned long dead
 			if (ret)
 				goto out;
 		}
-		ret = sftl_verify_closed(sftl, &victim, deadline, true);
+		ret = sftl_verify_closed(sftl, &victim, deadline, true, sftl->footer, NULL);
 		if (ret == -EOPNOTSUPP) {
 			ret = -ENOSPC;
 			continue;
