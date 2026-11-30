@@ -1203,11 +1203,7 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	/* Apple waits up to one second for kCMDSetupPatchEnable to reach idle. */
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
-		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
-			ret = -ECANCELED;
-			goto pause;
-		}
+	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
@@ -1215,7 +1211,7 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 			break;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
-	if (!mesa->bio.capturing && polls == max_polls) {
+	if (polls == max_polls) {
 		ret = -ETIMEDOUT;
 		goto done;
 	}
@@ -1228,11 +1224,7 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 
 	max_polls = DIV_ROUND_UP(MESA_A9_PATCH_POLL_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
-		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
-			ret = -ECANCELED;
-			goto pause;
-		}
+	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
@@ -1443,11 +1435,7 @@ static int mesa_a9_send_encrypted_params_locked(struct mesa_a9 *mesa,
 	msleep(MESA_A9_SESSION_WAIT_MS);
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
-		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
-			ret = -ECANCELED;
-			goto pause;
-		}
+	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
@@ -1592,11 +1580,7 @@ static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
 
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
-		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
-			ret = -ECANCELED;
-			goto pause;
-		}
+	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
@@ -1609,7 +1593,7 @@ static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
 		}
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
-	if (!mesa->bio.capturing && polls == max_polls) {
+	if (polls == max_polls) {
 		ret = -ETIMEDOUT;
 		goto done;
 	}
@@ -1754,11 +1738,7 @@ static int mesa_a9_sensor_serial_locked(struct mesa_a9 *mesa,
 
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
-		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
-			ret = -ECANCELED;
-			goto pause;
-		}
+	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			return ret;
