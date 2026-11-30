@@ -73,3 +73,48 @@
 	touchscreen-size-x = <750>;
 	touchscreen-size-y = <1334>;
 };
+
+&i2c1 {
+	pmic@74 {
+		mesa_3v0: regulator@315 {
+			compatible = "apple,d2333-mesa-ldo";
+			reg = <0x315 1>;
+			regulator-name = "mesa-3v0";
+		};
+
+		mesa_1v8: regulator@317 {
+			compatible = "apple,d2333-mesa-ldo";
+			reg = <0x317 1>;
+			regulator-name = "mesa-1v8";
+		};
+	};
+};
+
+&ps_sep {
+	apple,no-auto-pm;
+};
+
+&sep {
+	status = "okay";
+};
+
+&spi3 {
+	status = "okay";
+
+	biosensor@0 {
+		compatible = "apple,t8010-mesa";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpha;
+		apple,s8000-spi-clock-phase = <3>;
+		spi-cs-setup-delay-ns = <1000>;
+		spi-cs-hold-delay-ns = <1000>;
+		interrupts-extended = <&pinctrl_ap 85 IRQ_TYPE_LEVEL_HIGH>;
+		vdd-3v0-supply = <&mesa_3v0>;
+		vdd-1v8-supply = <&mesa_1v8>;
+		apple,power-on-1v8-3v0-delay-ms = <3>;
+		apple,power-on-delay-ms = <7>;
+		apple,power-off-3v0-1v8-delay-ms = <4>;
+		apple,power-off-delay-ms = <6>;
+	};
+};
