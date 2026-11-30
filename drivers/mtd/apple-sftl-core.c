@@ -214,6 +214,8 @@ SFTL_GC_REFUSAL(replay)
 SFTL_GC_REFUSAL(lanes)
 SFTL_GC_REFUSAL(quarantine)
 SFTL_GC_REFUSAL(owner)
+SFTL_GC_REFUSAL(vfl)
+SFTL_GC_REFUSAL(wear)
 SFTL_GC_REFUSAL(source_read)
 SFTL_GC_REFUSAL(map)
 SFTL_GC_REFUSAL(source_lba)
@@ -233,7 +235,7 @@ enum sftl_media_kind {
 	SFTL_MEDIA_NONE,
 	SFTL_MEDIA_OPEN,
 	SFTL_MEDIA_CLOSED,
-	SFTL_MEDIA_DATA_FOOTER,	/* closed with a readable type-1 head */
+	SFTL_MEDIA_DATA_FOOTER,	/* closed with a readable type-1 or type-2 head */
 };
 
 /* Media certification belongs to one cold scan and its selected generation. */
@@ -3521,16 +3523,19 @@ EXPORT_SYMBOL_GPL(apple_sftl_read_multi);
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
 static int sftl_hold_context(struct apple_sftl *sftl, bool certify);
 
-static int sftl_prune_fallbacks(struct apple_sftl *sftl);
+static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked);
 
-static int sftl_writer_prepare(struct apple_sftl *sftl)
+static int sftl_writer_prepare(struct apple_sftl *sftl, bool save_locked)
 {
 	u32 block;
 
-	if (sftl->vfl_degraded || sftl->context_degraded || !sftl_writer_enabled(sftl))
+	if (sftl->vfl_degraded || sftl->context_degraded || !sftl_writer_enabled(sftl) ||
+	    !sftl->ppn->ops->program_page)
 		return -EROFS;
+	if (!sftl->writer_prepared && sftl->journal_sequence != sftl->sequence)
+		return -EOPNOTSUPP;
 	if (sftl->pool && sftl->pool->nr_fallback_sites) {
-		int ret = sftl_prune_fallbacks(sftl);
+		int ret = sftl_prune_fallbacks(sftl, save_locked);
 
 		if (ret)
 			return ret;
@@ -3539,10 +3544,6 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 		return -ENOSPC;
 	if (sftl->writer_prepared)
 		return 0;
-	if (sftl->journal_sequence != sftl->sequence)
-		return -EOPNOTSUPP;
-	if (!sftl->ppn->ops->program_page)
-		return -EROFS;
 	sftl->footer = kvzalloc(SFTL_FOOTER_BYTES, GFP_KERNEL);
 	sftl->stage = kvmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	sftl->move = kvmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
@@ -3697,9 +3698,9 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 			 */
 			if (key < sftl->geo->lpages && length <= sftl->geo->lpages - key)
 				matched += sftl_gc_mapped_run(sftl, key, first + position, length);
-			else if (key == SFTL_TOK_UECC || key == SFTL_TOK_BLANK)
+			else if (key == SFTL_TOK_UECC)
 				return gc_refuse_quarantine(victim->block, -EBADMSG);
-			else if (key != SFTL_PAD && key != SFTL_TRIM)
+			else if (key != SFTL_PAD && key != SFTL_TRIM && key != SFTL_TOK_BLANK)
 				return gc_refuse_record_kind(victim->block, -EOPNOTSUPP);
 			position += length;
 			previous_end = relative + length;
@@ -5299,11 +5300,16 @@ static bool sftl_gc_excluded(struct apple_sftl *sftl, u32 block)
 		if (!counted)
 			gc_refuse_lanes(block, -ERANGE);
 	} else if (test_bit(block, sftl->abandoned) || test_bit(block, sftl->head_unread) ||
-		   test_bit(block, sftl->torn) || sftl->wear[block] >= 0xfffe) {
+		   test_bit(block, sftl->torn)) {
 		if (!counted)
 			gc_refuse_quarantine(block, -EOPNOTSUPP);
-	} else if (test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
-		   role == 5 || role == SFTL_CONTEXT || role == 8 || role > SFTL_DIRTY_FREE ||
+	} else if (sftl->wear[block] >= 0xfffe) {
+		if (!counted)
+			gc_refuse_wear(block, -EOPNOTSUPP);
+	} else if (test_bit(block, sftl->vfl_reserved)) {
+		if (!counted)
+			gc_refuse_vfl(block, -EOPNOTSUPP);
+	} else if (test_bit(block, sftl->reserved) || role == 5 || role == SFTL_CONTEXT || role == 8 || role > SFTL_DIRTY_FREE ||
 		   (!test_bit(block, pool->runtime_data) &&
 		    pool->media_kind[block] != SFTL_MEDIA_DATA_FOOTER)) {
 		if (!counted)
@@ -5338,7 +5344,7 @@ static u32 sftl_gc_pick(struct apple_sftl *sftl, u32 room)
 		    sftl_gc_excluded(sftl, block))
 			continue;
 		if (round_up(valid, 4U) > room ||
-		    round_up(valid, 4U) + sftl->geo->footer_max >= capacity ||
+		    valid >= capacity ||
 		    (!valid && pool->lanes[block] && sftl_reuse_available(sftl, block)))
 			continue;
 		if (test_bit(block, pool->gc_unsupported)) {
@@ -5630,7 +5636,7 @@ park:
 	return ret;
 }
 #else
-static int sftl_prune_fallbacks(struct apple_sftl *sftl)
+static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked)
 {
 	return 0;
 }
@@ -5682,7 +5688,7 @@ static int sftl_write_page(struct apple_sftl *sftl, u32 logical_page,
 		return -EIO;
 	if (sftl->sequence > SFTL_SEQUENCE - 4)
 		return -EOVERFLOW;
-	ret = sftl_writer_prepare(sftl);
+	ret = sftl_writer_prepare(sftl, false);
 	if (ret)
 		return ret;
 	for (chunk = 0; chunk < 4; chunk++) {
@@ -6246,6 +6252,9 @@ static bool sftl_gc_map_matches(const struct apple_sftl *cold,
 	return true;
 }
 
+static int sftl_snapshot_raw(struct apple_sftl *sftl, size_t max_bytes,
+			     struct apple_sftl_snapshot **out);
+
 /* Independently select the same newer generation, recover the same live map
  * and compare its opaque records before and after retiring historical sites.
  * A full reopen here rebuilds the union of fallback references from media.
@@ -6290,7 +6299,7 @@ static int sftl_prune_reopen(struct apple_sftl *live, const struct apple_sftl_sn
  * generation exists. Never clear a fallback bit to manufacture free space.
  * A fresh load or ordinary checkpoint adoption supplies this one-shot list.
  */
-static int sftl_prune_fallbacks(struct apple_sftl *sftl)
+static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked)
 {
 	struct sftl_reclaim_pool *pool = sftl->pool;
 	struct apple_sftl_snapshot *snap = NULL;
@@ -6304,7 +6313,8 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 	memcpy(sites, pool->fallback_sites, nr * sizeof(*sites));
 	pool->nr_fallback_sites = 0;
 	if (!pool->maps_complete || sftl->failed || sftl->tolerated || sftl->failures ||
-	    sftl->append_block != U32_MAX || pool->gc_count || sftl->closed_user_seq)
+	    sftl->append_block != U32_MAX || pool->gc_count ||
+	    sftl->journal_sequence != sftl->sequence)
 		return 0;
 	for_each_set_bit(block, sftl->fallback_live, sftl_data_limit(sftl))
 		if (pool->media_kind[block] == SFTL_MEDIA_DATA_FOOTER) {
@@ -6321,7 +6331,9 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 		    test_bit(block, pool->saved_live))
 			return 0;
 	}
-	ret = sftl_snapshot_locked(sftl, SFTL_GC_MAP_BYTES, &snap);
+	if (!save_locked)
+		mutex_lock(&sftl_save_lock);
+	ret = sftl_snapshot_raw(sftl, SFTL_GC_MAP_BYTES, &snap);
 	if (ret)
 		goto out;
 	ret = sftl_prune_reopen(sftl, snap, deadline, &cold);
@@ -6345,7 +6357,7 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 		}
 	}
 	ret = sftl_prune_reopen(sftl, snap, deadline, &cold);
-	if (ret || !cold->checkpoint_start) {
+	if (ret || cold->checkpoint_start != (cold->context.items[0].stamp & SFTL_SEQUENCE)) {
 		ret = ret ?: -ESTALE;
 		goto fail_stop;
 	}
@@ -6363,6 +6375,8 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 fail_stop:
 	sftl->failed = true;
 out:
+	if (!save_locked)
+		mutex_unlock(&sftl_save_lock);
 	apple_sftl_free(cold);
 	apple_sftl_snapshot_free(snap);
 	return ret;
@@ -6405,7 +6419,7 @@ static int sftl_write_checkpoint_locked(struct apple_sftl *sftl,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	ret = sftl_writer_prepare(sftl);
+	ret = sftl_writer_prepare(sftl, true);
 	if (ret)
 		goto out;
 	final_site = sftl->pool ? sftl->pool->context_site : 0;
@@ -6837,7 +6851,7 @@ void apple_sftl_test_enable_writer(struct apple_sftl *sftl)
 EXPORT_SYMBOL_GPL(apple_sftl_test_enable_writer);
 #endif
 
-static int sftl_snapshot_locked(struct apple_sftl *sftl, size_t max_bytes,
+static int sftl_snapshot_raw(struct apple_sftl *sftl, size_t max_bytes,
 			struct apple_sftl_snapshot **out)
 {
 	struct apple_sftl_snapshot *snapshot;
@@ -6891,11 +6905,6 @@ static int sftl_snapshot_locked(struct apple_sftl *sftl, size_t max_bytes,
 		memcpy(record->data, sftl->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
 	}
 	snapshot->nr_opaque = sftl->context.count;
-	if (sftl->closed_user_seq) {
-		ret = apple_sftl_account_user_seq(snapshot, sftl->closed_user_seq);
-		if (ret)
-			goto failed;
-	}
 	*out = snapshot;
 	goto unlock;
 failed:
@@ -6903,6 +6912,22 @@ failed:
 unlock:
 	return ret;
 }
+
+static int sftl_snapshot_locked(struct apple_sftl *sftl, size_t max_bytes,
+				struct apple_sftl_snapshot **out)
+{
+	int ret = sftl_snapshot_raw(sftl, max_bytes, out);
+
+	if (!ret && sftl->closed_user_seq) {
+		ret = apple_sftl_account_user_seq(*out, sftl->closed_user_seq);
+		if (ret) {
+			apple_sftl_snapshot_free(*out);
+			*out = NULL;
+		}
+	}
+	return ret;
+}
+
 int apple_sftl_snapshot(struct apple_sftl *sftl, size_t max_bytes,
 			struct apple_sftl_snapshot **out)
 {
