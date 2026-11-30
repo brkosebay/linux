@@ -292,6 +292,8 @@ struct apple_sftl {
 	 * empties it; so does a program at that address.
 	 */
 	u8 *rcache;
+	/* DMA-mappable row buffers, grown on demand under lock. */
+	u8 *read_data[2 * APPLE_PPN_READ_MAX_PER_BUS];
 	u8 rcache_oob[APPLE_PPN_OOB_SIZE];
 	u32 rcache_addr;
 	struct apple_ppn_program stripe_prog[SFTL_STRIPE_MAX];
@@ -3027,12 +3029,16 @@ EXPORT_SYMBOL_GPL(apple_sftl_load);
 
 void apple_sftl_free(struct apple_sftl *sftl)
 {
+	unsigned int i;
+
 	if (!sftl)
 		return;
 	sftl_clear_runs(sftl);
 	kvfree(sftl->footer);
 	kvfree(sftl->stage);
 	kvfree(sftl->rcache);
+	for (i = 0; i < ARRAY_SIZE(sftl->read_data); i++)
+		kfree(sftl->read_data[i]);
 	kvfree(sftl->move);
 	kvfree(sftl->context.items);
 	kvfree(sftl->closed_user_seq);
@@ -3133,12 +3139,13 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_sftl_read);
 
-/* One logical destination. The physical key sorts by bus, then by packed
+/* Adjacent logical destinations in a single mapped row. The physical key sorts by bus, then by packed
  * row (CAU, block, page). N42 has one CE per bus and no host plane field.
  */
 struct sftl_read_ref {
 	u16 bus, cau, block, page;
-	unsigned int index, chunk;
+	unsigned int index;
+	u16 chunk, chunks;
 };
 
 static int sftl_cmp_read_ref(const void *a, const void *b)
@@ -3167,14 +3174,14 @@ struct sftl_read_range {
  * its data and OOB, including chunks far apart in the original request.
  */
 static int sftl_collect_rows(struct sftl_read_range *range, const struct sftl_read_ref *refs,
-			     struct apple_ppn_read *pages, struct sftl_read_slot *slots)
+			     struct apple_ppn_read *pages, struct sftl_read_slot *slots, u8 **buffers)
 {
 	unsigned int n = 0;
 
 	while (range->next < range->end && n < APPLE_PPN_READ_MAX_PER_BUS) {
 		const struct sftl_read_ref *r = &refs[range->next];
 		struct apple_ppn_read *p = &pages[n];
-		struct sftl_read_slot *slot = &slots[n++];
+		struct sftl_read_slot *slot = &slots[n];
 
 		slot->first = range->next++;
 		while (range->next < range->end && !sftl_cmp_read_ref(r, &refs[range->next]))
@@ -3185,11 +3192,12 @@ static int sftl_collect_rows(struct sftl_read_range *range, const struct sftl_re
 		p->block = r->block;
 		p->page = r->page;
 		p->oob = slot->oob;
-		if (!p->data) {
-			p->data = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_NOIO);
-			if (!p->data)
+		if (!buffers[n]) {
+			buffers[n] = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_NOIO);
+			if (!buffers[n])
 				return -ENOMEM;
 		}
+		p->data = buffers[n++];
 	}
 	return n;
 }
@@ -3213,14 +3221,19 @@ static int sftl_scatter_rows(struct apple_sftl *sftl, const struct sftl_read_ref
 					p->bus, p->cau, p->block, p->page, p->status);
 		for (k = slots[i].first; k < slots[i].end; k++) {
 			const struct sftl_read_ref *r = &refs[k];
-			const u8 *meta = p->oob + r->chunk * SFTL_META;
+			unsigned int c;
 
-			if ((meta[0] != 1 && meta[0] != 2) ||
-			    get_unaligned_le32(meta + 8) != logical[r->index])
-				return SFTL_BAD(sftl, -EBADMSG,
-						"read: logical page %u has meta %16ph",
-						logical[r->index], meta);
-			copy(priv, r->index, p->data + r->chunk * SFTL_CHUNK);
+			for (c = 0; c < r->chunks; c++) {
+				unsigned int chunk = r->chunk + c, index = r->index + c;
+				const u8 *meta = p->oob + chunk * SFTL_META;
+
+				if ((meta[0] != 1 && meta[0] != 2) ||
+				    get_unaligned_le32(meta + 8) != logical[index])
+					return SFTL_BAD(sftl, -EBADMSG,
+							"read: logical page %u has meta %16ph",
+							logical[index], meta);
+				copy(priv, index, p->data + chunk * SFTL_CHUNK);
+			}
 		}
 	}
 	return 0;
@@ -3233,6 +3246,7 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 	struct apple_ppn_read *pages = NULL;
 	struct sftl_read_slot *slots = NULL;
 	struct sftl_read_ref *refs;
+	struct sftl_run *run = NULL;
 	unsigned int i, used = 0, cap = 0;
 	int ret = 0;
 
@@ -3248,32 +3262,40 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 		ret = -EIO;
 		goto out;
 	}
-	for (i = 0; i < count; i++) {
-		struct sftl_run *run;
-		unsigned int b, cau, block, page, chunk;
+	for (i = 0; i < count; ) {
+		unsigned int b, cau, block, page, chunk, chunks = 1;
 
 		if (logical[i] >= sftl->geo->lpages) {
 			ret = -EINVAL;
 			goto out;
 		}
-		run = sftl_find(sftl, logical[i]);
+		if (!run || logical[i] < run->start || logical[i] >= run->end)
+			run = sftl_find(sftl, logical[i]);
 		if (!run) {
 			ret = -EBADMSG;
 			goto out;
 		}
 		if (run->provider == SFTL_UNMAPPED) {
-			copy(priv, i, NULL);
+			copy(priv, i++, NULL);
 			continue;
 		}
 		ret = sftl_translate(sftl, run->provider + logical[i] - run->start,
 				     &b, &cau, &block, &page, &chunk);
 		if (ret)
 			goto out;
+		/* A run maps linearly. Translate and sort the normal four
+		 * consecutive chunks once, preserving fragmented destinations.
+		 */
+		while (chunks < 4 - chunk && chunks < count - i &&
+		       logical[i + chunks] == logical[i] + chunks &&
+		       logical[i + chunks] < run->end && logical[i + chunks] < sftl->geo->lpages)
+			chunks++;
 		refs[used++] = (struct sftl_read_ref) {
 			.bus = b, .cau = cau, .block = block, .page = page,
-			.index = i, .chunk = chunk,
+			.index = i, .chunk = chunk, .chunks = chunks,
 		};
 		bus[b].end++;
+		i += chunks;
 	}
 	if (!used)
 		goto out;
@@ -3294,12 +3316,13 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 	while (bus[0].next < bus[0].end || bus[1].next < bus[1].end) {
 		int n0, n1;
 
-		n0 = sftl_collect_rows(&bus[0], refs, pages, slots);
+		n0 = sftl_collect_rows(&bus[0], refs, pages, slots, sftl->read_data);
 		if (n0 < 0) {
 			ret = n0;
 			break;
 		}
-		n1 = sftl_collect_rows(&bus[1], refs, pages + n0, slots + n0);
+		n1 = sftl_collect_rows(&bus[1], refs, pages + n0, slots + n0,
+				       sftl->read_data + n0);
 		if (n1 < 0) {
 			ret = n1;
 			break;
@@ -3313,9 +3336,6 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 	}
 out:
 	mutex_unlock(&sftl->lock);
-	if (pages)
-		for (i = 0; i < cap; i++)
-			kfree(pages[i].data);
 	kvfree(slots);
 	kvfree(pages);
 	kvfree(refs);
