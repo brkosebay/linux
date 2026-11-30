@@ -46,6 +46,7 @@ enum sftl_block_role {
 	SFTL_CLEAN_FREE = 1,
 	SFTL_CLOSED_DATA = 3,
 	SFTL_OPEN_DATA = 4,
+	SFTL_ABANDONED_DATA = 6,
 	SFTL_CONTEXT = 7,
 	SFTL_DIRTY_FREE = 9,
 };
@@ -3147,17 +3148,19 @@ static bool sftl_status_only(const struct apple_sftl *sftl)
 	return sftl->ppn->ops->status_only && sftl->ppn->ops->status_only(sftl->ppn->priv);
 }
 
-static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long deadline)
+static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, u16 lanes,
+			       unsigned long deadline)
 {
 	unsigned int lane;
 	bool blank;
 	int ret;
 
-	if (!block || block >= sftl_data_limit(sftl) || !sftl->lanes[block] ||
+	if (!block || block >= sftl_data_limit(sftl) || !lanes ||
+	    lanes != sftl->lanes[block] ||
 	    (sftl->native_context && test_bit(block, sftl->unknown_lane_flags)))
 		return -EPERM;
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
-		if (!(sftl->lanes[block] & BIT(lane)))
+		if (!(lanes & BIT(lane)))
 			continue;
 		if (time_after_eq(jiffies, deadline))
 			return -ETIMEDOUT;
@@ -3241,7 +3244,7 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 		if (ret)
 			break;
 		__set_bit(block, sftl->used);
-		ret = sftl_erase_verified(sftl, block, deadline);
+		ret = sftl_erase_verified(sftl, block, victim.lanes, deadline);
 		if (!ret && sftl->native_context)
 			ret = sftl->checkpoint_ops->account_retired(sftl->checkpoint_priv, block,
 					sftl->wear[block], sftl->wear[block] + 1, APPLE_SFTL_FINISH_RETIRED);
@@ -3518,6 +3521,12 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 			if (!block)
 				return -ENOSPC;
 			if (pool->context_claimed) {
+				if (!test_bit(block, sftl->used) ||
+				    !test_bit(block, sftl->linux_erased) ||
+				    sftl->roles[block] != SFTL_CONTEXT ||
+				    pool->lanes[block] != sftl->lanes[block] ||
+				    sftl_block_mapped(sftl, block))
+					return -ESTALE;
 				*claimed = block;
 				return 0;
 			}
@@ -3544,7 +3553,8 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 		}
 		break;
 	}
-	ret = sftl_erase_verified(sftl, block, deadline);
+	ret = sftl_erase_verified(sftl, block, pool ? pool->lanes[block] : sftl->lanes[block],
+				  deadline);
 	if (ret) {
 		/* A partial or unverified erase leaves reuse unproved. */
 		sftl->failed = true;
@@ -3553,8 +3563,20 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 	sftl->roles[block] = SFTL_CLEAN_FREE;
 	sftl->wear[block]++;
 	__set_bit(block, sftl->linux_erased);
-	if (pool && owner == SFTL_CLAIM_CONTEXT)
-		pool->context_claimed = true;
+	if (pool) {
+		sftl->block_flags[block] = 0;
+		__clear_bit(block, sftl->old_closed);
+		__clear_bit(block, sftl->candidates);
+		if (sftl->closed_user_seq)
+			memset(&sftl->closed_user_seq[block], 0, sizeof(*sftl->closed_user_seq));
+		if (owner == SFTL_CLAIM_CONTEXT) {
+			pool->context_claimed = true;
+			sftl->roles[block] = SFTL_CONTEXT;
+		} else {
+			sftl->roles[block] = SFTL_OPEN_DATA;
+		}
+		pr_info("apple-sftl: reclaimed block=%u wear=%u\n", block, sftl->wear[block]);
+	}
 	sftl->reused++;
 	*claimed = block;
 	return 0;
@@ -4015,7 +4037,7 @@ static int sftl_compact(struct apple_sftl *sftl, u32 landing, unsigned long dead
 				ret = -EBADMSG;
 				goto failed;
 			}
-			ret = sftl_erase_verified(sftl, retiring, deadline);
+			ret = sftl_erase_verified(sftl, retiring, sftl->lanes[retiring], deadline);
 			if (ret)
 				goto failed;
 			/* The persisted table precedes retirement. Reconcile only
@@ -4040,7 +4062,7 @@ static int sftl_compact(struct apple_sftl *sftl, u32 landing, unsigned long dead
 			ret = -EBADMSG;
 			goto failed;
 		}
-		ret = sftl_erase_verified(sftl, block, deadline);
+		ret = sftl_erase_verified(sftl, block, victim.lanes, deadline);
 		if (ret)
 			goto failed;
 		if (sftl->native_context) {
@@ -4256,6 +4278,10 @@ static int sftl_close_block(struct apple_sftl *sftl)
 	ret = sftl_remember_user_seq(sftl, sftl->append_block, sftl->footer, sftl->footer_runs);
 	if (ret)
 		return ret;
+	if (sftl->pool) {
+		sftl->roles[sftl->append_block] = SFTL_CLOSED_DATA;
+		sftl->block_flags[sftl->append_block] = meta[1];
+	}
 	sftl->append_block = U32_MAX;
 	return 0;
 }
@@ -4301,6 +4327,8 @@ static int sftl_give_up(struct apple_sftl *sftl, u32 address, const u8 *data,
 	dev_warn(sftl->ppn->dev, "program at %#x failed (%d): block %u given up\n",
 		 address, err, block);
 	__set_bit(block, sftl->abandoned);
+	if (sftl->pool)
+		sftl->roles[block] = SFTL_ABANDONED_DATA;
 	sftl->append_block = U32_MAX;
 	sftl->evacuate = true;
 	return SFTL_RETRY;
@@ -4773,6 +4801,26 @@ static int sftl_ckpt_reconcile(struct apple_sftl *sftl, struct apple_sftl_snapsh
 		u32 slots, tail;
 		bool fresh;
 
+		if (sftl->pool && test_bit(block, sftl->linux_erased)) {
+			u32 per = SFTL_CHUNK / sizeof(u32);
+			u8 *reads = snap->opaque[layout->read_count_start + block / per].data;
+			u32 seq_per = SFTL_CHUNK / sizeof(struct apple_sftl_user_seq);
+			u8 *seq = snap->opaque[layout->user_seq_start + block / seq_per].data;
+
+			e[0] = sftl->roles[block];
+			e[1] = sftl->block_flags[block];
+			put_unaligned_le16(sftl->wear[block], e + 6);
+			put_unaligned_le32(0, reads + (block % per) * sizeof(u32));
+			/* A closed block has a fresh summary from sftl_close_block. */
+			if (e[0] == SFTL_CLOSED_DATA)
+				rep->reconciled_closed++;
+			else
+				memset(seq + (block % seq_per) * sizeof(struct apple_sftl_user_seq),
+				       0, sizeof(struct apple_sftl_user_seq));
+			/* checkpoint_build derives all valid counts from the live map. */
+			continue;
+		}
+
 		/*
 		 * A block the old table saves as context that starts with a data
 		 * record is a former context site iOS refilled with data; its
@@ -4944,6 +4992,8 @@ int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 	if (ret)
 		goto failed;
 	if (!cold->native_context || cold->vfl_degraded || cold->context_degraded ||
+	    (sftl->pool && (!cold->pool ||
+			   memcmp(sftl->lanes, cold->lanes, sizeof(sftl->lanes)))) ||
 	    cold->checkpoint_sequence != image->sequence ||
 	    cold->sequence != image->sequence || cold->journal_sequence != image->sequence ||
 	    cold->context.items[0].address != new_ctx * stride ||
@@ -4954,6 +5004,8 @@ int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 	rep->new_ckpt_seq = cold->checkpoint_sequence;
 	rep->seq_after = cold->sequence;
 	sftl_adopt_checkpoint(sftl, cold);
+	if (sftl->pool)
+		bitmap_zero(sftl->linux_erased, SFTL_MAX_SUBBLOCKS);
 	__set_bit(new_ctx, sftl->used);
 	ret = 0;
 	goto out;
