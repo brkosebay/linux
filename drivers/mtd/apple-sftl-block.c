@@ -82,6 +82,11 @@ static void sftl_set_limits(struct queue_limits *limits)
 	unsigned int sectors = clamp(max_sectors, 128U, SFTL_MAX_SECTORS);
 
 	limits->max_hw_sectors = sectors;
+	/* Allow adjacent bios to merge up to both bus queues even with the
+	 * small readahead hint below. Otherwise blk_validate_limits()
+	 * applies the generic 1280 KiB request cap.
+	 */
+	limits->max_user_sectors = sectors;
 	/* 4 KiB segments: enough of them to fill a whole request. */
 	limits->max_segments = max_t(unsigned int, BLK_MAX_SEGMENTS,
 				     sectors / (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT));
