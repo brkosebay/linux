@@ -450,6 +450,19 @@
 			status = "disabled";
 		};
 
+		sep: sep@20da00000 {
+			compatible = "apple,t8010-sep";
+			reg = <0x2 0x0da00000 0 0x10000>,
+			      <0x2 0x00000480 0 0x18>,
+			      <0x2 0x102bc004 0 4>;
+			reg-names = "sep", "tz", "fuse-lock";
+			interrupts = <AIC_IRQ 115 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 114 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 117 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 116 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
 		bus@20c000000 {
 			compatible = "apple,t8010-usb-complex", "apple,s5l8960x-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
