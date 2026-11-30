@@ -3,32 +3,44 @@
  * Apple "Homer" solid-state Home button controller (iPhone 7 / 7 Plus)
  *
  * Homer is a small STM32 microcontroller behind UART7. It samples the
- * button's force sensor and decides press and release itself, against two
- * thresholds the host gives it. Its firmware and calibration live in its own
- * flash and are written by Apple's restore, never at boot. After reset it
+ * button's force sensor over I2C and decides press and release itself,
+ * against two thresholds it holds. Its firmware and calibration live in its
+ * own flash and are written by Apple's restore, never at boot. After reset it
  * sits in a loader that speaks the STM32 serial bootloader protocol and has
  * to be told to jump to the firmware.
  *
  * The firmware talks Apple's "HID transport over UART": framed packets with
  * get and set report requests from the host, and input reports from the
  * controller. Report 0x23 on interface 2 carries the force value of every
- * scan; this driver turns it into KEY_HOMEPAGE with the same hysteresis the
- * controller applies.
+ * button decision; this driver turns it into KEY_HOMEPAGE, with the same
+ * hysteresis the controller applies, and into ABS_PRESSURE on a second input
+ * device.
+ *
+ * The firmware starts with its sensor asleep and no sample clock. On iOS the
+ * haptics FPGA's side wakes it through a wake line (which needs the AOP);
+ * here the host starts sampling itself through interface 1: sensor on
+ * (report 0x15), samples per button decision (0x44), sample period (0x43).
  *
  * The click is not made here: the controller reports the button state to
  * the haptics FPGA on its own, and that path needs the AOP.
  */
 
 #include <linux/completion.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
-#include <linux/math.h>
 #include <linux/interrupt.h>
+#include <linux/kstrtox.h>
+#include <linux/ktime.h>
+#include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/seq_file.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -63,40 +75,64 @@
 #define HOMER_SYNC			0x0f
 #define HOMER_HDR_LEN			6
 #define HOMER_MAX_PAYLOAD		0x15e
+#define HOMER_MAX_DATA			60	/* largest report this driver moves */
 #define HOMER_XFER_HOST			0x80
 #define HOMER_TYPE_SET			1
 #define HOMER_TYPE_GET			2
 
+/*
+ * Interface 1 is diagnostics and sampling control. The firmware boots with
+ * the sensor's front end asleep (mode 0) and its sample timer stopped.
+ */
+#define HOMER_IFACE_CONTROL		1
+#define HOMER_REPORT_AFE_MODE		0x15	/* u8: 1 on, 2 off */
+#define HOMER_REPORT_SCAN_PERIOD	0x43	/* le16 us: 0 stops, else >= 125, needs mode 1 */
+#define HOMER_REPORT_SCAN_DIVIDER	0x44	/* le16, 0 or >= 4: a decision every (n - 1) samples */
+#define HOMER_AFE_ON			1
+#define HOMER_SCAN_PERIOD_MIN		125
+#define HOMER_SCAN_DIVIDER_MIN		4
+
 /* Interface 2 is the button */
 #define HOMER_IFACE_BUTTON		2
-#define HOMER_REPORT_FORCE		0x23	/* s8 force, u8 scan counter */
+#define HOMER_REPORT_FORCE		0x23	/* s8 force, u8 decision counter */
 #define HOMER_REPORT_RELEASE_THRESHOLD	0x24	/* s8 */
 #define HOMER_REPORT_PRESS_THRESHOLD	0x25	/* s8 */
 #define HOMER_REPORT_BUTTON_ENABLE	0x26	/* bool */
 #define HOMER_REPORT_FORCE_STREAM	0x27	/* bool */
 
-/*
- * Thresholds used when the controller holds none. iOS sets them from user
- * space; these are placeholders until the values are read on iOS.
- */
-static int press_threshold = 30;
-module_param(press_threshold, int, 0444);
-MODULE_PARM_DESC(press_threshold, "Force that presses the button when the controller has no threshold");
+/* Raw frame log in debugfs */
+#define HOMER_LOG_ENTRIES		1024
+#define HOMER_LOG_BYTES			48
 
-static int release_threshold = 15;
-module_param(release_threshold, int, 0444);
-MODULE_PARM_DESC(release_threshold, "Force that releases the button when the controller has no threshold");
+static unsigned int scan_period_us = 2000;
+module_param(scan_period_us, uint, 0444);
+MODULE_PARM_DESC(scan_period_us, "Sensor sample period in microseconds (>= 125; 0 leaves sampling to the wake line)");
+
+static unsigned int scan_divider = HOMER_SCAN_DIVIDER_MIN;
+module_param(scan_divider, uint, 0444);
+MODULE_PARM_DESC(scan_divider, "Controller report 0x44 (>= 4): one force value and button decision every (scan_divider - 1) samples");
+
+struct homer_log_entry {
+	u64 ns;
+	u16 len;
+	char dir;
+	u8 data[HOMER_LOG_BYTES];
+};
 
 struct apple_homer {
 	struct serdev_device *serdev;
 	struct input_dev *input;
+	struct input_dev *force_input;
 	struct gpio_desc *reset;
 	struct gpio_desc *bootstrap;
 	struct work_struct reboot_work;
+	struct dentry *debugfs;
 	int irq;
 
 	/* Serialises control transfers and controller restarts */
 	struct mutex lock;
+	u8 last_status;
+	char dbg_result[256];
 
 	/* Protects everything below, shared with the receive path */
 	spinlock_t rx_lock;
@@ -117,7 +153,7 @@ struct apple_homer {
 	bool waiting;
 	u8 xfer_id;
 	u8 xfer_iface;
-	u8 resp[16];
+	u8 resp[HOMER_MAX_DATA + 4];
 	unsigned int resp_len;
 	struct completion resp_done;
 
@@ -125,6 +161,21 @@ struct apple_homer {
 	s8 release;
 	s8 force;
 	bool pressed;
+
+	/* Receive statistics, for debugfs */
+	unsigned long rx_bytes;
+	unsigned long rx_junk;
+	unsigned long rx_frames;
+	unsigned long rx_hdr_errors;
+	unsigned long rx_csum_errors;
+	unsigned long rx_force_reports;
+	unsigned long rx_counter_gaps;
+	u8 last_counter;
+
+	/* Raw frame log; log_lock nests inside rx_lock */
+	spinlock_t log_lock;
+	struct homer_log_entry *log;
+	unsigned int log_head;
 };
 
 static u8 homer_sum(const u8 *buf, size_t len)
@@ -135,6 +186,39 @@ static u8 homer_sum(const u8 *buf, size_t len)
 		sum += *buf++;
 
 	return sum;
+}
+
+/*
+ * Record raw bytes, in two pieces so a frame's header and payload can go in
+ * one entry. Safe in any context; never prints.
+ */
+static void homer_log2(struct apple_homer *homer, char dir, const u8 *a,
+		       size_t alen, const u8 *b, size_t blen)
+{
+	struct homer_log_entry *e;
+	unsigned long flags;
+	size_t n;
+
+	if (!homer->log)
+		return;
+
+	spin_lock_irqsave(&homer->log_lock, flags);
+	e = &homer->log[homer->log_head++ % HOMER_LOG_ENTRIES];
+	e->ns = ktime_get_ns();
+	e->dir = dir;
+	e->len = min_t(size_t, alen + blen, U16_MAX);
+	n = min_t(size_t, alen, HOMER_LOG_BYTES);
+	if (n)
+		memcpy(e->data, a, n);
+	if (blen && n < HOMER_LOG_BYTES)
+		memcpy(e->data + n, b, min_t(size_t, blen, HOMER_LOG_BYTES - n));
+	spin_unlock_irqrestore(&homer->log_lock, flags);
+}
+
+static void homer_log(struct apple_homer *homer, char dir, const u8 *buf,
+		      size_t len)
+{
+	homer_log2(homer, dir, buf, len, NULL, 0);
 }
 
 static void homer_set_mode(struct apple_homer *homer, bool app_mode)
@@ -151,6 +235,8 @@ static void homer_set_mode(struct apple_homer *homer, bool app_mode)
 static int homer_write(struct apple_homer *homer, const u8 *buf, size_t len)
 {
 	ssize_t ret;
+
+	homer_log(homer, READ_ONCE(homer->app_mode) ? 'T' : 't', buf, len);
 
 	ret = serdev_device_write(homer->serdev, buf, len,
 				  msecs_to_jiffies(HOMER_TIMEOUT_MS));
@@ -282,11 +368,18 @@ static int homer_bl_go(struct apple_homer *homer, u32 address)
 
 /* HID transport */
 
-static void homer_report_force(struct apple_homer *homer, s8 force)
+/* Called with rx_lock held */
+static void homer_report_force(struct apple_homer *homer, s8 force, u8 counter)
 {
 	bool pressed = homer->pressed;
 
+	if (homer->rx_force_reports++ && counter != (u8)(homer->last_counter + 1))
+		homer->rx_counter_gaps++;
+	homer->last_counter = counter;
 	homer->force = force;
+
+	input_report_abs(homer->force_input, ABS_PRESSURE, force);
+	input_sync(homer->force_input);
 
 	if (!pressed && force > homer->press)
 		pressed = true;
@@ -327,14 +420,16 @@ static void homer_handle_frame(struct apple_homer *homer)
 
 	if (iface == HOMER_IFACE_BUTTON && payload[1] == 0 &&
 	    payload[2] == HOMER_REPORT_FORCE && len >= 5)
-		homer_report_force(homer, payload[3]);
+		homer_report_force(homer, payload[3], payload[4]);
 }
 
 /* Called with rx_lock held */
 static void homer_parse(struct apple_homer *homer, u8 byte)
 {
-	if (homer->pos == 0 && byte != HOMER_SYNC)
+	if (homer->pos == 0 && byte != HOMER_SYNC) {
+		homer->rx_junk++;
 		return;
+	}
 
 	if (homer->pos < HOMER_HDR_LEN) {
 		homer->hdr[homer->pos++] = byte;
@@ -343,8 +438,11 @@ static void homer_parse(struct apple_homer *homer, u8 byte)
 
 		homer->len = homer->hdr[3] << 8 | homer->hdr[4];
 		if (homer_sum(homer->hdr, HOMER_HDR_LEN) ||
-		    homer->len > HOMER_MAX_PAYLOAD)
+		    homer->len > HOMER_MAX_PAYLOAD) {
+			homer->rx_hdr_errors++;
+			homer_log(homer, 'H', homer->hdr, HOMER_HDR_LEN);
 			homer->pos = 0;
+		}
 		return;
 	}
 
@@ -353,8 +451,16 @@ static void homer_parse(struct apple_homer *homer, u8 byte)
 	if (homer->pos <= HOMER_HDR_LEN + homer->len)
 		return;
 
-	if (!homer_sum(homer->payload, homer->len + 1))
+	if (!homer_sum(homer->payload, homer->len + 1)) {
+		homer->rx_frames++;
+		homer_log2(homer, 'R', homer->hdr, HOMER_HDR_LEN,
+			   homer->payload, homer->len + 1);
 		homer_handle_frame(homer);
+	} else {
+		homer->rx_csum_errors++;
+		homer_log2(homer, 'C', homer->hdr, HOMER_HDR_LEN,
+			   homer->payload, homer->len + 1);
+	}
 	homer->pos = 0;
 }
 
@@ -363,22 +469,26 @@ static size_t homer_receive_buf(struct serdev_device *serdev, const u8 *data,
 {
 	struct apple_homer *homer = serdev_device_get_drvdata(serdev);
 	unsigned long flags;
+	bool app_mode;
 	size_t i;
 
 	spin_lock_irqsave(&homer->rx_lock, flags);
-	if (homer->app_mode) {
+	homer->rx_bytes += count;
+	app_mode = homer->app_mode;
+	if (app_mode) {
 		for (i = 0; i < count; i++)
 			homer_parse(homer, data[i]);
 	} else {
 		size_t room = sizeof(homer->bl_buf) - homer->bl_len;
 		size_t n = min(count, room);
 
+		homer_log(homer, 'r', data, count);
 		memcpy(homer->bl_buf + homer->bl_len, data, n);
 		homer->bl_len += n;
 	}
 	spin_unlock_irqrestore(&homer->rx_lock, flags);
 
-	if (!homer->app_mode)
+	if (!app_mode)
 		wake_up(&homer->bl_wait);
 
 	return count;
@@ -392,6 +502,7 @@ static const struct serdev_device_ops homer_serdev_ops = {
 /* A break wakes the controller's UART; Apple sends one before every packet */
 static void homer_wake(struct apple_homer *homer)
 {
+	homer_log(homer, 'W', NULL, 0);
 	serdev_device_break_ctl(homer->serdev, -1);
 	usleep_range(HOMER_BREAK_US, HOMER_BREAK_US + 100);
 	serdev_device_break_ctl(homer->serdev, 0);
@@ -399,23 +510,29 @@ static void homer_wake(struct apple_homer *homer)
 }
 
 /*
- * One get or set report. The reply's data, after the report number, is copied
- * to @data for a get. Called with the lock held.
+ * One get or set report. For a set, @len bytes of @data are sent. For a get,
+ * up to @len bytes of the reply's data, after the report number, are copied
+ * to @data; with @actual the reply may be shorter and its length is returned
+ * there, without it the reply must hold @len bytes. The controller's status
+ * byte is left in last_status; a nonzero status gives -EIO. Called with the
+ * lock held.
  */
 static int homer_xfer(struct apple_homer *homer, u8 iface, u8 type, u8 report,
-		      u8 *data, unsigned int len)
+		      u8 *data, unsigned int len, unsigned int *actual)
 {
 	unsigned int out_len = type == HOMER_TYPE_SET ? len : 0;
 	unsigned int payload_len = out_len + 3;
-	u8 frame[HOMER_HDR_LEN + 3 + 8 + 1];
+	u8 frame[HOMER_HDR_LEN + 3 + HOMER_MAX_DATA + 1];
+	unsigned int got = 0;
 	unsigned long flags;
 	unsigned int try;
-	int ret;
+	int ret = 0;
 
-	if (out_len > 8 || len > sizeof(homer->resp) - 3)
+	if (len > HOMER_MAX_DATA)
 		return -EINVAL;
 
 	homer->xfer_id = (homer->xfer_id + 1) | HOMER_XFER_HOST;
+	homer->last_status = 0xff;
 
 	frame[0] = HOMER_SYNC;
 	frame[1] = iface;
@@ -426,7 +543,8 @@ static int homer_xfer(struct apple_homer *homer, u8 iface, u8 type, u8 report,
 	frame[6] = type;
 	frame[7] = 0;
 	frame[8] = report;
-	memcpy(frame + 9, data, out_len);
+	if (out_len)
+		memcpy(frame + 9, data, out_len);
 	frame[HOMER_HDR_LEN + payload_len] =
 		-homer_sum(frame + HOMER_HDR_LEN, payload_len);
 
@@ -443,38 +561,107 @@ static int homer_xfer(struct apple_homer *homer, u8 iface, u8 type, u8 report,
 			break;
 
 		if (wait_for_completion_timeout(&homer->resp_done,
-				msecs_to_jiffies(HOMER_TIMEOUT_MS)))
+				msecs_to_jiffies(HOMER_TIMEOUT_MS))) {
+			ret = 0;
 			break;
+		}
 		ret = -ETIMEDOUT;
 	}
 
 	spin_lock_irqsave(&homer->rx_lock, flags);
 	homer->waiting = false;
 	if (!ret) {
-		if (homer->resp_len < 3 || homer->resp[2] != report)
+		if (homer->resp_len < 3 || homer->resp[2] != report) {
 			ret = -EPROTO;
-		else if (homer->resp[1])
-			ret = -EIO;
-		else if (type == HOMER_TYPE_GET && homer->resp_len < 3 + len)
+		} else {
+			homer->last_status = homer->resp[1];
+			got = homer->resp_len - 3;
+			if (homer->resp[1])
+				ret = -EIO;
+		}
+	}
+	if (!ret && type == HOMER_TYPE_GET) {
+		if (!actual && got < len)
 			ret = -EPROTO;
-		else if (type == HOMER_TYPE_GET)
-			memcpy(data, homer->resp + 3, len);
+		else
+			memcpy(data, homer->resp + 3, min(got, len));
 	}
 	spin_unlock_irqrestore(&homer->rx_lock, flags);
+
+	if (actual)
+		*actual = ret ? 0 : min(got, len);
 
 	return ret;
 }
 
-static int homer_get_u8(struct apple_homer *homer, u8 report, u8 *value)
+static int homer_get_u8(struct apple_homer *homer, u8 iface, u8 report,
+			u8 *value)
 {
-	return homer_xfer(homer, HOMER_IFACE_BUTTON, HOMER_TYPE_GET, report,
-			  value, 1);
+	return homer_xfer(homer, iface, HOMER_TYPE_GET, report, value, 1, NULL);
 }
 
-static int homer_set_u8(struct apple_homer *homer, u8 report, u8 value)
+static int homer_set_u8(struct apple_homer *homer, u8 iface, u8 report,
+			u8 value)
 {
-	return homer_xfer(homer, HOMER_IFACE_BUTTON, HOMER_TYPE_SET, report,
-			  &value, 1);
+	return homer_xfer(homer, iface, HOMER_TYPE_SET, report, &value, 1, NULL);
+}
+
+static int homer_set_u16(struct apple_homer *homer, u8 iface, u8 report,
+			 u16 value)
+{
+	u8 buf[2] = { value, value >> 8 };	/* little-endian */
+
+	return homer_xfer(homer, iface, HOMER_TYPE_SET, report, buf,
+			  sizeof(buf), NULL);
+}
+
+/*
+ * Start the controller's sampling from the host: sensor front end on, then
+ * samples per button decision, then the sample period, which the firmware
+ * refuses unless the front end is on. Called with the lock held.
+ */
+static int homer_start_scan(struct apple_homer *homer)
+{
+	struct device *dev = &homer->serdev->dev;
+	u8 report;
+	int ret;
+
+	if (!scan_period_us)
+		return 0;
+
+	if (scan_period_us < HOMER_SCAN_PERIOD_MIN || scan_period_us > U16_MAX ||
+	    scan_divider < HOMER_SCAN_DIVIDER_MIN || scan_divider > U16_MAX) {
+		dev_warn(dev, "scan period %u us or divider %u out of range\n",
+			 scan_period_us, scan_divider);
+		return -EINVAL;
+	}
+
+	/*
+	 * Status 3 on 0x15 means the sensor did not answer its power-on write
+	 * (the firmware still records mode 1); on 0x43 it means mode is not 1
+	 * or the period is too short.
+	 */
+	report = HOMER_REPORT_AFE_MODE;
+	ret = homer_set_u8(homer, HOMER_IFACE_CONTROL, report, HOMER_AFE_ON);
+	if (ret)
+		goto err;
+	report = HOMER_REPORT_SCAN_DIVIDER;
+	ret = homer_set_u16(homer, HOMER_IFACE_CONTROL, report, scan_divider);
+	if (ret)
+		goto err;
+	report = HOMER_REPORT_SCAN_PERIOD;
+	ret = homer_set_u16(homer, HOMER_IFACE_CONTROL, report, scan_period_us);
+	if (ret)
+		goto err;
+
+	dev_dbg(dev, "sampling every %u us, a decision every %u samples\n",
+		scan_period_us, scan_divider - 1);
+	return 0;
+
+err:
+	dev_warn(dev, "cannot start sampling: report %#04x: %d, controller status %u\n",
+		 report, ret, homer->last_status);
+	return ret;
 }
 
 static int homer_configure(struct apple_homer *homer)
@@ -482,34 +669,32 @@ static int homer_configure(struct apple_homer *homer)
 	u8 press, release;
 	int ret;
 
-	ret = homer_get_u8(homer, HOMER_REPORT_PRESS_THRESHOLD, &press);
+	/* The firmware starts with its own thresholds (press 72, release 57) */
+	ret = homer_get_u8(homer, HOMER_IFACE_BUTTON,
+			   HOMER_REPORT_PRESS_THRESHOLD, &press);
 	if (ret)
 		return ret;
-	ret = homer_get_u8(homer, HOMER_REPORT_RELEASE_THRESHOLD, &release);
+	ret = homer_get_u8(homer, HOMER_IFACE_BUTTON,
+			   HOMER_REPORT_RELEASE_THRESHOLD, &release);
 	if (ret)
 		return ret;
-
-	/* Fresh out of reset the controller has no thresholds */
-	if (!press && !release) {
-		press = clamp(press_threshold, 1, 127);
-		release = clamp(release_threshold, 0, press - 1);
-
-		ret = homer_set_u8(homer, HOMER_REPORT_RELEASE_THRESHOLD, release);
-		if (ret)
-			return ret;
-		ret = homer_set_u8(homer, HOMER_REPORT_PRESS_THRESHOLD, press);
-		if (ret)
-			return ret;
-	}
 
 	homer->press = press;
 	homer->release = release;
 
-	ret = homer_set_u8(homer, HOMER_REPORT_BUTTON_ENABLE, 1);
+	ret = homer_set_u8(homer, HOMER_IFACE_BUTTON,
+			   HOMER_REPORT_BUTTON_ENABLE, 1);
+	if (ret)
+		return ret;
+	ret = homer_set_u8(homer, HOMER_IFACE_BUTTON,
+			   HOMER_REPORT_FORCE_STREAM, 1);
 	if (ret)
 		return ret;
 
-	return homer_set_u8(homer, HOMER_REPORT_FORCE_STREAM, 1);
+	/* Without sampling the button stays silent, but the link is fine */
+	homer_start_scan(homer);
+
+	return 0;
 }
 
 /* Reset the controller and start its firmware. Called with the lock held. */
@@ -559,7 +744,8 @@ static int homer_boot_once(struct apple_homer *homer)
 
 	ret = homer_configure(homer);
 	if (ret)
-		return dev_err_probe(dev, ret, "firmware does not answer\n");
+		return dev_err_probe(dev, ret, "firmware does not answer (status %u)\n",
+				     homer->last_status);
 
 	return 0;
 }
@@ -586,12 +772,15 @@ static void homer_reboot_work(struct work_struct *work)
 {
 	struct apple_homer *homer =
 		container_of(work, struct apple_homer, reboot_work);
+	unsigned long flags;
 
+	spin_lock_irqsave(&homer->rx_lock, flags);
 	if (homer->pressed) {
 		homer->pressed = false;
 		input_report_key(homer->input, KEY_HOMEPAGE, 0);
 		input_sync(homer->input);
 	}
+	spin_unlock_irqrestore(&homer->rx_lock, flags);
 
 	/* Our own reset must not count as another one */
 	if (homer->irq > 0)
@@ -644,9 +833,11 @@ static ssize_t thresholds_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&homer->lock);
-	ret = homer_set_u8(homer, HOMER_REPORT_RELEASE_THRESHOLD, release);
+	ret = homer_set_u8(homer, HOMER_IFACE_BUTTON,
+			   HOMER_REPORT_RELEASE_THRESHOLD, release);
 	if (!ret)
-		ret = homer_set_u8(homer, HOMER_REPORT_PRESS_THRESHOLD, press);
+		ret = homer_set_u8(homer, HOMER_IFACE_BUTTON,
+				   HOMER_REPORT_PRESS_THRESHOLD, press);
 	if (!ret) {
 		homer->press = press;
 		homer->release = release;
@@ -663,6 +854,226 @@ static struct attribute *homer_attrs[] = {
 	NULL
 };
 ATTRIBUTE_GROUPS(homer);
+
+/* debugfs: raw frames, statistics and a raw get/set report tool */
+
+static int homer_frames_show(struct seq_file *s, void *unused)
+{
+	struct apple_homer *homer = s->private;
+	struct homer_log_entry e;
+	unsigned long flags;
+	unsigned int head, i, n;
+	u32 rem;
+	u64 sec;
+
+	spin_lock_irqsave(&homer->log_lock, flags);
+	head = homer->log_head;
+	spin_unlock_irqrestore(&homer->log_lock, flags);
+
+	n = min_t(unsigned int, head, HOMER_LOG_ENTRIES);
+	for (i = head - n; i != head; i++) {
+		spin_lock_irqsave(&homer->log_lock, flags);
+		e = homer->log[i % HOMER_LOG_ENTRIES];
+		spin_unlock_irqrestore(&homer->log_lock, flags);
+
+		sec = div_u64_rem(e.ns, NSEC_PER_SEC, &rem);
+		seq_printf(s, "%5llu.%06u %c %3u: %*ph\n", sec,
+			   rem / (u32)NSEC_PER_USEC, e.dir, e.len,
+			   (int)min_t(unsigned int, e.len, HOMER_LOG_BYTES),
+			   e.data);
+	}
+
+	return 0;
+}
+
+static int homer_frames_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, homer_frames_show, inode->i_private);
+}
+
+/* Any write empties the log */
+static ssize_t homer_frames_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct apple_homer *homer = s->private;
+	unsigned long flags;
+
+	spin_lock_irqsave(&homer->log_lock, flags);
+	homer->log_head = 0;
+	spin_unlock_irqrestore(&homer->log_lock, flags);
+
+	return count;
+}
+
+static const struct file_operations homer_frames_fops = {
+	.owner = THIS_MODULE,
+	.open = homer_frames_open,
+	.read = seq_read,
+	.write = homer_frames_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int homer_stats_show(struct seq_file *s, void *unused)
+{
+	struct apple_homer *homer = s->private;
+	unsigned long flags;
+
+	spin_lock_irqsave(&homer->rx_lock, flags);
+	seq_printf(s, "app_mode %d\nrx_bytes %lu\nrx_junk %lu\nrx_frames %lu\n"
+		   "rx_hdr_errors %lu\nrx_csum_errors %lu\nforce_reports %lu\n"
+		   "counter_gaps %lu\nlast_counter %u\nforce %d\npressed %d\n"
+		   "press %d\nrelease %d\n",
+		   homer->app_mode, homer->rx_bytes, homer->rx_junk,
+		   homer->rx_frames, homer->rx_hdr_errors,
+		   homer->rx_csum_errors, homer->rx_force_reports,
+		   homer->rx_counter_gaps, homer->last_counter, homer->force,
+		   homer->pressed, homer->press, homer->release);
+	spin_unlock_irqrestore(&homer->rx_lock, flags);
+	seq_printf(s, "scan_period_us %u\nscan_divider %u\n", scan_period_us,
+		   scan_divider);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(homer_stats);
+
+static int homer_report_show(struct seq_file *s, void *unused)
+{
+	struct apple_homer *homer = s->private;
+
+	mutex_lock(&homer->lock);
+	seq_puts(s, homer->dbg_result);
+	mutex_unlock(&homer->lock);
+
+	return 0;
+}
+
+static int homer_report_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, homer_report_show, inode->i_private);
+}
+
+static char *homer_next_token(char **cur)
+{
+	char *tok;
+
+	do {
+		tok = strsep(cur, " \t\n");
+	} while (tok && !*tok);
+
+	return tok;
+}
+
+/*
+ * "get <iface> <report> [<len>]" or "set <iface> <report> <byte>...", numbers
+ * in C notation (0x.. for hex). Reading the file gives the last result.
+ */
+static ssize_t homer_report_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct apple_homer *homer = s->private;
+	u8 data[HOMER_MAX_DATA];
+	unsigned int len = 0, got = 0;
+	char *buf, *cur, *tok;
+	u8 iface, report, type;
+	int ret;
+
+	if (count > 512)
+		return -EINVAL;
+
+	buf = memdup_user_nul(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	cur = buf;
+
+	ret = -EINVAL;
+	tok = homer_next_token(&cur);
+	if (!tok)
+		goto out;
+	if (!strcmp(tok, "get"))
+		type = HOMER_TYPE_GET;
+	else if (!strcmp(tok, "set"))
+		type = HOMER_TYPE_SET;
+	else
+		goto out;
+
+	tok = homer_next_token(&cur);
+	if (!tok || kstrtou8(tok, 0, &iface))
+		goto out;
+	tok = homer_next_token(&cur);
+	if (!tok || kstrtou8(tok, 0, &report))
+		goto out;
+
+	if (type == HOMER_TYPE_GET) {
+		len = HOMER_MAX_DATA;
+		tok = homer_next_token(&cur);
+		if (tok && (kstrtouint(tok, 0, &len) || !len ||
+			    len > HOMER_MAX_DATA))
+			goto out;
+	} else {
+		while ((tok = homer_next_token(&cur))) {
+			if (len == HOMER_MAX_DATA || kstrtou8(tok, 0, &data[len]))
+				goto out;
+			len++;
+		}
+	}
+
+	mutex_lock(&homer->lock);
+	ret = homer_xfer(homer, iface, type, report, data, len, &got);
+	if (ret == 0 || ret == -EIO)
+		scnprintf(homer->dbg_result, sizeof(homer->dbg_result),
+			  "%s iface %u report %#04x: status %u, %u bytes: %*ph\n",
+			  type == HOMER_TYPE_GET ? "get" : "set", iface, report,
+			  homer->last_status, got, (int)got, data);
+	else
+		scnprintf(homer->dbg_result, sizeof(homer->dbg_result),
+			  "%s iface %u report %#04x: error %d\n",
+			  type == HOMER_TYPE_GET ? "get" : "set", iface, report,
+			  ret);
+	mutex_unlock(&homer->lock);
+
+	/* A refusal by the controller is a result, not a write error */
+	if (ret == -EIO)
+		ret = 0;
+out:
+	kfree(buf);
+	return ret ?: count;
+}
+
+static const struct file_operations homer_report_fops = {
+	.owner = THIS_MODULE,
+	.open = homer_report_open,
+	.read = seq_read,
+	.write = homer_report_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void homer_debugfs_remove(void *data)
+{
+	struct apple_homer *homer = data;
+
+	debugfs_remove_recursive(homer->debugfs);
+}
+
+static int homer_debugfs_init(struct apple_homer *homer)
+{
+	struct device *dev = &homer->serdev->dev;
+	char name[64];
+
+	snprintf(name, sizeof(name), "apple-homer-%s", dev_name(dev));
+	homer->debugfs = debugfs_create_dir(name, NULL);
+	debugfs_create_file("frames", 0600, homer->debugfs, homer,
+			    &homer_frames_fops);
+	debugfs_create_file("stats", 0400, homer->debugfs, homer,
+			    &homer_stats_fops);
+	debugfs_create_file("report", 0600, homer->debugfs, homer,
+			    &homer_report_fops);
+
+	return devm_add_action_or_reset(dev, homer_debugfs_remove, homer);
+}
 
 static void homer_power_off(void *data)
 {
@@ -685,10 +1096,15 @@ static int homer_probe(struct serdev_device *serdev)
 	homer->serdev = serdev;
 	mutex_init(&homer->lock);
 	spin_lock_init(&homer->rx_lock);
+	spin_lock_init(&homer->log_lock);
 	init_waitqueue_head(&homer->bl_wait);
 	init_completion(&homer->resp_done);
 	INIT_WORK(&homer->reboot_work, homer_reboot_work);
 	serdev_device_set_drvdata(serdev, homer);
+
+	/* Only a debugging aid: the driver works without it */
+	homer->log = devm_kcalloc(dev, HOMER_LOG_ENTRIES, sizeof(*homer->log),
+				  GFP_KERNEL);
 
 	homer->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(homer->reset))
@@ -714,6 +1130,20 @@ static int homer_probe(struct serdev_device *serdev)
 	homer->input->id.bustype = BUS_RS232;
 	input_set_capability(homer->input, EV_KEY, KEY_HOMEPAGE);
 
+	/*
+	 * The force of every button decision, in the controller's calibrated
+	 * units (the thresholds are in the same units). A separate device, so
+	 * that the key device stays a plain keyboard for user space.
+	 */
+	homer->force_input = devm_input_allocate_device(dev);
+	if (!homer->force_input)
+		return -ENOMEM;
+
+	homer->force_input->name = "Apple Home Button Force";
+	homer->force_input->phys = "apple-homer/input1";
+	homer->force_input->id.bustype = BUS_RS232;
+	input_set_abs_params(homer->force_input, ABS_PRESSURE, -128, 127, 0, 0);
+
 	serdev_device_set_client_ops(serdev, &homer_serdev_ops);
 	ret = devm_serdev_device_open(dev, serdev);
 	if (ret)
@@ -725,6 +1155,13 @@ static int homer_probe(struct serdev_device *serdev)
 		return ret;
 
 	ret = input_register_device(homer->input);
+	if (ret)
+		return ret;
+	ret = input_register_device(homer->force_input);
+	if (ret)
+		return ret;
+
+	ret = homer_debugfs_init(homer);
 	if (ret)
 		return ret;
 
