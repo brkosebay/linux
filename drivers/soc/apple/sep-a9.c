@@ -49,6 +49,8 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/capability.h>
+#include <linux/poll.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
@@ -3915,98 +3917,265 @@ static const struct file_operations sep_dbg_fifo_fops = {
 };
 
 
-/*
- * /dev/sep-bio: the ABI the Aurora Silicon libfprint driver speaks
- * (include/uapi/linux/apple-sep.h, interface version 4). Keeping the same
- * interface means their libfprint `aurora` driver, fprintd and Omarchy's
- * fingerprint UI work unchanged later. Until the SBIO state machine and the
- * real EnrollMode/MatchMode payloads exist, this interface never sends a
- * message: every SEP command goes through debugfs.
- */
+/* One misc node, one caller, and an optional SPI engine with its own lifetime. */
+static DEFINE_MUTEX(sep_bio_lock);
+static DECLARE_WAIT_QUEUE_HEAD(sep_bio_wait);
+static const struct apple_sep_a9_bio_ops *bio_ops;
+static void *bio_priv;
+static bool bio_opened, bio_detached, bio_online;
+
+/* Workers can emit an event while release holds sep_bio_lock to drain them. */
+static DEFINE_MUTEX(sep_bio_event_lock);
+static struct device *bio_event_dev;
+
+static void sep_bio_event(char *variable)
+{
+	char *env[] = { variable, NULL };
+
+	mutex_lock(&sep_bio_event_lock);
+	if (bio_event_dev)
+		kobject_uevent_env(&bio_event_dev->kobj, KOBJ_CHANGE, env);
+	mutex_unlock(&sep_bio_event_lock);
+}
+
+void apple_sep_a9_bio_dirty(void)
+{
+	sep_bio_event("SEP_BIO_CATACOMB_DIRTY=1");
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_bio_dirty);
+
+void apple_sep_a9_bio_sensor_ready(void)
+{
+	sep_bio_event("SEP_BIO_SENSOR=1");
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_bio_sensor_ready);
+
+int apple_sep_a9_bio_register(const struct apple_sep_a9_bio_ops *ops, void *priv,
+			      wait_queue_head_t **wq)
+{
+	int ret = 0;
+
+	mutex_lock(&sep_bio_lock);
+	if (bio_ops) {
+		ret = -EBUSY;
+	} else {
+		*wq = &sep_bio_wait;
+		bio_ops = ops;
+		bio_priv = priv;
+	}
+	mutex_unlock(&sep_bio_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_bio_register);
+
+void apple_sep_a9_bio_unregister(void *priv)
+{
+	mutex_lock(&sep_bio_lock);
+	if (bio_priv == priv) {
+		bio_ops->cancel(priv, true);
+		bio_ops = NULL;
+		bio_priv = NULL;
+		bio_detached = bio_opened;
+		wake_up_interruptible(&sep_bio_wait);
+	}
+	mutex_unlock(&sep_bio_lock);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_bio_unregister);
+
 static int sep_bio_open(struct inode *inode, struct file *file)
 {
-	file->private_data = sep_a9_instance;
+	int ret = 0;
+
+	mutex_lock(&sep_bio_lock);
+	if (!bio_online)
+		ret = -ENODEV;
+	else if (bio_opened)
+		ret = -EBUSY;
+	else {
+		bio_opened = true;
+		bio_detached = false;
+	}
+	mutex_unlock(&sep_bio_lock);
+	return ret;
+}
+
+static int sep_bio_release(struct inode *inode, struct file *file)
+{
+	mutex_lock(&sep_bio_lock);
+	if (bio_ops && !bio_detached)
+		bio_ops->cancel(bio_priv, true);
+	bio_opened = false;
+	wake_up_interruptible(&sep_bio_wait);
+	mutex_unlock(&sep_bio_lock);
 	return 0;
 }
 
-static long sep_bio_ioctl(struct file *file, unsigned int cmd,
-			  unsigned long arg)
+static __poll_t sep_bio_poll(struct file *file, poll_table *wait)
 {
-	struct sep_a9 *sep = file->private_data;
-	struct sep_bio_info info = {
-		.version = SEP_BIO_IFACE_VERSION,
-		.sensor_present = 0,
-		.enrolled = 0,
-		.capacity = 0,
-		.enroll_stages = 0,
-	};
-	struct sep_bio_list *list;
+	__poll_t mask = 0;
 
-	if (!sep)
-		return -ENODEV;
+	poll_wait(file, &sep_bio_wait, wait);
+	mutex_lock(&sep_bio_lock);
+	if (bio_detached || !bio_online)
+		mask = EPOLLERR | EPOLLHUP;
+	else if (bio_ops && bio_ops->ready(bio_priv))
+		mask = EPOLLIN | EPOLLRDNORM;
+	mutex_unlock(&sep_bio_lock);
+	return mask;
+}
+
+static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
+{
+	void __user *user = u64_to_user_ptr(req->data);
+	bool load = cmd == SEP_BIO_A9_CATACOMB_LOAD;
+	void *buf;
+	int ret;
+
+	if (load && (req->kind || req->length < 0x40 ||
+		     req->length > SEP_BIO_A9_BLOB_MAX))
+		return -EINVAL;
+	if (!load && req->kind > SEP_BIO_A9_GLOBAL)
+		return -EINVAL;
+	buf = kvmalloc(load ? req->length : SEP_BIO_A9_BLOB_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	if (load && copy_from_user(buf, user, req->length))
+		ret = -EFAULT;
+	else {
+		ret = bio_ops->blob(bio_priv, cmd, req->kind, buf, &req->length);
+		if (!ret && !load && copy_to_user(user, buf, req->length))
+			ret = -EFAULT;
+	}
+	kvfree_sensitive(buf, load ? req->length : SEP_BIO_A9_BLOB_MAX);
+	return ret;
+}
+
+static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
+{
+	struct sep_bio_enrol_start *enrol = buf;
+	struct sep_bio_verify_start *verify = buf;
+	struct sep_bio_info *info = buf;
+	struct sep_bio_verify_poll *match = buf;
+	u32 len = 0;
 
 	switch (cmd) {
 	case SEP_BIO_GET_INFO:
-		/*
-		 * sensor_present stays 0 until SBIO has acknowledged 0x73: the
-		 * sensor only exists once sepOS has brought it up, and libfprint
-		 * correctly declines to expose a reader without one.
-		 */
-		info.sensor_present = sep->sbio_ready;
-		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
-			return -EFAULT;
+		info->version = SEP_BIO_IFACE_VERSION;
+		if (bio_ops)
+			bio_ops->info(bio_priv, info);
 		return 0;
 	case SEP_BIO_LIST:
-		/* too large for the stack, and empty until SBIO is implemented */
-		list = kzalloc(sizeof(*list), GFP_KERNEL);
-		if (!list)
-			return -ENOMEM;
-		if (copy_to_user((void __user *)arg, list, sizeof(*list))) {
-			kfree(list);
-			return -EFAULT;
-		}
-		kfree(list);
+		if (bio_ops)
+			bio_ops->list(bio_priv, buf);
 		return 0;
-	case SEP_BIO_ENROL_POLL: {
-		struct sep_bio_enrol_poll poll = {
-			.state = SEP_BIO_STATE_IDLE,
-		};
-
-		if (copy_to_user((void __user *)arg, &poll, sizeof(poll)))
-			return -EFAULT;
+	case SEP_BIO_ENROL_POLL:
+	case SEP_BIO_VERIFY_POLL:
+		if (bio_ops)
+			return bio_ops->snapshot(bio_priv, cmd, buf, generation);
+		if (cmd == SEP_BIO_VERIFY_POLL)
+			match->result = SEP_BIO_NOT_COMPARED;
 		return 0;
-	}
-	case SEP_BIO_VERIFY_POLL: {
-		struct sep_bio_verify_poll poll = {
-			.state = SEP_BIO_STATE_IDLE,
-			.result = SEP_BIO_NOT_COMPARED,
-		};
-
-		if (copy_to_user((void __user *)arg, &poll, sizeof(poll)))
-			return -EFAULT;
-		return 0;
-	}
-	case SEP_BIO_ENROL_START:
-	case SEP_BIO_VERIFY_START:
-		/*
-		 * EnrollMode (0x03) and MatchMode (0x25) need the real 68-byte
-		 * payloads built by biometrickitd, plus sensor frames; zeroed
-		 * payloads prove nothing (docs/sep/linux-bringup-next.md §4).
-		 */
 	case SEP_BIO_CANCEL:
+		if (bio_ops)
+			bio_ops->cancel(bio_priv, false);
+		return 0;
+	}
+
+	if (!bio_ops)
+		return -ENOSYS;
+
+	switch (cmd) {
+	case SEP_BIO_ENROL_START:
+		if (enrol->flags || enrol->reserved)
+			return -EINVAL;
+		return bio_ops->enrol(bio_priv, enrol);
+	case SEP_BIO_VERIFY_START:
+		if (verify->flags || verify->reserved)
+			return -EINVAL;
+		return bio_ops->verify(bio_priv, verify);
 	case SEP_BIO_DELETE:
 	case SEP_BIO_DELETE_ALL:
+		return bio_ops->delete(bio_priv, cmd == SEP_BIO_DELETE ? buf : NULL);
 	case SEP_BIO_ATTEST:
-		return -ENOSYS;
+		return -EOPNOTSUPP;
+	case SEP_BIO_A9_CATACOMB_CONFIRM:
+		if (*(u32 *)buf > SEP_BIO_A9_GLOBAL)
+			return -EINVAL;
+		return bio_ops->blob(bio_priv, cmd, *(u32 *)buf, NULL, &len);
+	case SEP_BIO_A9_CATACOMB_PREPARE:
+	case SEP_BIO_A9_CATACOMB_LOAD:
+		return sep_bio_blob(cmd, buf);
+	case SEP_BIO_A9_IDENTITIES_GET:
+	case SEP_BIO_A9_IDENTITIES_SET:
+		return bio_ops->identities(bio_priv, buf, cmd == SEP_BIO_A9_IDENTITIES_SET);
 	default:
 		return -ENOTTY;
 	}
 }
 
+static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	void __user *user = (void __user *)arg;
+	size_t len = _IOC_SIZE(cmd);
+	u64 generation = 0;
+	void *buf = NULL;
+	int ret;
+
+	switch (cmd) {
+	case SEP_BIO_ENROL_START:
+	case SEP_BIO_DELETE:
+	case SEP_BIO_DELETE_ALL:
+	case SEP_BIO_A9_CATACOMB_PREPARE:
+	case SEP_BIO_A9_CATACOMB_CONFIRM:
+	case SEP_BIO_A9_CATACOMB_LOAD:
+	case SEP_BIO_A9_IDENTITIES_GET:
+	case SEP_BIO_A9_IDENTITIES_SET:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		break;
+	case SEP_BIO_GET_INFO:
+	case SEP_BIO_LIST:
+	case SEP_BIO_ENROL_POLL:
+	case SEP_BIO_VERIFY_START:
+	case SEP_BIO_VERIFY_POLL:
+	case SEP_BIO_CANCEL:
+	case SEP_BIO_ATTEST:
+		break;
+	default:
+		return -ENOTTY;
+	}
+	if (len) {
+		buf = kzalloc(len, GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+		if ((_IOC_DIR(cmd) & _IOC_WRITE) && copy_from_user(buf, user, len)) {
+			kfree_sensitive(buf);
+			return -EFAULT;
+		}
+	}
+	mutex_lock(&sep_bio_lock);
+	if (bio_detached || !bio_online)
+		ret = -ENODEV;
+	else
+		ret = sep_bio_dispatch(cmd, buf, &generation);
+	if (!ret && (_IOC_DIR(cmd) & _IOC_READ)) {
+		if (copy_to_user(user, buf, len))
+			ret = -EFAULT;
+		else if (bio_ops && (cmd == SEP_BIO_ENROL_POLL || cmd == SEP_BIO_VERIFY_POLL))
+			bio_ops->ack(bio_priv, generation);
+	}
+	mutex_unlock(&sep_bio_lock);
+	kfree_sensitive(buf);
+	return ret;
+}
+
 static const struct file_operations sep_bio_fops = {
 	.owner = THIS_MODULE,
 	.open = sep_bio_open,
+	.release = sep_bio_release,
+	.poll = sep_bio_poll,
 	.unlocked_ioctl = sep_bio_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 	.llseek = noop_llseek,
 };
 
@@ -4904,8 +5073,16 @@ static int sep_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, sep);
 	sep_a9_instance = sep;
 
-	if (misc_register(&sep_bio_dev))
+	if (misc_register(&sep_bio_dev)) {
 		dev_warn(&pdev->dev, "could not register /dev/sep-bio\n");
+	} else {
+		mutex_lock(&sep_bio_event_lock);
+		bio_event_dev = sep_bio_dev.this_device;
+		mutex_unlock(&sep_bio_event_lock);
+		mutex_lock(&sep_bio_lock);
+		bio_online = true;
+		mutex_unlock(&sep_bio_lock);
+	}
 
 	sep_debugfs_init(sep);
 
@@ -4921,6 +5098,20 @@ static int sep_probe(struct platform_device *pdev)
 static void sep_remove(struct platform_device *pdev)
 {
 	struct sep_a9 *sep = platform_get_drvdata(pdev);
+
+	mutex_lock(&sep_bio_lock);
+	bio_online = false;
+	bio_detached = bio_opened;
+	if (bio_ops)
+		bio_ops->cancel(bio_priv, true);
+	wake_up_interruptible(&sep_bio_wait);
+	mutex_unlock(&sep_bio_lock);
+	mutex_lock(&sep_bio_event_lock);
+	if (bio_event_dev) {
+		bio_event_dev = NULL;
+		misc_deregister(&sep_bio_dev);
+	}
+	mutex_unlock(&sep_bio_event_lock);
 
 	sep->running = false;
 	cancel_delayed_work_sync(&sep->poll);
@@ -4941,7 +5132,6 @@ static void sep_remove(struct platform_device *pdev)
 	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
 	memzero_explicit(sep->xart_record[0], SEP_XART_MAX_PAYLOAD);
 	memzero_explicit(sep->xart_record[1], SEP_XART_MAX_PAYLOAD);
-	misc_deregister(&sep_bio_dev);
 	sep_a9_instance = NULL;
 	writel(SEP_MBOX_INT_ENABLE, sep->mbox + SEP_MBOX_DIS_INT);
 	debugfs_remove_recursive(sep->dbg);

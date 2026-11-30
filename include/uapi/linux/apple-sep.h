@@ -130,4 +130,28 @@ struct sep_bio_attest {
 #define SEP_BIO_DELETE_ALL   _IO(SEP_BIO_IOC_MAGIC, 0x09)
 #define SEP_BIO_ATTEST       _IOWR(SEP_BIO_IOC_MAGIC, 0x0a, struct sep_bio_attest)
 
+/* A9 extension. The fixed-width pointer keeps a 64 KiB blob out of _IOC_SIZE. */
+#define SEP_BIO_A9_BLOB_MAX    65536U
+#define SEP_BIO_A9_USER        0U
+#define SEP_BIO_A9_GLOBAL      1U
+#define SEP_BIO_A9_CAPACITY    3U
+
+struct sep_bio_a9_blob {
+	__u32 kind;		/* PREPARE selector, zero for LOAD */
+	__u32 length;		/* output on PREPARE, input on LOAD */
+	__aligned_u64 data;	/* userspace buffer, BLOB_MAX bytes for PREPARE */
+};
+
+struct sep_bio_a9_identities {
+	__u32 count;
+	__u32 reserved;
+	struct sep_bio_identity id[SEP_BIO_A9_CAPACITY];
+};
+
+#define SEP_BIO_A9_CATACOMB_PREPARE _IOWR(SEP_BIO_IOC_MAGIC, 0x40, struct sep_bio_a9_blob)
+#define SEP_BIO_A9_CATACOMB_CONFIRM _IOW(SEP_BIO_IOC_MAGIC, 0x41, __u32)
+#define SEP_BIO_A9_CATACOMB_LOAD    _IOW(SEP_BIO_IOC_MAGIC, 0x42, struct sep_bio_a9_blob)
+#define SEP_BIO_A9_IDENTITIES_GET   _IOR(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
+#define SEP_BIO_A9_IDENTITIES_SET   _IOW(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
+
 #endif /* _UAPI_LINUX_APPLE_SEP_H */
