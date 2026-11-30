@@ -17,8 +17,13 @@
 #include <linux/regulator/of_regulator.h>
 #include <linux/slab.h>
 
-#define D2365_MESA_3V0_ENABLE_REG	0x0312
-#define D2365_MESA_1V8_ENABLE_REG	0x0319
+struct mesa_supply_regs {
+	const char *pmic;
+	u16 v3, v1v8;
+};
+
+static const struct mesa_supply_regs d2365_regs = { "d2365", 0x0312, 0x0319 };
+static const struct mesa_supply_regs d2333_regs = { "d2333", 0x0315, 0x0317 };
 
 struct d2365_mesa_regulator {
 	struct regulator_desc desc;
@@ -32,6 +37,7 @@ static const struct regulator_ops d2365_mesa_ops = {
 
 static int d2365_mesa_probe(struct platform_device *pdev)
 {
+	const struct mesa_supply_regs *regs = device_get_match_data(&pdev->dev);
 	struct d2365_mesa_regulator *mesa;
 	struct regulator_config config = { };
 	struct regulator_dev *rdev;
@@ -43,10 +49,9 @@ static int d2365_mesa_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (address != D2365_MESA_3V0_ENABLE_REG &&
-	    address != D2365_MESA_1V8_ENABLE_REG)
+	if (!regs || (address != regs->v3 && address != regs->v1v8))
 		return dev_err_probe(&pdev->dev, -EINVAL,
-				     "refusing non-Mesa D2365 register %#x\n",
+				     "refusing non-Mesa regulator register %#x\n",
 				     address);
 
 	mesa = devm_kzalloc(&pdev->dev, sizeof(*mesa), GFP_KERNEL);
@@ -54,7 +59,7 @@ static int d2365_mesa_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mesa->desc.name = devm_kasprintf(&pdev->dev, GFP_KERNEL,
-					 "d2365-mesa-%03x", address);
+					 "%s-mesa-%03x", regs->pmic, address);
 	if (!mesa->desc.name)
 		return -ENOMEM;
 	mesa->desc.id = address;
@@ -80,13 +85,14 @@ static int d2365_mesa_probe(struct platform_device *pdev)
 				     "register %#x\n", address);
 
 	dev_info(&pdev->dev,
-		 "enable-only Mesa supply at D2365 register %#x bit 0\n",
+		 "enable-only Mesa supply at register %#x bit 0\n",
 		 address);
 	return 0;
 }
 
 static const struct of_device_id d2365_mesa_match[] = {
-	{ .compatible = "apple,d2365-mesa-ldo" },
+	{ .compatible = "apple,d2365-mesa-ldo", .data = &d2365_regs },
+	{ .compatible = "apple,d2333-mesa-ldo", .data = &d2333_regs },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, d2365_mesa_match);
