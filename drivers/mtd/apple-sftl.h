@@ -71,6 +71,9 @@ void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
+#define APPLE_SFTL_WRITE_MAX 16	/* logical pages, four NAND pages */
+int apple_sftl_write_multi(struct apple_sftl *sftl, u32 logical_page,
+			   const u8 *data, unsigned int count);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_set_write_fence(struct apple_sftl *sftl, u32 start, u32 end);
 int apple_sftl_set_write_fences(struct apple_sftl *sftl, const u32 (*ranges)[2], u32 nr);

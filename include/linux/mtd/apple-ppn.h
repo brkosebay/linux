@@ -10,6 +10,13 @@ struct apple_ppn_access;
 #define APPLE_PPN_PAGE_SIZE 16384
 #define APPLE_PPN_OOB_SIZE 64
 
+/* One page of a program_pages call. ret is set by the provider. */
+struct apple_ppn_program {
+	unsigned int bus, cau, block, page;
+	const u8 *data, *oob;
+	int ret;
+};
+
 /* All buffers have canonical data/OOB layout, including context reads. */
 struct apple_ppn_ops {
 	/* Success means the complete page and metadata passed exact readback,
@@ -35,6 +42,14 @@ struct apple_ppn_ops {
 	 * check after an erase. NULL: false.
 	 */
 	bool (*status_only)(void *priv);
+	/* Optional. @n pages, each programmed as program_page would, with
+	 * the same meaning of success. Pages on one bus go in array order;
+	 * the buses may run at the same time. Every page's ret is set; after a
+	 * failure on a bus its later pages are not attempted (-ECANCELED).
+	 * Returns 0, or the error of the first failed page in array order.
+	 */
+	int (*program_pages)(void *priv, struct apple_ppn_program *pages,
+			     unsigned int n);
 };
 
 struct apple_ppn {

@@ -197,11 +197,12 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 	if (sftl->n42_install && (first == 0 || (first <= 4095 && first + count > 4095)))
 		return count == 1 ? sftl_n42_header_write(sftl, first) : -EPERM;
 #endif
-	return apple_sftl_write(sftl->ftl, first, sftl->buffer, count);
+	return apple_sftl_write_multi(sftl->ftl, first, sftl->buffer, count);
 }
 
-/* Preserve untouched sectors at both ends and collect up to four 4 KiB
- * pages per physical program. Request segments can split a logical page.
+/* Preserve untouched sectors at both ends and collect up to sixteen 4 KiB
+ * pages (four physical programs, a stripe with apple_sftl.program_batch)
+ * per call. Request segments can split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 {
@@ -229,7 +230,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 			void *mapped;
 
 			if (logical != cached) {
-				if (count == 4) {
+				if (count == APPLE_SFTL_WRITE_MAX) {
 					ret = sftl_write_pages(sftl, first, count);
 					if (ret)
 						return ret;
@@ -607,7 +608,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	if (!sftl)
 		return -ENOMEM;
 	mutex_init(&sftl->io_lock);
-	sftl->buffer = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	/* APPLE_SFTL_WRITE_MAX logical pages: four NAND pages for a stripe. */
+	sftl->buffer = kmalloc(APPLE_SFTL_WRITE_MAX * SFTL_LOGICAL_BYTES, GFP_KERNEL);
 	if (!sftl->buffer) {
 		ret = -ENOMEM;
 		goto free_state;

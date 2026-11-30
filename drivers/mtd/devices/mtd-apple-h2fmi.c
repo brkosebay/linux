@@ -55,6 +55,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
@@ -322,6 +323,7 @@ struct h2fmi_die {
 
 struct h2fmi {
 	struct device *dev;
+	struct workqueue_struct *wq;	/* bus 1's half of program_pages */
 	/* Panic a while after the controller stopped, where nothing can reset it. */
 	struct delayed_work stop_panic;
 	struct h2fmi_bus bus[H2FMI_BUSES];
@@ -1787,6 +1789,110 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	return ret;
 }
 
+/* The pages of @pages on @bus, in order; after a failure the rest are cancelled. */
+static int h2fmi_program_bus(struct h2fmi *fmi, struct apple_ppn_program *pages,
+			     unsigned int n, unsigned int bus)
+{
+	bool stop = false;
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_program *p = &pages[i];
+
+		if (p->bus != bus)
+			continue;
+		if (stop) {
+			p->ret = -ECANCELED;
+			continue;
+		}
+		p->ret = h2fmi_program_page(fmi, &fmi->bus[bus], p->cau, p->block,
+					    p->page, p->data, p->oob);
+		if (p->ret) {
+			stop = true;
+			ret = ret ? ret : p->ret;
+		}
+	}
+	return ret;
+}
+
+struct h2fmi_bus_work {
+	struct work_struct work;
+	struct h2fmi *fmi;
+	struct apple_ppn_program *pages;
+	unsigned int n, bus;
+};
+
+static void h2fmi_bus_work(struct work_struct *work)
+{
+	struct h2fmi_bus_work *w = container_of(work, struct h2fmi_bus_work, work);
+	/* This is block I/O: no allocation may wait on it. */
+	unsigned int noio = memalloc_noio_save();
+
+	h2fmi_program_bus(w->fmi, w->pages, w->n, w->bus);
+	memalloc_noio_restore(noio);
+}
+
+/*
+ * K5a: a stripe of pages, one per lane. Bus 1's pages run in a worker while
+ * this thread runs bus 0's, each under its own bus lock; the two FMIs and
+ * their CDMA channels are independent. With parallel_buses=0, or one bus
+ * only, the pages go in array order here.
+ */
+static int h2fmi_ppn_program_pages(void *priv, struct apple_ppn_program *pages,
+				   unsigned int n)
+{
+	struct h2fmi *fmi = priv;
+	ktime_t start = ktime_get();
+	unsigned int i, on = 0;
+	ulong us;
+	int ret = 0;
+
+	if (!pages || !n)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		if (pages[i].bus >= H2FMI_BUSES)
+			return -EINVAL;
+		on |= BIT(pages[i].bus);
+		pages[i].ret = 0;
+	}
+	if (on == (BIT(0) | BIT(1)) && READ_ONCE(parallel_buses) && fmi->wq) {
+		struct h2fmi_bus_work w = { .fmi = fmi, .pages = pages, .n = n, .bus = 1 };
+
+		INIT_WORK_ONSTACK(&w.work, h2fmi_bus_work);
+		queue_work(fmi->wq, &w.work);
+		h2fmi_program_bus(fmi, pages, n, 0);
+		flush_work(&w.work);
+		destroy_work_on_stack(&w.work);
+	} else {
+		for (i = 0; i < n; i++) {
+			if (ret) {
+				pages[i].ret = -ECANCELED;
+				continue;
+			}
+			pages[i].ret = h2fmi_program_page(fmi, &fmi->bus[pages[i].bus],
+							  pages[i].cau, pages[i].block,
+							  pages[i].page, pages[i].data,
+							  pages[i].oob);
+			ret = pages[i].ret;
+		}
+	}
+	for (i = 0, ret = 0; i < n && !ret; i++)
+		ret = pages[i].ret;
+	us = ktime_us_delta(ktime_get(), start);
+	spin_lock(&h2fmi_stats_lock);
+	xfer_stripes++;
+	xfer_stripe_pages += n;
+	xfer_stripe_us += us;
+	spin_unlock(&h2fmi_stats_lock);
+	return ret;
+}
+
+static void h2fmi_destroy_wq(void *wq)
+{
+	destroy_workqueue(wq);
+}
+
 /* SFTL skips its own blank check after an erase when this says so. */
 static bool h2fmi_ppn_status_only(void *priv)
 {
@@ -1819,6 +1925,10 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		goto publish;
 	fmi->ppn_ops.program_page = h2fmi_ppn_program;
 	fmi->ppn_ops.status_only = h2fmi_ppn_status_only;
+	fmi->wq = alloc_workqueue("h2fmi", WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 1);
+	if (fmi->wq && devm_add_action_or_reset(fmi->dev, h2fmi_destroy_wq, fmi->wq))
+		fmi->wq = NULL;
+	fmi->ppn_ops.program_pages = h2fmi_ppn_program_pages;
 	/*
 	 * Erase follows the discovered geometry. SFTL verifies every erased
 	 * block blank in both views and checks its accounting before reuse.

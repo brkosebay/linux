@@ -179,6 +179,8 @@ struct sftl_records {
 	u32 count, capacity;
 };
 
+#define SFTL_STRIPE_MAX 4
+
 struct apple_sftl {
 	struct apple_ppn *ppn;
 	const struct sftl_geometry *geo;
@@ -232,6 +234,7 @@ struct apple_sftl {
 	u8 *rcache;
 	u8 rcache_oob[APPLE_PPN_OOB_SIZE];
 	u32 rcache_addr;
+	u8 stripe_oob[SFTL_STRIPE_MAX][APPLE_PPN_OOB_SIZE];
 	u8 *stage, *move;	/* the page being appended, a page being moved */
 	u8 stage_oob[APPLE_PPN_OOB_SIZE], move_oob[APPLE_PPN_OOB_SIZE];
 	struct mutex lock; /* serializes reads and the shared page buffer */
@@ -2004,6 +2007,21 @@ static ulong read_cache_hits, read_cache_misses;
 module_param(read_cache_hits, ulong, 0644);
 module_param(read_cache_misses, ulong, 0644);
 
+/*
+ * Stripes (K5a): user writes of more than one NAND page program up to
+ * program_batch pages of the open block at once, one per lane, through the
+ * provider's program_pages, which runs the two buses at the same time.
+ * 1 (default): one page at a time, as before.
+ */
+static unsigned int program_batch = 1;
+module_param(program_batch, uint, 0644);
+MODULE_PARM_DESC(program_batch,
+		 "NAND pages a user write programs at once, one per lane (1: one at a time; at most 4)");
+static ulong stripes, stripe_pages, stripe_failures;
+module_param(stripes, ulong, 0644);
+module_param(stripe_pages, ulong, 0644);
+module_param(stripe_failures, ulong, 0644);
+
 static bool diag_journal;
 module_param(diag_journal, bool, 0444);
 MODULE_PARM_DESC(diag_journal, "Read-only diagnosis: log journal anomalies and load past them");
@@ -3383,8 +3401,9 @@ static void sftl_open_block(struct apple_sftl *sftl, u32 block)
 	memset(sftl->footer, 0, SFTL_FOOTER_BYTES);
 }
 
-static int sftl_program_address(struct apple_sftl *sftl, u32 address,
-				const u8 *data, const u8 *oob)
+/* Where a program at @address goes, if the medium allows one there. */
+static int sftl_program_target(struct apple_sftl *sftl, u32 address,
+			       struct apple_ppn_program *to)
 {
 	unsigned int bus, cau, block, page, chunk;
 	int ret;
@@ -3402,8 +3421,23 @@ static int sftl_program_address(struct apple_sftl *sftl, u32 address,
 		return -EPERM;
 	if (sftl->rcache_addr == (address & ~3U))
 		sftl->rcache_addr = U32_MAX;
-	return sftl->ppn->ops->program_page(sftl->ppn->priv, bus, cau,
-					    block, page, data, oob);
+	*to = (struct apple_ppn_program) {
+		.bus = bus, .cau = cau, .block = block, .page = page,
+	};
+	return 0;
+}
+
+static int sftl_program_address(struct apple_sftl *sftl, u32 address,
+				const u8 *data, const u8 *oob)
+{
+	struct apple_ppn_program to;
+	int ret;
+
+	ret = sftl_program_target(sftl, address, &to);
+	if (ret)
+		return ret;
+	return sftl->ppn->ops->program_page(sftl->ppn->priv, to.bus, to.cau,
+					    to.block, to.page, data, oob);
 }
 
 /* A short request repeats its final logical page to fill the program unit. */
@@ -4093,13 +4127,13 @@ stop:
  * the user epoch it was first written with; every other record carries the
  * epoch of its new sequence.
  */
-static void sftl_stamp_page(struct apple_sftl *sftl, u8 *oob, bool relocated)
+static void sftl_stamp_page_at(struct apple_sftl *sftl, u8 *oob, bool relocated, u64 base)
 {
 	unsigned int chunk;
 
 	for (chunk = 0; chunk < 4; chunk++) {
 		u8 *meta = oob + chunk * SFTL_META;
-		u64 sequence = sftl->sequence + 1 + chunk;
+		u64 sequence = base + 1 + chunk;
 		bool keep = relocated && meta[0] == 1 && !meta[1] &&
 			    get_unaligned_le32(meta + 8) < sftl->geo->lpages;
 
@@ -4109,28 +4143,19 @@ static void sftl_stamp_page(struct apple_sftl *sftl, u8 *oob, bool relocated)
 	}
 }
 
-/*
- * Program one page at the append point and publish it. SFTL_RETRY means the
- * block was given up and the page must be offered again after evacuation.
+static void sftl_stamp_page(struct apple_sftl *sftl, u8 *oob, bool relocated)
+{
+	sftl_stamp_page_at(sftl, oob, relocated, sftl->sequence);
+}
+
+/* A page programmed at the append point (@address) goes into the map and
+ * the block's summary; the block closes when it is full.
  */
-static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob, bool relocated)
+static int sftl_publish_page(struct apple_sftl *sftl, u32 address, const u8 *oob)
 {
 	unsigned int chunk;
-	u32 address;
-	int ret;
+	int ret = 0;
 
-	if (sftl->append_block == U32_MAX) {
-		ret = sftl_claim_block(sftl);
-		if (ret)
-			return ret;
-	}
-	if (sftl->sequence > SFTL_SEQUENCE - 4)
-		return -EOVERFLOW;
-	sftl_stamp_page(sftl, oob, relocated);
-	address = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
-	ret = sftl_program_address(sftl, address, page, oob);
-	if (ret)
-		return sftl_give_up(sftl, address, page, oob, ret);
 	for (chunk = 0; chunk < 4; chunk++) {
 		ret = sftl_replace(sftl, get_unaligned_le32(oob + chunk * SFTL_META + 8), 1,
 				   address + chunk);
@@ -4149,6 +4174,30 @@ static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob, bo
 			sftl->failed = true;
 	}
 	return ret;
+}
+
+/*
+ * Program one page at the append point and publish it. SFTL_RETRY means the
+ * block was given up and the page must be offered again after evacuation.
+ */
+static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob, bool relocated)
+{
+	u32 address;
+	int ret;
+
+	if (sftl->append_block == U32_MAX) {
+		ret = sftl_claim_block(sftl);
+		if (ret)
+			return ret;
+	}
+	if (sftl->sequence > SFTL_SEQUENCE - 4)
+		return -EOVERFLOW;
+	sftl_stamp_page(sftl, oob, relocated);
+	address = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
+	ret = sftl_program_address(sftl, address, page, oob);
+	if (ret)
+		return sftl_give_up(sftl, address, page, oob, ret);
+	return sftl_publish_page(sftl, address, oob);
 }
 
 /* Logical pages the map still places in given-up blocks, in logical order. */
@@ -4280,13 +4329,165 @@ static bool sftl_fence_allows(struct apple_sftl *sftl, u32 logical_page, unsigne
 	return false;
 }
 
-int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
-		     const u8 *data, unsigned int count)
+/* Caller holds sftl->lock and checked the fence. One NAND page, 1..4 logical pages. */
+static int sftl_write_page(struct apple_sftl *sftl, u32 logical_page,
+			   const u8 *data, unsigned int count)
 {
 	unsigned int chunk;
 	int ret;
 
+	if (sftl->failed)
+		return -EIO;
+	if (sftl->sequence > SFTL_SEQUENCE - 4)
+		return -EOVERFLOW;
+	ret = sftl_writer_prepare(sftl);
+	if (ret)
+		return ret;
+	for (chunk = 0; chunk < 4; chunk++) {
+		unsigned int index = min(chunk, count - 1);
+
+		memcpy(sftl->stage + chunk * SFTL_CHUNK, data + index * SFTL_CHUNK, SFTL_CHUNK);
+		sftl_data_meta(sftl->stage_oob + chunk * SFTL_META, 0, logical_page + index);
+	}
+	return sftl_append(sftl, sftl->stage, sftl->stage_oob, false);
+}
+
+/*
+ * How many whole pages a stripe may take at the append point: at most
+ * @want, one per lane of the open block, none of them past the point where
+ * the block must close (the last one may close it), and nothing pending.
+ * 0 or 1: write page by page.
+ */
+static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want)
+{
+	u32 block = sftl->append_block, slots;
+	unsigned int m;
+
+	if (want < 2 || !sftl->ppn->ops->program_pages || block == U32_MAX ||
+	    sftl->evacuate || sftl->failed || !sftl->writer_prepared)
+		return 0;
+	m = min3(want, (unsigned int)SFTL_STRIPE_MAX, (unsigned int)hweight16(sftl->lanes[block]));
+	if (sftl->sequence > SFTL_SEQUENCE - 4ULL * m - 4)
+		return 0;
+	slots = sftl_slots(sftl, sftl->lanes[block]);
+	for (; m >= 2; m--) {
+		u32 before_last = sftl->append_position + 4 * (m - 1);
+
+		/* After m - 1 pages the block must still be open. */
+		if (!sftl->geo->summary_sequences) {
+			if (before_last < sftl->append_capacity)
+				break;
+		} else if (before_last + sftl_footer_chunks_for(sftl->footer_runs + 4 * m) < slots) {
+			break;
+		}
+	}
+	return m >= 2 ? m : 0;
+}
+
+/*
+ * Program @m pages of user data at the append point at once. On success
+ * they are published in order, exactly as m single appends would be.
+ * If any fails, a later page may still have landed: every sequence of the
+ * stripe is spent, nothing of it is published, the block is given up as
+ * for a single failed page, and *written stays 0 so the caller writes all
+ * of it again page by page (after the evacuation). iOS replays a blank
+ * page in an open block as a blank token and a torn one as uECC, and the
+ * new copies carry higher sequences.
+ */
+static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u8 *data,
+			      unsigned int count, unsigned int m, unsigned int *written)
+{
+	struct apple_ppn_program prog[SFTL_STRIPE_MAX];
+	u32 first = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
+	u64 base = sftl->sequence;
+	unsigned int k, chunk, failed;
+	int ret, rr;
+
+	*written = 0;
+	for (k = 0; k < m; k++) {
+		unsigned int left = count - 4 * k, n = min(left, 4U);
+		u8 *oob = sftl->stripe_oob[k];
+		const u8 *page = data + 4 * k * SFTL_CHUNK;
+
+		ret = sftl_program_target(sftl, first + 4 * k, &prog[k]);
+		if (ret) {
+			m = k;
+			break;
+		}
+		if (n < 4) {
+			/* The last page of a short write repeats its last logical page. */
+			for (chunk = 0; chunk < 4; chunk++)
+				memcpy(sftl->stage + chunk * SFTL_CHUNK,
+				       page + min(chunk, n - 1) * SFTL_CHUNK, SFTL_CHUNK);
+			page = sftl->stage;
+		}
+		for (chunk = 0; chunk < 4; chunk++)
+			sftl_data_meta(oob + chunk * SFTL_META, 0,
+				       logical_page + 4 * k + min(chunk, n - 1));
+		sftl_stamp_page_at(sftl, oob, false, base + 4 * k);
+		prog[k].data = page;
+		prog[k].oob = oob;
+		prog[k].ret = 0;
+	}
+	if (m < 2)
+		return 0;	/* page by page from here */
+	ret = sftl->ppn->ops->program_pages(sftl->ppn->priv, prog, m);
+	if (!ret) {
+		stripes++;
+		stripe_pages += m;
+		for (k = 0; k < m; k++) {
+			ret = sftl_publish_page(sftl, first + 4 * k, sftl->stripe_oob[k]);
+			if (ret)
+				return ret;
+		}
+		*written = min(count, 4 * m);
+		return 0;
+	}
+	stripe_failures++;
+	for (failed = 0; failed < m && !prog[failed].ret; failed++)
+		;
+	if (failed == m)
+		failed = 0;
+	rr = sftl_give_up(sftl, first + 4 * failed, prog[failed].data, prog[failed].oob,
+			  prog[failed].ret ? prog[failed].ret : ret);
+	if (sftl->sequence < base + 4ULL * m) {
+		sftl->sequence = base + 4ULL * m;
+		sftl->journal_sequence = sftl->sequence;
+	}
+	return rr == SFTL_RETRY ? 0 : rr;
+}
+
+int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
+		     const u8 *data, unsigned int count)
+{
+	int ret;
+
 	if (!sftl || !data || !count || count > 4 || logical_page >= sftl->geo->disk_pages ||
+	    count > sftl->geo->disk_pages - logical_page)
+		return -EINVAL;
+	mutex_lock(&sftl->lock);
+	if (sftl->write_fenced && !sftl_fence_allows(sftl, logical_page, count))
+		ret = -EPERM;
+	else
+		ret = sftl_write_page(sftl, logical_page, data, count);
+	mutex_unlock(&sftl->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_write);
+
+/*
+ * Up to APPLE_SFTL_WRITE_MAX consecutive logical pages, four to a NAND page
+ * from @logical_page on, as that many apple_sftl_write calls would write
+ * them. With program_batch > 1 whole runs of pages go out as stripes.
+ */
+int apple_sftl_write_multi(struct apple_sftl *sftl, u32 logical_page,
+			   const u8 *data, unsigned int count)
+{
+	unsigned int done = 0, written, n, m;
+	int ret = 0;
+
+	if (!sftl || !data || !count || count > APPLE_SFTL_WRITE_MAX ||
+	    logical_page >= sftl->geo->disk_pages ||
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
 	mutex_lock(&sftl->lock);
@@ -4294,29 +4495,27 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		ret = -EPERM;
 		goto out;
 	}
-	if (sftl->failed) {
-		ret = -EIO;
-		goto out;
+	while (!ret && done < count) {
+		n = min(count - done, 4U);
+		m = sftl_stripe_room(sftl, min(DIV_ROUND_UP(count - done, 4U),
+					       READ_ONCE(program_batch)));
+		written = 0;
+		if (m)
+			ret = sftl_append_stripe(sftl, logical_page + done,
+						 data + done * SFTL_CHUNK, count - done, m,
+						 &written);
+		if (!ret && !written) {
+			ret = sftl_write_page(sftl, logical_page + done,
+					      data + done * SFTL_CHUNK, n);
+			written = n;
+		}
+		done += written;
 	}
-	if (sftl->sequence > SFTL_SEQUENCE - 4) {
-		ret = -EOVERFLOW;
-		goto out;
-	}
-	ret = sftl_writer_prepare(sftl);
-	if (ret)
-		goto out;
-	for (chunk = 0; chunk < 4; chunk++) {
-		unsigned int index = min(chunk, count - 1);
-
-		memcpy(sftl->stage + chunk * SFTL_CHUNK, data + index * SFTL_CHUNK, SFTL_CHUNK);
-		sftl_data_meta(sftl->stage_oob + chunk * SFTL_META, 0, logical_page + index);
-	}
-	ret = sftl_append(sftl, sftl->stage, sftl->stage_oob, false);
 out:
 	mutex_unlock(&sftl->lock);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(apple_sftl_write);
+EXPORT_SYMBOL_GPL(apple_sftl_write_multi);
 
 int apple_sftl_flush(struct apple_sftl *sftl)
 {
