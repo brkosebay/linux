@@ -181,6 +181,22 @@ struct sftl_records {
 
 #define SFTL_STRIPE_MAX 4
 
+/* Media certification belongs to one cold scan and its selected generation. */
+struct sftl_reclaim_pool {
+	u16 lanes[SFTL_MAX_SUBBLOCKS];
+	u32 context_site;	/* zero until a suitable site is held */
+	bool context_claimed;
+};
+
+enum sftl_claim_owner {
+	SFTL_CLAIM_DATA,
+	SFTL_CLAIM_CONTEXT,
+};
+
+static bool reclaim;
+module_param(reclaim, bool, 0444);
+MODULE_PARM_DESC(reclaim, "Reserve checkpoint space and reclaim certified N42 data blocks");
+
 struct apple_sftl {
 	struct apple_ppn *ppn;
 	const struct sftl_geometry *geo;
@@ -254,6 +270,7 @@ struct apple_sftl {
 	 * context sites come only from blocks erased here, never from the
 	 * native clean pool. linux_erased marks them for the next save.
 	 */
+	struct sftl_reclaim_pool *pool;
 	bool reuse_dirty;
 	u32 reused;
 	/* sftl_journal_ios: blocks whose first page did not read (12H321
@@ -2652,6 +2669,8 @@ static void sftl_mark_mapped(struct apple_sftl *sftl, unsigned long *blocks)
 	}
 }
 
+static void sftl_scan_reuse(struct apple_sftl *sftl);
+
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 {
 	struct apple_sftl *sftl;
@@ -2790,6 +2809,18 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		sftl->write_fence_end = 0;
 		sftl->nr_write_fence_more = 0;
 	}
+	if (reclaim && geo == &sftl_16gb_n42 && sftl_writer_enabled(sftl) &&
+	    sftl->native_context && !sftl->context_degraded && !sftl->vfl_degraded &&
+	    provider->ops->erase_block) {
+		sftl->pool = kzalloc(sizeof(*sftl->pool), GFP_KERNEL);
+		if (!sftl->pool) {
+			ret = -ENOMEM;
+			goto failed;
+		}
+		mutex_lock(&sftl->lock);
+		sftl_scan_reuse(sftl);
+		mutex_unlock(&sftl->lock);
+	}
 	kvfree(journal.items);
 	kfree(heads);
 	*out = sftl;
@@ -2813,6 +2844,7 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	kvfree(sftl->move);
 	kvfree(sftl->context.items);
 	kvfree(sftl->closed_user_seq);
+	kfree(sftl->pool);
 	kfree(sftl->page);
 	kfree(sftl);
 }
@@ -2910,12 +2942,16 @@ out:
 EXPORT_SYMBOL_GPL(apple_sftl_read);
 
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
+static int sftl_hold_context(struct apple_sftl *sftl);
+
 static int sftl_writer_prepare(struct apple_sftl *sftl)
 {
 	u32 block;
 
 	if (sftl->vfl_degraded || sftl->context_degraded || !sftl_writer_enabled(sftl))
 		return -EROFS;
+	if (sftl->pool && sftl_hold_context(sftl))
+		return -ENOSPC;
 	if (sftl->writer_prepared)
 		return 0;
 	if (sftl->journal_sequence != sftl->sequence)
@@ -3283,6 +3319,94 @@ static bool sftl_block_mapped(struct apple_sftl *sftl, u32 block)
 	return false;
 }
 
+static bool sftl_reuse_available(struct apple_sftl *sftl, u32 block)
+{
+	return sftl->roles[block] == SFTL_DIRTY_FREE && sftl->lanes[block] &&
+		sftl_native_data_site(sftl, block) && sftl->wear[block] < 0xfffe &&
+		!test_bit(block, sftl->used) && !test_bit(block, sftl->reserved) &&
+		!test_bit(block, sftl->vfl_reserved) && !test_bit(block, sftl->checkpoint_used) &&
+		!test_bit(block, sftl->fallback_live) && !test_bit(block, sftl->abandoned) &&
+		!test_bit(block, sftl->torn);
+}
+
+static int sftl_blank_ends(struct apple_sftl *sftl, u32 block, bool *blank)
+{
+	u32 first = block * sftl_stride(sftl), slots = sftl_slots(sftl, sftl->lanes[block]);
+	unsigned int chunk;
+	int ret;
+
+	ret = sftl_read_address(sftl, first, &chunk);
+	*blank = !ret && sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) &&
+		 sftl_erased(sftl->oob, APPLE_PPN_OOB_SIZE);
+	if (!*blank)
+		return ret;
+	ret = sftl_read_address(sftl, first + slots - 4, &chunk);
+	*blank = !ret && sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) &&
+		 sftl_erased(sftl->oob, APPLE_PPN_OOB_SIZE);
+	return ret;
+}
+
+/* Bound all maps the snapshotter accepts, including native batch and page padding. */
+static u32 sftl_max_save_slots(const struct apple_sftl *sftl)
+{
+	u32 runs = SFTL_GC_MAP_BYTES / sizeof(struct apple_sftl_extent);
+	u32 records = DIV_ROUND_UP(runs, (SFTL_CHUNK - 8) / 8);
+
+	return round_up(sftl->geo->opaque_records +
+			round_up(max(records, 32U), (u32)sftl->geo->map_batch), 4U);
+}
+
+static int sftl_hold_context(struct apple_sftl *sftl)
+{
+	struct sftl_reclaim_pool *pool = sftl->pool;
+	u32 block, best = 0, best_slots = 0, need = sftl_max_save_slots(sftl);
+
+	if (pool->context_site)
+		return 0;
+	for (block = 1; block < sftl_data_limit(sftl); block++) {
+		u32 slots = sftl_slots(sftl, pool->lanes[block]);
+
+		if (slots < need || slots < best_slots ||
+		    (slots == best_slots && sftl->wear[block] >= sftl->wear[best]) ||
+		    !sftl_reuse_available(sftl, block) || sftl_block_mapped(sftl, block))
+			continue;
+		best = block;
+		best_slots = slots;
+	}
+	pool->context_site = best;
+	return best ? 0 : -ENOSPC;
+}
+
+static void sftl_scan_reuse(struct apple_sftl *sftl)
+{
+	DECLARE_BITMAP(mapped, SFTL_MAX_BLOCKS) = {};
+	u32 block, blank_count = 0, excluded = 0, nonblank = 0, errors = 0;
+	bool blank;
+
+	sftl_mark_mapped(sftl, mapped);
+	for (block = 1; block < sftl_data_limit(sftl); block++) {
+		if (sftl->roles[block] != SFTL_DIRTY_FREE)
+			continue;
+		if (!sftl_reuse_available(sftl, block) || test_bit(block, mapped)) {
+			excluded++;
+			continue;
+		}
+		if (sftl_blank_ends(sftl, block, &blank)) {
+			errors++;
+			continue;
+		}
+		if (!blank) {
+			nonblank++;
+			continue;
+		}
+		sftl->pool->lanes[block] = sftl->lanes[block];
+		blank_count++;
+	}
+	sftl_hold_context(sftl);
+	pr_info("apple-sftl: reclaim blank=%u programmed=0 excluded=%u nonblank=%u read_errors=%u reservation=%u\n",
+		blank_count, excluded, nonblank, errors, sftl->pool->context_site);
+}
+
 /*
  * 12H321's boot scan types every superblock from its first and last pages
  * (s_cxt_scan_diff, 0x80dd010c): a blank first page gives type 9, and a
@@ -3310,12 +3434,9 @@ static int sftl_reuse_pick(struct apple_sftl *sftl, u32 *out)
 	    !sftl->ppn->ops->erase_block)
 		return -EOPNOTSUPP;
 	for (block = 1; block < sftl_data_limit(sftl); block++) {
-		if (sftl->roles[block] != SFTL_DIRTY_FREE || !sftl->lanes[block] ||
-		    !sftl_native_data_site(sftl, block) || sftl->wear[block] >= 0xfffe ||
-		    test_bit(block, sftl->used) || test_bit(block, sftl->reserved) ||
-		    test_bit(block, sftl->vfl_reserved) || test_bit(block, sftl->checkpoint_used) ||
-		    test_bit(block, sftl->fallback_live) || test_bit(block, sftl->abandoned) ||
-		    test_bit(block, sftl->torn))
+		if (!sftl_reuse_available(sftl, block) ||
+		    (sftl->pool && (!sftl->pool->lanes[block] ||
+				    block == sftl->pool->context_site)))
 			continue;
 		if (best != U32_MAX && sftl->wear[block] >= sftl->wear[best])
 			continue;
@@ -3336,28 +3457,35 @@ static int sftl_reuse_pick(struct apple_sftl *sftl, u32 *out)
  * + 1. A block that is not blank is left alone for iOS.
  */
 static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
-				  unsigned long deadline)
+				  unsigned long deadline, enum sftl_claim_owner owner)
 {
-	u32 block, slots;
-	unsigned int chunk;
+	struct sftl_reclaim_pool *pool = sftl->pool;
+	u32 block;
 	bool blank;
 	int ret;
 
 	for (;;) {
-		ret = sftl_reuse_pick(sftl, &block);
-		if (ret)
-			return ret;
-		__set_bit(block, sftl->used);
-		slots = sftl_slots(sftl, sftl->lanes[block]);
-		ret = sftl_read_address(sftl, block * sftl_stride(sftl), &chunk);
-		blank = !ret && sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) &&
-			sftl_erased(sftl->oob, APPLE_PPN_OOB_SIZE);
-		if (!ret && blank) {
-			ret = sftl_read_address(sftl, block * sftl_stride(sftl) + slots - 4,
-						&chunk);
-			blank = !ret && sftl_erased(sftl->page, APPLE_PPN_PAGE_SIZE) &&
-				sftl_erased(sftl->oob, APPLE_PPN_OOB_SIZE);
+		if (pool && owner == SFTL_CLAIM_CONTEXT) {
+			block = pool->context_site;
+			if (!block)
+				return -ENOSPC;
+			if (pool->context_claimed) {
+				*claimed = block;
+				return 0;
+			}
+		} else {
+			ret = sftl_reuse_pick(sftl, &block);
+			if (ret)
+				return ret;
 		}
+		if (pool && (!sftl_reuse_available(sftl, block) ||
+			     pool->lanes[block] != sftl->lanes[block] ||
+			     sftl_block_mapped(sftl, block)))
+			return -ESTALE;
+		__set_bit(block, sftl->used);
+		if (pool)
+			break;	/* certified at load, exclusively owned since selection */
+		ret = sftl_blank_ends(sftl, block, &blank);
 		if (ret) {
 			sftl->failed = true;
 			return ret;
@@ -3377,6 +3505,8 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 	sftl->roles[block] = SFTL_CLEAN_FREE;
 	sftl->wear[block]++;
 	__set_bit(block, sftl->linux_erased);
+	if (pool && owner == SFTL_CLAIM_CONTEXT)
+		pool->context_claimed = true;
 	sftl->reused++;
 	*claimed = block;
 	return 0;
@@ -3565,6 +3695,11 @@ static void sftl_adopt_checkpoint(struct apple_sftl *sftl, struct apple_sftl *co
 		if (test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
 		    test_bit(block, sftl->checkpoint_used))
 			__set_bit(block, sftl->used);
+	if (sftl->pool && cold->pool) {
+		*sftl->pool = *cold->pool;
+		sftl->pool->context_site = 0;
+		sftl_hold_context(sftl);
+	}
 }
 
 /* The native base lists capacity allocated to this generation. Retirement
@@ -3912,8 +4047,8 @@ static int sftl_claim_data_block(struct apple_sftl *sftl, bool compact, const u3
 			sftl->failed = true;
 			return ret;
 		}
-	} else if (sftl->reuse_dirty) {
-		ret = sftl_reuse_blank_dirty(sftl, &block, deadline);
+	} else if (sftl->pool || sftl->reuse_dirty) {
+		ret = sftl_reuse_blank_dirty(sftl, &block, deadline, SFTL_CLAIM_DATA);
 		if (ret)
 			return ret;
 	} else {
@@ -3967,6 +4102,9 @@ static int sftl_claim_block(struct apple_sftl *sftl)
 	u32 fresh[2] = {}, nr = sftl->geo->context_names, count = nr, i;
 	int ret;
 
+	/* The one-site writer has no relocation or spare allocation. */
+	if (sftl->pool)
+		return sftl_claim_data_block(sftl, false, NULL, deadline);
 	if (!compact || !sftl->native_context)
 		return sftl_claim_data_block(sftl, compact, NULL, deadline);
 	/* A healthy compacting writer needs space for both user data and a
@@ -4708,8 +4846,8 @@ int apple_sftl_write_checkpoint(struct apple_sftl *sftl,
 	 * dirty-free reuse a block erased here, so the native clean pool is
 	 * left to iOS.
 	 */
-	if (sftl->reuse_dirty)
-		ret = sftl_reuse_blank_dirty(sftl, &new_ctx, move.deadline);
+	if (sftl->pool || sftl->reuse_dirty)
+		ret = sftl_reuse_blank_dirty(sftl, &new_ctx, move.deadline, SFTL_CLAIM_CONTEXT);
 	else
 		ret = sftl_take_blank(sftl, &new_ctx, move.deadline);
 	if (ret)
