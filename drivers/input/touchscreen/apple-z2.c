@@ -8,6 +8,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/kref.h>
 
 #include <linux/delay.h>
 #include <linux/completion.h>
@@ -71,7 +72,10 @@ module_param_named(bf, z2_bf, uint, 0644);
 MODULE_PARM_DESC(bf, "report bf (4 bytes, big-endian) that starts the scan after an in-kernel boot");
 
 struct hx_touch_data {
+    struct kref ref;
     struct mutex mutex;
+    bool detached;
+    bool powered;
     struct clk *clk;
     struct spi_device *spi;
     struct miscdevice misc_dev;
@@ -314,6 +318,11 @@ static irqreturn_t hx_touch_irq_handler(int irq, void *dev_id)
 
     mutex_lock(&hxt->mutex);
 
+    if(!hxt->powered) {
+        mutex_unlock(&hxt->mutex);
+        return IRQ_HANDLED;
+    }
+
     hxt->nirq++;
     hxt_trace(hxt, "ATTN #%u, %s\n", hxt->nirq, hxt->ready ? "reading reports" : "boot phase");
     if(hxt->ready) {
@@ -360,15 +369,13 @@ static int hx_touch_power_on(struct hx_touch_data *hxt)
     ret = regulator_enable(hxt->regu_hv);
     pr_err("Z2-OPEN: regu_hv ret=%d\n", ret);
     if(ret)
-        return ret;
+        goto disable_pmuclk;
     usleep_range(5000, 6000);
     pr_err("Z2-OPEN: regulator_enable core\n");
     ret = regulator_enable(hxt->regu_core);
     pr_err("Z2-OPEN: regu_core ret=%d\n", ret);
-    if(ret) {
-        regulator_disable(hxt->regu_hv);
-        return ret;
-    }
+    if(ret)
+        goto disable_hv;
     usleep_range(5000, 6000);
 
     pr_err("Z2-OPEN: reset=0\n");
@@ -381,19 +388,31 @@ static int hx_touch_power_on(struct hx_touch_data *hxt)
     ret = clk_prepare_enable(hxt->clk);
     pr_err("Z2-OPEN: clk ret=%d\n", ret);
     if(ret < 0)
-        return ret;
+        goto disable_core;
 
     usleep_range(2000, 2500);
     pr_err("Z2-OPEN: enable_irq\n");
+    hxt->powered = true;
     enable_irq(hxt->virq);
 
     hxt->nirq = hxt->nxfer = hxt->nbytes = hxt->nframes = hxt->nretries = 0;
     return 0;
+
+disable_core:
+    regulator_disable(hxt->regu_core);
+disable_hv:
+    regulator_disable(hxt->regu_hv);
+disable_pmuclk:
+    if(hxt->regu_pmuclk)
+        regulator_disable(hxt->regu_pmuclk);
+    return ret;
 }
 
 static void hx_touch_power_off(struct hx_touch_data *hxt)
 {
-    disable_irq(hxt->virq);
+    /* The threaded IRQ also takes mutex and will skip a powered-down panel. */
+    hxt->powered = false;
+    disable_irq_nosync(hxt->virq);
     gpiod_direction_output(hxt->gpiod_reset, 0);
     usleep_range(2000, 2500);
     gpiod_direction_output(hxt->gpiod_cs, 0);
@@ -424,11 +443,24 @@ static void hx_touch_reset(struct hx_touch_data *hxt)
     gpiod_direction_output(hxt->gpiod_reset, 1);
 }
 
+static void hx_touch_free(struct kref *ref)
+{
+    kfree(container_of(ref, struct hx_touch_data, ref));
+}
+
+static void hx_touch_put(void *data)
+{
+    struct hx_touch_data *hxt = data;
+
+    kref_put(&hxt->ref, hx_touch_free);
+}
+
 static int hx_touch_misc_dev_open(struct inode *inode, struct file *filp)
 {
     struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
     int ret;
 
+    guard(mutex)(&hxt->mutex);
     pr_err("Z2-OPEN: enter\n");
     if(hxt->misc_dev_inuse)
         return -EBUSY;
@@ -437,6 +469,7 @@ static int hx_touch_misc_dev_open(struct inode *inode, struct file *filp)
     if(ret)
         return ret;
     hxt->misc_dev_inuse = 1;
+    kref_get(&hxt->ref);
     pr_err("Z2-OPEN: done\n");
     return 0;
 }
@@ -445,8 +478,12 @@ static int hx_touch_misc_dev_release(struct inode *inode, struct file *filp)
 {
     struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
 
-    hx_touch_power_off(hxt);
-    hxt->misc_dev_inuse = 0;
+    scoped_guard(mutex, &hxt->mutex) {
+        if(!hxt->detached)
+            hx_touch_power_off(hxt);
+        hxt->misc_dev_inuse = 0;
+    }
+    hx_touch_put(hxt);
     return 0;
 }
 
@@ -457,22 +494,18 @@ static ssize_t hx_touch_misc_dev_write(struct file *filp, const char __user *uda
     unsigned long retsz;
     int ret;
 
-    mutex_lock(&hxt->mutex);
-    if(hxt->ready) {
-        mutex_unlock(&hxt->mutex);
+    guard(mutex)(&hxt->mutex);
+    if(hxt->detached)
+        return -ENODEV;
+    if(hxt->ready)
         return -EINVAL;
-    }
 
-    if(sz > MAX_DATA_CHUNK || sz + hxt->rx_size > MAX_DATA_CHUNK) {
-        mutex_unlock(&hxt->mutex);
+    if(sz > MAX_DATA_CHUNK || sz + hxt->rx_size > MAX_DATA_CHUNK)
         return -ENOSPC;
-    }
 
     retsz = copy_from_user(hxt->tx_data, udata, sz);
-    if(retsz) {
-        mutex_unlock(&hxt->mutex);
+    if(retsz)
         return -EFAULT;
-    }
 
     xfer.tx_buf = hxt->tx_data;
     xfer.rx_buf = hxt->rx_data + hxt->rx_size;
@@ -480,7 +513,6 @@ static ssize_t hx_touch_misc_dev_write(struct file *filp, const char __user *uda
     ret = spi_sync_transfer(hxt->spi, &xfer, 1);
     if(ret < 0) {
         dev_warn(&hxt->spi->dev, "spi_sync_transfer returned %d.\n", ret);
-        mutex_unlock(&hxt->mutex);
         return ret;
     }
 
@@ -494,7 +526,6 @@ static ssize_t hx_touch_misc_dev_write(struct file *filp, const char __user *uda
     }
 
     hxt->rx_size += sz;
-    mutex_unlock(&hxt->mutex);
     return sz;
 }
 
@@ -503,29 +534,24 @@ static ssize_t hx_touch_misc_dev_read(struct file *filp, char __user *udata, siz
     struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
     unsigned long ret;
 
-    mutex_lock(&hxt->mutex);
-    if(hxt->ready) {
-        mutex_unlock(&hxt->mutex);
+    guard(mutex)(&hxt->mutex);
+    if(hxt->detached)
+        return -ENODEV;
+    if(hxt->ready)
         return -EINVAL;
-    }
 
     if(sz > hxt->rx_size - hxt->rx_rdptr)
         sz = hxt->rx_size - hxt->rx_rdptr;
-    if(!sz) {
-        mutex_unlock(&hxt->mutex);
+    if(!sz)
         return 0;
-    }
 
     ret = copy_to_user(udata, hxt->rx_data + hxt->rx_rdptr, sz);
-    if(ret) {
-        mutex_unlock(&hxt->mutex);
+    if(ret)
         return -EFAULT;
-    }
 
     hxt->rx_rdptr += sz;
     if(hxt->rx_rdptr >= hxt->rx_size)
         hxt->rx_size = hxt->rx_rdptr = 0;
-    mutex_unlock(&hxt->mutex);
     return sz;
 }
 
@@ -533,6 +559,10 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
 {
     struct hx_touch_data *hxt = miscdev_to_hxt(filp->private_data);
     unsigned long timeout;
+
+    guard(mutex)(&hxt->mutex);
+    if(hxt->detached)
+        return -ENODEV;
 
     switch(cmd) {
     case HXT_IOC_SET_CS:
@@ -550,9 +580,7 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
         gpiod_direction_output(hxt->gpiod_dl, !!arg);
         return 0;
     case HXT_IOC_RESET:
-        mutex_lock(&hxt->mutex);
         hx_touch_reset(hxt);
-        mutex_unlock(&hxt->mutex);
         return 0;
     case HXT_IOC_READY:
         if(hxt->ready)
@@ -561,13 +589,11 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
         if(hxt->gpiod_dl)
             gpiod_direction_output(hxt->gpiod_dl, 0);
 
-        mutex_lock(&hxt->mutex);
         hxt_trace(hxt, "READY after %u ATTN, %u other transfers (%u bytes); metrics x %d..%d y %d..%d\n",
                   hxt->nirq, hxt->nxfer, hxt->nbytes, hxt->metrics.left, hxt->metrics.right,
                   hxt->metrics.top, hxt->metrics.bottom);
         hxt->ready = 1;
         hx_touch_read_all_reports(hxt);
-        mutex_unlock(&hxt->mutex);
         return 0;
     case HXT_IOC_SETUP_IRQ:
         if(hxt->ready)
@@ -578,18 +604,17 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
         if(hxt->ready)
             return -EINVAL;
         timeout = msecs_to_jiffies(arg);
+        mutex_unlock(&hxt->mutex);
         timeout = wait_for_completion_timeout(&hxt->irq_done, timeout);
+        mutex_lock(&hxt->mutex);
+        if(hxt->detached)
+            return -ENODEV;
         return timeout ? 0 : -EAGAIN;
     case HXT_IOC_METRICS:
-        mutex_lock(&hxt->mutex);
-        if(hxt->ready) {
-            mutex_unlock(&hxt->mutex);
+        if(hxt->ready)
             return -EINVAL;
-        }
-        if(copy_from_user(&hxt->metrics, (void __user *)arg, sizeof(hxt->metrics))) {
-            mutex_unlock(&hxt->mutex);
+        if(copy_from_user(&hxt->metrics, (void __user *)arg, sizeof(hxt->metrics)))
             return -EFAULT;
-        }
         if(hxt->metrics.left == hxt->metrics.right) {
             hxt->metrics.left = 0;
             hxt->metrics.right = 10000;
@@ -598,7 +623,6 @@ static long hx_touch_misc_dev_ioctl(struct file *filp, unsigned int cmd, unsigne
             hxt->metrics.top = 0;
             hxt->metrics.bottom = 10000;
         }
-        mutex_unlock(&hxt->mutex);
         return 0;
     }
     return -ENOTTY;
@@ -1113,7 +1137,8 @@ static void hx_touch_boot_work(struct work_struct *work)
                        &proxfw, &proxlen);
     cal = z2_cal_blob(hxt, "calibration", "apple,z2-cal-blob", "apple/z2-cal.bin", &calfw, &callen);
 
-    ret = hx_touch_power_on(hxt);
+    scoped_guard(mutex, &hxt->mutex)
+        ret = hx_touch_power_on(hxt);
     if(ret) {
         dev_err(dev, "boot: power on failed: %d\n", ret);
         goto out;
@@ -1121,19 +1146,17 @@ static void hx_touch_boot_work(struct work_struct *work)
     ret = hx_touch_n1_boot(hxt, fw->data, fw->size, cal, callen, prox, proxlen);
     if(ret) {
         dev_err(dev, "boot: failed (%d); powered off, /dev/hx-touch free for z2-boot\n", ret);
+        guard(mutex)(&hxt->mutex);
         hx_touch_power_off(hxt);
     }
 out:
     release_firmware(proxfw);
     release_firmware(calfw);
     release_firmware(fw);
-    if(ret)
+    if(ret) {
+        guard(mutex)(&hxt->mutex);
         hxt->misc_dev_inuse = 0;
-}
-
-static void hx_touch_cancel_boot(void *data)
-{
-    cancel_work_sync(data);
+    }
 }
 
 static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
@@ -1185,9 +1208,15 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     if(ret)
         return ret;
 
-    hxt = devm_kzalloc(&spi->dev, sizeof(*hxt), GFP_KERNEL);
+    hxt = kzalloc(sizeof(*hxt), GFP_KERNEL);
     if(!hxt)
         return -ENOMEM;
+
+    /* An open hx-touch file may outlive its SPI binding. */
+    kref_init(&hxt->ref);
+    ret = devm_add_action_or_reset(&spi->dev, hx_touch_put, hxt);
+    if(ret)
+        return ret;
 
     mutex_init(&hxt->mutex);
     init_completion(&hxt->irq_done);
@@ -1293,9 +1322,6 @@ static int hx_touch_spi_probe(struct spi_device *spi)
         of_property_read_u32(spi->dev.of_node, "apple,ref-clk-div-val", &hxt->ref_clk_div);
         of_property_read_u32(spi->dev.of_node, "apple,clk32-clock-enable-val", &hxt->clk32_val);
         INIT_WORK(&hxt->boot_work, hx_touch_boot_work);
-        ret = devm_add_action_or_reset(&spi->dev, hx_touch_cancel_boot, &hxt->boot_work);
-        if(ret)
-            return ret;
         hxt->misc_dev_inuse = 1;
     }
 
@@ -1308,6 +1334,21 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     if(hxt->kboot)
         schedule_work(&hxt->boot_work);
     return 0;
+}
+
+static void hx_touch_spi_remove(struct spi_device *spi)
+{
+    struct hx_touch_data *hxt = spi_get_drvdata(spi);
+
+    misc_deregister(&hxt->misc_dev);
+    if(hxt->kboot)
+        cancel_work_sync(&hxt->boot_work);
+
+    guard(mutex)(&hxt->mutex);
+    hxt->detached = true;
+    complete_all(&hxt->irq_done);
+    if(hxt->powered)
+        hx_touch_power_off(hxt);
 }
 
 static const struct of_device_id hx_touch_of_match[] = {
@@ -1329,6 +1370,7 @@ static struct spi_driver hx_touch_spi_driver = {
     },
     .id_table = hx_touch_spi_id,
     .probe = hx_touch_spi_probe,
+    .remove = hx_touch_spi_remove,
 };
 
 module_spi_driver(hx_touch_spi_driver);
