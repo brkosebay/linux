@@ -365,4 +365,19 @@
 	aop_button: aop-button {
 		compatible = "apple,t8010-aop-button";
 	};
+
+	/*
+	 * The AD7149 that samples the button. The bootloader adds its factory
+	 * calibration from the Apple device tree (iop-aop-nub/turtle:
+	 * bt-pico-cal, orb-offset-cal, bt-inverse-filter-cal,
+	 * turtle-temperature-cal, turtle-hot-probe-cal) as "apple,<name>".
+	 */
+	aop_turtle: turtle {
+		compatible = "apple,t8010-aop-turtle";
+	};
+
+	/* The AOP's side of the Touch ID sensor (iop-aop-nub/aop-mesa) */
+	aop_mesa: mesa {
+		compatible = "apple,t8010-aop-mesa";
+	};
 };
