@@ -1015,13 +1015,27 @@ static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
 				      struct mesa_a9_status *status)
 {
 	u8 rx[MESA_A9_STATUS_XFER_LEN] = { 0 };
+	unsigned int try;
 	int ret;
 
-	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
-	if (ret)
-		return ret;
-
-	return mesa_a9_status_parse(rx, sizeof(rx), status);
+	/*
+	 * A status read changes nothing in the sensor, so a reply that does not parse is read again
+	 * (twice at most).  On 2026-11-30 one such reply during the patch load stopped the whole
+	 * session bring-up for that boot.
+	 */
+	for (try = 0; try < 3; try++) {
+		memset(rx, 0, sizeof(rx));
+		ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
+		if (ret)
+			return ret;
+		ret = mesa_a9_status_parse(rx, sizeof(rx), status);
+		if (ret != -EPROTO)
+			return ret;
+		dev_warn(mesa->dev, "status reply did not parse (try %u): %*ph\n", try + 1,
+			 (int)sizeof(rx), rx);
+		usleep_range(2000, 3000);
+	}
+	return ret;
 }
 
 /*

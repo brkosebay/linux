@@ -2081,8 +2081,11 @@ out:
 	return ret;
 }
 
+static void sep_bio_event(char *variable);
+
 static void sep_xart_work(struct work_struct *work)
 {
+	bool store_changed = false;
 	struct sep_a9 *sep = container_of(work, struct sep_a9, xart_work);
 	struct sep_xart_word request = { };
 	struct sep_ep *e = NULL;
@@ -2242,8 +2245,17 @@ static void sep_xart_work(struct work_struct *work)
 	}
 	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
 	sep->xart_request = 0;
+	/* The store changed: a record was saved, or a locker was saved or deleted. */
+	store_changed = !ret && (save || (locker && request.op != SEP_XART_OP_GET_LOCKER));
 	out_locked:
 	mutex_unlock(&sep->lock);
+	/*
+	 * sepOS changes its lockers during every boot, and a store copy from before a change is
+	 * refused on the next boot.  Tell userspace to write the store back now (udev rule on
+	 * SEP_XART_DIRTY=1).  The reply has already gone out: a power cut in between loses the change.
+	 */
+	if (store_changed)
+		sep_bio_event("SEP_XART_DIRTY=1");
 
 	if (e && save && e->recv) {
 		memzero_explicit(e->recv, e->recv_len);
@@ -5440,6 +5452,13 @@ out:
 	return ret;
 }
 
+/*
+ * The passive hold before the wake message, taken over from the Pongo flight (65 s, no observable
+ * condition behind it).  A parameter so the needed length can be measured on hardware.
+ */
+static unsigned int boot_wake_hold_ms = 65000;
+module_param(boot_wake_hold_ms, uint, 0644);
+
 static int sep_boot_wake(struct sep_a9 *sep)
 {
 	struct sep_boot *b = sep->boot;
@@ -5464,7 +5483,7 @@ static int sep_boot_wake(struct sep_a9 *sep)
 	/* pongo-msg64-wake.sh: 65 s of fault-free observation. There is no
 	 * transition that proves the observation interval finished early.
 	 */
-	until = ktime_add_ms(ktime_get(), 65000);
+	until = ktime_add_ms(ktime_get(), min(boot_wake_hold_ms, 65000U));
 	while (ktime_before(ktime_get(), until)) {
 		if (msleep_interruptible(10))
 			return -EINTR;
