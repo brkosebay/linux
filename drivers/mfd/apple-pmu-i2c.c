@@ -19,6 +19,19 @@
 #include <linux/delay.h>
 #include <linux/gpio/driver.h>
 #include <linux/apple-pmu-i2c.h>
+#include <linux/debugfs.h>
+#include <linux/gfp.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/sizes.h>
+#include <linux/smp.h>
+#include <linux/soc/apple/s5l-sleep.h>
+#include <linux/uaccess.h>
+#ifdef CONFIG_ARM
+#include <asm/barrier.h>
+#include <asm/cacheflush.h>
+#include <asm/outercache.h>
+#endif
 
 struct apple_pmu_off_info {
     u8 pre_zero_reg;        /* written 0 first (WLED/boost disable) */
@@ -38,6 +51,7 @@ struct apple_pmu_i2c_info {
     unsigned gpio_cfg;      /* GPIO n's configuration register: gpio_cfg + n */
     unsigned ngpio;
     const struct apple_pmu_off_info *off;
+    bool kdfu;              /* D1972 system sleep ("pmu go hib") for kDFU */
 };
 
 #define APPLE_PMU_GPIO_WAKE     0x02
@@ -117,6 +131,7 @@ static const struct apple_pmu_i2c_info apple_pmu_i2c_d1946_info = {
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d1972_info = {
     .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x68, .ngpio = 12,
     .off = &d1972_off_info,
+    .kdfu = true,
 };
 /*
  * The iPad 3's D1974 (ADT "pmu,d1974") takes the same 8-bit addressing and
@@ -175,6 +190,279 @@ static int apple_pmu_power_off(struct sys_off_data *data)
     pr_emerg("apple-pmu-i2c: the PMU did not power off (standby %d)\n", v);
     return NOTIFY_DONE;
 }
+
+#if IS_ENABLED(CONFIG_ARCH_APPLE_S5L)
+/*
+ * kDFU through a real system sleep, the way iOS's kloader gets there: an
+ * image (the pwned iBSS) in RAM, the reset trampoline pointed at it, and the
+ * SoC put to sleep by the PMU.  The RTC wakes it a few seconds later, LLB
+ * sees a sleep wake and jumps back through the reset page, and the iBSS runs
+ * from a real reset (MMU, caches and SCTLR.V off) instead of from a jump out
+ * of Linux.
+ *
+ * Userspace writes the image to debugfs apple-pmu/kdfu, then reboots with
+ * the command "kdfu" (systemctl reboot kdfu): the normal restart path runs
+ * (reboot notifiers, device shutdown, CPU1 stopped), and this restart
+ * handler, ahead of the watchdog's, does the sleep.  Any other restart is
+ * left alone.
+ *
+ * The PMU writes are AppleD1972PMU's Quiesce action (iOS 8.4.1 N42,
+ * 0x80d10ee8), in its order:
+ *
+ *   0x5e..0x61 = RTC counter + n, 0x62 = 0x41    RTC wake (0x80d11a3c)
+ *   [quiesce GPIO profile on 0x68..0x73]          not done here, see below
+ *   read 0x01..0x09                               consume pending events
+ *   0x43 |= 0x80
+ *   0x12..0x1a = 88 ff ff ff ff ae ff ff ff       sleep event masks
+ *   "pmu go hib"
+ *   0xb0 = (0xb0 & 0x2f) | 0x80                   LLB's resume flag
+ *   0x1b |= 0x02                                  hibernate (bit 0 = standby)
+ *
+ * iOS skips the 0x1b write only for root-domain sleep type 7 (deep idle).
+ * The RTC counter and compare count seconds (0x80d15e24 arms "now + 2").
+ * The GPIO profile only changes PMU pin configuration: kDFU wants any wake,
+ * so it is left out.  The 0x62 = 0x01 before the compare is ours: the
+ * compare goes byte by byte here, so the alarm is off while it is torn.
+ *
+ * XNU then ends in _ml_arm_sleep: caches cleaned, "XSOMPSUS" at reset page
+ * +0x80, DSB, WFE (apple_s5l_prepare_sleep_reset()).  Here that all happens
+ * before the hibernate write, so the PMU's request is the last thing done.
+ *
+ * The watchdog stays armed (30 s from the sleep request): if the SoC never
+ * goes down, the bite resets it, LLB finds no PMU wake, clears 0xb0's flag
+ * and boots iOS.
+ */
+#define D1972_EVENTS            0x01    /* 9 bytes, read to clear */
+#define D1972_SLEEP_MASKS       0x12    /* 9 bytes */
+#define D1972_STANDBY           0x1b    /* bit 1 hibernate, bit 0 standby */
+#define D1972_HIB_CTRL          0x43    /* bit 7: set for sleep, cleared on wake */
+#define D1972_RTC_ALARM         0x5e    /* LE32 compare, counter seconds */
+#define D1972_RTC_ALARM_CTRL    0x62    /* 0x41 armed, 0x01 off */
+#define D1972_RTC_COUNT         0x64    /* LE32 seconds */
+#define D1972_BOOT_FLAGS        0xb0    /* LLB: (v & 0xd0) == 0x80 is a resume */
+
+#define KDFU_MAX_IMAGE          SZ_1M
+#define KDFU_WDT_SECS           30
+
+static unsigned int kdfu_wake = 3;
+module_param(kdfu_wake, uint, 0644);
+MODULE_PARM_DESC(kdfu_wake, "kDFU sleep: seconds until the RTC wakes the SoC");
+
+static DEFINE_MUTEX(kdfu_lock);
+static void *kdfu_image;
+static size_t kdfu_len, kdfu_alloc;
+
+/* With interrupts off: the I2C core takes the adapter's atomic transfer. */
+static int kdfu_rd(struct i2c_client *c, u8 reg)
+{
+    return i2c_smbus_read_byte_data(c, reg);
+}
+
+static int kdfu_wr(struct i2c_client *c, u8 reg, u8 v)
+{
+    return i2c_smbus_write_byte_data(c, reg, v);
+}
+
+static int kdfu_update(struct i2c_client *c, u8 reg, u8 keep, u8 set)
+{
+    int v = kdfu_rd(c, reg);
+
+    return v < 0 ? v : kdfu_wr(c, reg, (v & keep) | set);
+}
+
+static int kdfu_rd32(struct i2c_client *c, u8 reg, u32 *val)
+{
+    int i, v;
+
+    *val = 0;
+    for (i = 0; i < 4; i++) {
+        v = kdfu_rd(c, reg + i);
+        if (v < 0)
+            return v;
+        *val |= (u32)v << (8 * i);
+    }
+    return 0;
+}
+
+/* D1972_readStableRTCSecondsAsQ15 (0x80d11fc8): read twice until equal. */
+static int kdfu_rtc_now(struct i2c_client *c, u32 *now)
+{
+    u32 a, b;
+    int i, ret;
+
+    for (i = 0; i < 8; i++) {
+        ret = kdfu_rd32(c, D1972_RTC_COUNT, &a);
+        if (!ret)
+            ret = kdfu_rd32(c, D1972_RTC_COUNT, &b);
+        if (ret)
+            return ret;
+        if (a == b) {
+            *now = a;
+            return 0;
+        }
+    }
+    return -EIO;
+}
+
+static int apple_pmu_go_hib(struct i2c_client *c, unsigned int secs)
+{
+    u32 now, at;
+    int i, v, ret;
+
+    ret = kdfu_rtc_now(c, &now);
+    if (ret)
+        return ret;
+    at = now + max(secs, 1u);
+    ret = kdfu_wr(c, D1972_RTC_ALARM_CTRL, 0x01);
+    for (i = 0; !ret && i < 4; i++)
+        ret = kdfu_wr(c, D1972_RTC_ALARM + i, at >> (8 * i));
+    if (!ret)
+        ret = kdfu_wr(c, D1972_RTC_ALARM_CTRL, 0x41);
+    for (i = 0; !ret && i < ARRAY_SIZE(d1972_off_masks); i++) {
+        v = kdfu_rd(c, D1972_EVENTS + i);
+        if (v < 0)
+            ret = v;
+    }
+    if (!ret)
+        ret = kdfu_update(c, D1972_HIB_CTRL, 0xff, 0x80);
+    for (i = 0; !ret && i < ARRAY_SIZE(d1972_off_masks); i++)
+        ret = kdfu_wr(c, D1972_SLEEP_MASKS + i, d1972_off_masks[i]);
+    if (ret)
+        return ret;
+    pr_emerg("apple-pmu-i2c: pmu go hib (RTC %#x, wake at %#x)\n", now, at);
+    ret = kdfu_update(c, D1972_BOOT_FLAGS, 0x2f, 0x80);
+    if (!ret)
+        ret = kdfu_update(c, D1972_STANDBY, 0xff, 0x02);
+    return ret;
+}
+
+static int apple_pmu_kdfu_restart(struct sys_off_data *data)
+{
+    struct apple_pmu_i2c *pmu = data->cb_data;
+    void *image = READ_ONCE(kdfu_image);
+    u8 valid[APPLE_S5L_SLEEP_VALID_LEN];
+    phys_addr_t pa;
+    int ret;
+
+    if (!data->cmd || strcmp(data->cmd, "kdfu") || !image)
+        return NOTIFY_DONE;
+    if (apple_s5l_sleep_valid(valid) || !memchr_inv(valid, 0, sizeof(valid))) {
+        pr_emerg("apple-pmu-i2c: kdfu: no iBoot sleep value at reset page +0x90, plain restart\n");
+        return NOTIFY_DONE;
+    }
+    pa = virt_to_phys(image);
+    pr_emerg("apple-pmu-i2c: kdfu: %zu-byte image at %pa, RTC wake in %u s\n",
+             kdfu_len, &pa, kdfu_wake);
+
+    apple_wdt_rearm(KDFU_WDT_SECS);
+    flush_cache_all();
+    ret = apple_s5l_prepare_sleep_reset(pa);
+    if (!ret)
+        ret = apple_pmu_go_hib(to_i2c_client(pmu->dev), kdfu_wake);
+    if (ret) {
+        pr_emerg("apple-pmu-i2c: kdfu: sleep request failed (%d), restarting\n", ret);
+        return NOTIFY_DONE;
+    }
+    /* _ml_arm_sleep's end: the PMU takes the SoC down under us. */
+    dsb(sy);
+    for (;;)
+        wfe();
+    return NOTIFY_DONE;
+}
+
+/* Write: the image, whole, in one write(2).  Read: what is armed. */
+static ssize_t kdfu_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+    u8 valid[APPLE_S5L_SLEEP_VALID_LEN];
+    void *img, *old;
+    size_t alloc, old_alloc;
+    phys_addr_t pa;
+
+    if (*ppos)
+        return -ESPIPE;
+    if (len < SZ_4K || len > KDFU_MAX_IMAGE)
+        return -EINVAL;
+    if (apple_s5l_sleep_valid(valid))
+        return -ENODEV;
+    if (!memchr_inv(valid, 0, sizeof(valid)))
+        return -ENOKEY;     /* LLB would not resume: nothing to sleep for */
+
+    alloc = PAGE_ALIGN(len);
+    img = alloc_pages_exact(alloc, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
+    if (!img)
+        return -ENOMEM;
+    if (copy_from_user(img, ubuf, len)) {
+        free_pages_exact(img, alloc);
+        return -EFAULT;
+    }
+    if (((u8 *)img)[3] != 0xea) {    /* an ARM "b", as an iBoot image starts */
+        free_pages_exact(img, alloc);
+        return -ENOEXEC;
+    }
+    pa = virt_to_phys(img);
+    __cpuc_flush_dcache_area(img, alloc);
+    outer_flush_range(pa, pa + alloc);
+
+    mutex_lock(&kdfu_lock);
+    old = kdfu_image;
+    old_alloc = kdfu_alloc;
+    kdfu_len = len;
+    kdfu_alloc = alloc;
+    WRITE_ONCE(kdfu_image, img);
+    mutex_unlock(&kdfu_lock);
+    if (old)
+        free_pages_exact(old, old_alloc);
+
+    pr_info("apple-pmu-i2c: kdfu: %zu-byte image at %pa; reboot kdfu sleeps into it\n", len, &pa);
+    *ppos = len;
+    return len;
+}
+
+static ssize_t kdfu_read(struct file *f, char __user *ubuf, size_t len, loff_t *ppos)
+{
+    u8 valid[APPLE_S5L_SLEEP_VALID_LEN];
+    char buf[192];
+    phys_addr_t pa;
+    int n;
+
+    mutex_lock(&kdfu_lock);
+    if (kdfu_image) {
+        pa = virt_to_phys(kdfu_image);
+        n = scnprintf(buf, sizeof(buf), "armed %zu bytes at %pa", kdfu_len, &pa);
+    } else {
+        n = scnprintf(buf, sizeof(buf), "disarmed");
+    }
+    mutex_unlock(&kdfu_lock);
+    n += scnprintf(buf + n, sizeof(buf) - n, " wake %us", kdfu_wake);
+    if (apple_s5l_sleep_valid(valid))
+        n += scnprintf(buf + n, sizeof(buf) - n, " sleep-valid none\n");
+    else
+        n += scnprintf(buf + n, sizeof(buf) - n, " sleep-valid %*phN\n",
+                       (int)sizeof(valid), valid);
+    return simple_read_from_buffer(ubuf, len, ppos, buf, n);
+}
+
+static const struct file_operations kdfu_fops = {
+    .owner  = THIS_MODULE,
+    .open   = simple_open,
+    .read   = kdfu_read,
+    .write  = kdfu_write,
+};
+
+static void apple_pmu_kdfu_init(struct apple_pmu_i2c *pmu)
+{
+    struct dentry *dir = debugfs_create_dir("apple-pmu", NULL);
+    int ret;
+
+    debugfs_create_file("kdfu", 0600, dir, pmu, &kdfu_fops);
+    ret = devm_register_sys_off_handler(pmu->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_HIGH,
+                                        apple_pmu_kdfu_restart, pmu);
+    if (ret)
+        dev_warn(pmu->dev, "no kdfu restart: %d\n", ret);
+}
+#else
+static void apple_pmu_kdfu_init(struct apple_pmu_i2c *pmu) { }
+#endif
 
 /*
  * The PMU's GPIOs, as far as Linux needs them: outputs, their level in bit 1
@@ -380,6 +668,8 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
                                                 apple_pmu_power_off, pmu);
         if (ret)
             dev_warn(&i2c->dev, "no power-off: %d\n", ret);
+        if (info->kdfu)
+            apple_pmu_kdfu_init(pmu);
     }
 
     if (info->gpio_cfg && info->ngpio && of_property_read_bool(node, "gpio-controller")) {

@@ -39,6 +39,7 @@
 #include <linux/clocksource.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -50,6 +51,7 @@
 #include <linux/reboot.h>
 #include <linux/seq_file.h>
 #include <linux/sched_clock.h>
+#include <linux/soc/apple/s5l-sleep.h>
 #include <linux/watchdog.h>
 
 #include <asm/delay.h>
@@ -260,15 +262,29 @@ static int apple_wdt_restart(struct sys_off_data *data)
  * someone holds the buttons.  So the bite is armed 10 s ahead before any of
  * that runs; the restart handler then brings it forward to 1 ms.
  */
+/*
+ * The bite, @secs from now, armed whatever state the watchdog was in.  Also
+ * the fallback of a system sleep (kDFU): if the PMU never takes the SoC down,
+ * this resets it and LLB, finding no PMU wake, boots normally.
+ */
+void apple_wdt_rearm(unsigned int secs)
+{
+	u32 now, ctrl;
+
+	if (!wdt_base)
+		return;
+	now = readl_relaxed(wdt_base + WDT_CUR_TIME);
+	ctrl = of_machine_is_compatible("apple,s5l8950x") ?
+		(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN) : WDT_CTRL_RESET_EN;
+	writel_relaxed(now + secs * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
+	writel(ctrl, wdt_base + WDT_CTRL);
+}
+EXPORT_SYMBOL_GPL(apple_wdt_rearm);
+
 static int apple_wdt_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	if (action == SYS_RESTART || action == SYS_POWER_OFF || action == SYS_HALT) {
-		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
-		u32 ctrl = of_machine_is_compatible("apple,s5l8950x") ?
-			(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN) : WDT_CTRL_RESET_EN;
-
-		writel_relaxed(now + 10 * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
-		writel(ctrl, wdt_base + WDT_CTRL);
+		apple_wdt_rearm(10);
 		pr_info("%s: the watchdog will reset the machine in 10 s at the latest\n",
 			action == SYS_RESTART ? "restart" : action == SYS_POWER_OFF ? "power off" : "halt");
 	}

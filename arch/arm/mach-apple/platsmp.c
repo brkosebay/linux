@@ -31,12 +31,14 @@
 
 #include <linux/bits.h>
 #include <linux/cpu_pm.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/smp.h>
+#include <linux/soc/apple/s5l-sleep.h>
 
 #include <asm/barrier.h>
 #include <asm/cacheflush.h>
@@ -234,6 +236,56 @@ static int apple_cpu_kill(unsigned int cpu)
 	return 1;
 }
 #endif
+
+/*
+ * System sleep (S5L8950X): what has to be in the reset page when the PMU
+ * hibernates the SoC and LLB brings it back.
+ *
+ * XNU's _ml_arm_sleep (iOS 8.4.1 N42, 0x800a96ec) parks the other cores,
+ * cleans the caches, copies the 8 bytes "XSOMPSUS" to reset page +0x80 and
+ * ends in DSB, WFE.  On the wake LLB (0x10018e54) sees D1972 0xb0 & 0xd0 ==
+ * 0x80, then (0x1001ac80) compares +0x80/+0x84 with "XSOM"/"PSUS" and the 16
+ * bytes at +0x90 with the value iBEC put there when it loaded the kernel
+ * (0xbff20dc0: "iBootSleepValid\0", or that string AES-encrypted with a
+ * UID-derived key on a fused part), clears the token and jumps to physical 0,
+ * the alias of this page, with the MMU and caches off.  Our trampoline at +0
+ * then goes to @target.
+ */
+#define RESET_PAGE_SLEEP_TOKEN	0x80
+#define RESET_PAGE_SLEEP_VALID	0x90
+
+int apple_s5l_sleep_valid(u8 valid[APPLE_S5L_SLEEP_VALID_LEN])
+{
+	if (!tramp)
+		return -ENODEV;
+	memcpy_fromio(valid, tramp + RESET_PAGE_SLEEP_VALID, APPLE_S5L_SLEEP_VALID_LEN);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_s5l_sleep_valid);
+
+/*
+ * With interrupts off on CPU0, the other cores stopped (smp_send_stop()):
+ * power them off as XNU's sleep does (EnableCore(0), here the PMGR stop of
+ * apple_cpu_kill()), point the trampoline at @target and write the token.
+ */
+int apple_s5l_prepare_sleep_reset(phys_addr_t target)
+{
+	unsigned int cpu, this = smp_processor_id();
+
+	if (!tramp || !pmgr_base)
+		return -ENODEV;
+	if (core_mask(this) != BIT(0))
+		return -EBUSY;	/* LLB resumes CPU0 only */
+	for_each_possible_cpu(cpu)
+		if (cpu != this)
+			writel(core_mask(cpu), pmgr_base + PMGR_CORE_STOP);
+	tramp_target(target);
+	writel_relaxed(0x4d4f5358, tramp + RESET_PAGE_SLEEP_TOKEN);	/* "XSOM" */
+	writel_relaxed(0x53555350, tramp + RESET_PAGE_SLEEP_TOKEN + 4);	/* "PSUS" */
+	dsb(sy);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_s5l_prepare_sleep_reset);
 
 static const struct smp_operations apple_s5l_smp_ops __initconst = {
 	.smp_prepare_cpus	= apple_smp_prepare_cpus,
