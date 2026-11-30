@@ -50,6 +50,28 @@ config APPLE_AOP_T8010
 
 	  Say 'y' or 'm' here if you have an A9- or A10-based iPad or iPhone.
 
+config APPLE_AOP_SPUAPP
+	tristate "Apple AOP SPUApp service (iPhone 7 Home button haptics)"
+	depends on APPLE_AOP_T8010
+	help
+	  The service of the iPhone 7's Always-On Processor through which the
+	  application processor prepares the Home button's click: the enable
+	  and clock of the haptics FPGA, the amplifier descriptions and a
+	  simulated press for tests.
+
+	  Say 'y' or 'm' here if you have an iPhone 7 or 7 Plus.
+
+config APPLE_MAGGIE
+	tristate "Apple Maggie haptics FPGA (iPhone 7)"
+	depends on SPI && OF && APPLE_AOP_SPUAPP
+	help
+	  The FPGA that drives the Taptic Engine of the iPhone 7 for the Home
+	  button's click. This driver loads its bitstream and writes the fixed
+	  part of its configuration. It does not write the calibration yet, so
+	  the actuator stays still.
+
+	  Say 'y' or 'm' here if you have an iPhone 7 or 7 Plus.
+
 config APPLE_MESA
 	tristate "Apple Mesa (Touch ID) sensor"
 	depends on SPI && OF && REGULATOR

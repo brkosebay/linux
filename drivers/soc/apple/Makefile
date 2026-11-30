@@ -16,6 +16,9 @@ apple-tunable-y = tunable.o
 
 obj-$(CONFIG_APPLE_AOP_T8010) += apple-aop.o
 
+obj-$(CONFIG_APPLE_AOP_SPUAPP) += aop-spuapp.o
+obj-$(CONFIG_APPLE_MAGGIE) += maggie.o
+
 obj-$(CONFIG_APPLE_MESA) += apple-mesa.o
 apple-aop-y := aop.o
 
