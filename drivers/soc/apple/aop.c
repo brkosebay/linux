@@ -123,7 +123,8 @@
 #define EPIC_SUBTYPE_REPORT_LAST	0xcf
 
 #define APPLE_AOP_MAX_CALLS		8
-#define APPLE_AOP_CALL_TIMEOUT		msecs_to_jiffies(1000)
+/* iOS's AppleSPU waits 10 s for a service's reply */
+#define APPLE_AOP_CALL_TIMEOUT		msecs_to_jiffies(10000)
 
 /* Service properties */
 #define APPLE_AOP_PROPERTY_MAX		64
@@ -676,6 +677,9 @@ static void apple_aop_handle(struct apple_aop_ep *ep, u32 channel, const void *m
 		if (subtype == EPIC_SUBTYPE_RETCODE || subtype == EPIC_SUBTYPE_STRING ||
 		    subtype == EPIC_SUBTYPE_RETCODE_PAYLOAD)
 			apple_aop_reply(ep, le16_to_cpu(hdr->tag), data, len);
+		else
+			dev_warn(ep->aop->dev, "endpoint 0x%02x: reply subtype 0x%x tag %u, %zu bytes\n",
+				 ep->index, subtype, le16_to_cpu(hdr->tag), len);
 		break;
 	default:
 		dev_dbg(ep->aop->dev, "endpoint 0x%02x: category 0x%x subtype 0x%x\n",
