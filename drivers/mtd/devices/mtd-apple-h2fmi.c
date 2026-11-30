@@ -110,12 +110,12 @@ MODULE_PARM_DESC(sdr_reset,
  * programs, the same engine and FIFO in the other direction (iBEC only
  * transmits through the FMI sequencer, so this pairing is inferred).
  * Without the CDMA window and "apple,dma-channels" in the node, PIO.
- * Off until it has run on a phone: the FTL's own first reads then stay PIO,
- * and a test turns CDMA on with a PIO result to compare against.
+ * On by default since the iPhone 5 installs of 2026-11-30 ran reads and
+ * programs by CDMA (dma=3); 0 brings back PIO.
  */
 #define H2FMI_DMA_READ		BIT(0)
 #define H2FMI_DMA_PROGRAM	BIT(1)
-static unsigned int dma;
+static unsigned int dma = H2FMI_DMA_READ | H2FMI_DMA_PROGRAM;
 module_param(dma, uint, 0644);
 MODULE_PARM_DESC(dma, "Move page data by CDMA: bit 0 reads, bit 1 programs (0: PIO)");
 
@@ -168,7 +168,7 @@ static void h2fmi_count(ulong *us, ulong *n, ktime_t start)
  * one command list, make one FIL call and look only at the per-operation
  * status; iBEC's write path takes status 79 alone.  Runtime-writable.
  */
-static bool verify = true;
+static bool verify = false;
 module_param(verify, bool, 0644);
 MODULE_PARM_DESC(verify,
 		 "Read before and after each program and after each erase (1, test rungs); 0: the status alone decides, as iOS's PPNVFL and iBEC do");

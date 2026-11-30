@@ -213,7 +213,8 @@ enum sftl_claim_owner {
 	SFTL_CLAIM_LANDING,
 };
 
-static bool reclaim;
+/* On by default: without it an iPhone 5 install runs out of blank blocks (2026-11-30). */
+static bool reclaim = true;
 module_param(reclaim, bool, 0444);
 MODULE_PARM_DESC(reclaim, "Reserve checkpoint space and reclaim certified N42 data blocks");
 
@@ -2154,9 +2155,10 @@ module_param(read_cache_misses, ulong, 0644);
  * Stripes (K5a): user writes of more than one NAND page program up to
  * program_batch pages of the open block at once, one per lane, through the
  * provider's program_pages, which runs the two buses at the same time.
- * 1 (default): one page at a time, as before.
+ * 4 (default, one page per lane, as iOS queues several per bus); 1: one page
+ * at a time, as before.
  */
-static unsigned int program_batch = 1;
+static unsigned int program_batch = 4;
 module_param(program_batch, uint, 0644);
 MODULE_PARM_DESC(program_batch,
 		 "NAND pages a user write programs at once, one per lane (1: one at a time; at most 4)");
