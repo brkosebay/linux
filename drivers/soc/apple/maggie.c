@@ -21,8 +21,12 @@
  * Everything here is read from the iOS 15.8.8 kernel (see
  * docs/iphone7/haptic-click-re.md in the linux-a9 workspace) and has not run
  * on a phone. Not read: the SPI mode and clock rate (the device tree gives
- * those of an iCE40's configuration port), and the units of iOS's two delays
- * around the reset (the iCE40 minimums are used).
+ * those of an iCE40's configuration port). iOS holds the reset 200 ns and
+ * waits 800 us after it; the delays here are longer.
+ *
+ * Module parameter stop_after ends the bring-up after a given step (see
+ * enum maggie_step), each step being logged before it runs. The default, 0,
+ * binds the device and touches nothing.
  *
  * Firmware file: the payload of Apple's AppleMaggieFirmwareImage.im4p, which
  * is the bitstream followed by six bytes: 0x22, the expected CRC (two bytes,
@@ -57,6 +61,33 @@
 #define MAGGIE_REG_STATUS1		0x7002
 #define MAGGIE_REG_FAULTS		0x7050
 
+/*
+ * Bring-up steps. Each is logged before it touches the hardware, and
+ * "stop_after" ends the sequence, successfully, after the given step.
+ */
+enum maggie_step {
+	MAGGIE_STEP_BIND,	/* no GPIO, no SPI, no AOP call */
+	MAGGIE_STEP_RESET_GPIO,
+	MAGGIE_STEP_DONE_GPIO,
+	MAGGIE_STEP_FIRMWARE,
+	MAGGIE_STEP_SPI_FIRST,
+	MAGGIE_STEP_RESET_RELEASE,
+	MAGGIE_STEP_IMAGE,
+	MAGGIE_STEP_CRC,
+	MAGGIE_STEP_WAKE_DONE,
+	MAGGIE_STEP_AOP_MCLK,
+	MAGGIE_STEP_AOP_ENABLE,
+	MAGGIE_STEP_REGISTERS,
+};
+
+/* Positive: the sequence was ended on purpose by stop_after. */
+#define MAGGIE_STOPPED			1
+
+static unsigned int stop_after = MAGGIE_STEP_BIND;
+module_param(stop_after, uint, 0644);
+MODULE_PARM_DESC(stop_after,
+		 "end the bring-up after this step (0 = bind only, 11 = all; default 0)");
+
 struct maggie {
 	struct spi_device *spi;
 	struct device *spuapp;
@@ -71,6 +102,17 @@ struct maggie {
 	u16 crc_read, crc_expected;
 	u16 dbg_reg;
 };
+
+/* Log step @n before it runs; false if stop_after says to end before it. */
+static bool maggie_step(struct maggie *m, unsigned int n, const char *what)
+{
+	if (n > READ_ONCE(stop_after)) {
+		dev_info(&m->spi->dev, "stopped after step %u (stop_after)\n", n - 1);
+		return false;
+	}
+	dev_info(&m->spi->dev, "step %u: %s\n", n, what);
+	return true;
+}
 
 /* iOS: clock first, then enable; the other way round to switch off. */
 static int maggie_power(struct maggie *m, bool on)
@@ -119,6 +161,7 @@ static int maggie_xfer(struct maggie *m, const void *tx, void *rx, size_t len, b
 static int maggie_download(struct maggie *m, const u8 *image, size_t len, u16 crc)
 {
 	struct spi_controller *ctlr = m->spi->controller;
+	bool selected = false;
 	u8 *buf;
 	size_t off;
 	u32 word;
@@ -132,14 +175,26 @@ static int maggie_download(struct maggie *m, const u8 *image, size_t len, u16 cr
 
 	/* Reset with the chip select low puts the FPGA into SPI slave loading. */
 	gpiod_set_value_cansleep(m->reset, 1);
+	ret = MAGGIE_STOPPED;
+	if (!maggie_step(m, MAGGIE_STEP_SPI_FIRST,
+			 "first SPI transfer: chip select 1 low, one zero byte"))
+		goto out;
 	buf[0] = 0;
+	selected = true;
 	ret = maggie_xfer(m, buf, NULL, 1, true);
 	if (ret)
 		goto out;
+	/* iOS: IOPause(200) (ns) here and IODelay(800) (us) after the release. */
 	usleep_range(200, 300);
+	ret = MAGGIE_STOPPED;
+	if (!maggie_step(m, MAGGIE_STEP_RESET_RELEASE, "release reset (GPIO 22)"))
+		goto out;
 	gpiod_set_value_cansleep(m->reset, 0);
 	usleep_range(1200, 1500);
 
+	ret = MAGGIE_STOPPED;
+	if (!maggie_step(m, MAGGIE_STEP_IMAGE, "bitstream, in 4096-byte transfers"))
+		goto out;
 	for (off = 0; off < len; off += MAGGIE_CHUNK) {
 		size_t n = min_t(size_t, len - off, MAGGIE_CHUNK);
 
@@ -149,6 +204,9 @@ static int maggie_download(struct maggie *m, const u8 *image, size_t len, u16 cr
 			goto out;
 	}
 
+	ret = MAGGIE_STOPPED;
+	if (!maggie_step(m, MAGGIE_STEP_CRC, "CRC command and read-back"))
+		goto out;
 	buf[0] = 0x22;
 	buf[1] = crc >> 8;
 	buf[2] = crc;
@@ -178,6 +236,9 @@ static int maggie_download(struct maggie *m, const u8 *image, size_t len, u16 cr
 			 crc);
 
 	/* Wake-up */
+	ret = MAGGIE_STOPPED;
+	if (!maggie_step(m, MAGGIE_STEP_WAKE_DONE, "wake-up commands, poll done (GPIO 26)"))
+		goto out;
 	memcpy(buf, "\x7e\xaa\x99\x7e\x01\x0b", 6);
 	ret = maggie_xfer(m, buf, NULL, 6, true);
 	if (ret)
@@ -200,9 +261,12 @@ static int maggie_download(struct maggie *m, const u8 *image, size_t len, u16 cr
 		msleep(10);
 	}
 out:
-	/* Release the chip select. */
-	buf[0] = 0;
-	maggie_xfer(m, buf, NULL, 1, false);
+	/* Release the chip select, if a transfer took it. */
+	if (selected) {
+		dev_info(&m->spi->dev, "releasing chip select: one zero byte\n");
+		buf[0] = 0;
+		maggie_xfer(m, buf, NULL, 1, false);
+	}
 	spi_bus_unlock(ctlr);
 	kfree(buf);
 	return ret;
@@ -308,9 +372,32 @@ static int maggie_configure(struct maggie *m)
 	int len, ret, i;
 
 	lockdep_assert_held(&m->lock);
-	ret = maggie_power(m, true);
+	if (m->power) {
+		dev_err(dev, "AOP clock and enable still held by an earlier stop\n");
+		return -EBUSY;
+	}
+
+	/*
+	 * maggie_power() by hand, one step per AOP call. A stop leaves what
+	 * was switched on switched on: that is the state under test.
+	 */
+	if (!maggie_step(m, MAGGIE_STEP_AOP_MCLK, "AOP: master clock on (SPUApp 0xd0 = 1)"))
+		return MAGGIE_STOPPED;
+	ret = apple_spuapp_mclk(m->spuapp, true);
 	if (ret)
 		return ret;
+	if (!maggie_step(m, MAGGIE_STEP_AOP_ENABLE, "AOP: Maggie enable on (SPUApp 0xd1 = 1)"))
+		return MAGGIE_STOPPED;
+	ret = apple_spuapp_maggie_enable(m->spuapp, true);
+	if (ret) {
+		apple_spuapp_mclk(m->spuapp, false);
+		return ret;
+	}
+	m->power = 1;
+
+	if (!maggie_step(m, MAGGIE_STEP_REGISTERS,
+			 "register writes: coefficients, fixed values, safe state"))
+		return MAGGIE_STOPPED;
 
 	coef = of_get_property(dev->of_node, "apple,maggie-coefficients", &len);
 	if (coef && len >= 2 && !(len & 1)) {
@@ -368,6 +455,10 @@ static int maggie_load(struct maggie *m)
 	int ret, i;
 	u16 crc;
 
+	if (!m->reset || !m->done)
+		return -ENODEV;
+	if (!maggie_step(m, MAGGIE_STEP_FIRMWARE, "read " MAGGIE_FIRMWARE))
+		return MAGGIE_STOPPED;
 	ret = request_firmware(&fw, MAGGIE_FIRMWARE, dev);
 	if (ret) {
 		dev_err(dev, "no firmware %s: %d\n", MAGGIE_FIRMWARE, ret);
@@ -390,7 +481,7 @@ static int maggie_load(struct maggie *m)
 	m->loaded = false;
 	for (i = 1; i <= MAGGIE_DOWNLOAD_TRIES; i++) {
 		ret = maggie_download(m, fw->data, len, crc);
-		if (!ret)
+		if (ret >= 0)	/* loaded, or ended by stop_after */
 			break;
 		dev_warn(dev, "bitstream download failed (try %d): %d\n", i, ret);
 	}
@@ -399,7 +490,7 @@ static int maggie_load(struct maggie *m)
 		dev_info(dev, "bitstream loaded (%zu bytes), DONE high, CRC %#06x %s\n", len,
 			 m->crc_read, m->crc_ok ? "ok" : "MISMATCH");
 		ret = maggie_configure(m);
-		if (ret)
+		if (ret < 0)
 			dev_err(dev, "configuration failed: %d\n", ret);
 	}
 	mutex_unlock(&m->lock);
@@ -505,7 +596,7 @@ static ssize_t maggie_reload_write(struct file *file, const char __user *ubuf, s
 	if (!on)
 		return -EINVAL;
 	ret = maggie_load(m);
-	return ret ? ret : count;
+	return ret < 0 ? ret : count;
 }
 
 static const struct file_operations maggie_reload_fops = {
@@ -545,13 +636,6 @@ static int maggie_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
-	m->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(m->reset))
-		return dev_err_probe(dev, PTR_ERR(m->reset), "no reset GPIO\n");
-	m->done = devm_gpiod_get(dev, "done", GPIOD_IN);
-	if (IS_ERR(m->done))
-		return dev_err_probe(dev, PTR_ERR(m->done), "no done GPIO\n");
-
 	m->debugfs = debugfs_create_dir("apple-maggie", NULL);
 	debugfs_create_file("status", 0400, m->debugfs, m, &maggie_status_fops);
 	debugfs_create_file("reg", 0600, m->debugfs, m, &maggie_reg_fops);
@@ -560,9 +644,23 @@ static int maggie_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
+	if (!maggie_step(m, MAGGIE_STEP_BIND, "bound, nothing touched"))
+		return 0;
+
+	if (!maggie_step(m, MAGGIE_STEP_RESET_GPIO, "reset GPIO 22: output, reset released"))
+		return 0;
+	m->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(m->reset))
+		return dev_err_probe(dev, PTR_ERR(m->reset), "no reset GPIO\n");
+	if (!maggie_step(m, MAGGIE_STEP_DONE_GPIO, "done GPIO 26: input"))
+		return 0;
+	m->done = devm_gpiod_get(dev, "done", GPIOD_IN);
+	if (IS_ERR(m->done))
+		return dev_err_probe(dev, PTR_ERR(m->done), "no done GPIO\n");
+
 	/* A failed download leaves the device bound, for "reload" and "status". */
 	ret = maggie_load(m);
-	if (ret)
+	if (ret < 0)
 		dev_err(dev, "Maggie not running: %d\n", ret);
 	return 0;
 }
