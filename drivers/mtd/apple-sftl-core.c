@@ -201,7 +201,8 @@ enum sftl_media_kind {
 /* Media certification belongs to one cold scan and its selected generation. */
 struct sftl_reclaim_pool {
 	DECLARE_BITMAP(gc_pending, SFTL_MAX_SUBBLOCKS); /* pinned until verified save */
-	DECLARE_BITMAP(gc_skip, SFTL_MAX_SUBBLOCKS); /* unsupported donor or batch landing */
+	DECLARE_BITMAP(gc_landings, SFTL_MAX_SUBBLOCKS); /* protected for the batch */
+	DECLARE_BITMAP(gc_unsupported, SFTL_MAX_SUBBLOCKS); /* current donor state */
 	u32 gc_site, gc_landing, gc_count; /* batch checkpoint and current copy destination */
 	u64 oldest_base;
 	/* Cold-scan evidence for the next checkpoint. Writes invalidate it. */
@@ -239,6 +240,11 @@ MODULE_PARM_DESC(reclaim_runtime_retired, "Closed N42 data blocks retired during
 MODULE_PARM_DESC(reclaim_runtime_claimed, "Runtime-retired N42 blocks successfully erased for reuse");
 
 static ulong gc_victims, gc_pages_moved, gc_retired;
+static ulong gc_unsupported_marked, gc_skipped_unsupported;
+module_param(gc_unsupported_marked, ulong, 0444);
+module_param(gc_skipped_unsupported, ulong, 0444);
+MODULE_PARM_DESC(gc_unsupported_marked, "Donors marked after a block-specific collection failure");
+MODULE_PARM_DESC(gc_skipped_unsupported, "Victim selections that skipped at least one marked donor");
 module_param(gc_victims, ulong, 0444);
 module_param(gc_pages_moved, ulong, 0444);
 module_param(gc_retired, ulong, 0444);
@@ -340,6 +346,13 @@ struct apple_sftl {
 	DECLARE_BITMAP(linux_erased, SFTL_MAX_SUBBLOCKS);
 	DECLARE_BITMAP(fallback_live, SFTL_MAX_SUBBLOCKS);
 };
+
+static void sftl_set_role(struct apple_sftl *sftl, u32 block, u8 role)
+{
+	if (sftl->pool && sftl->roles[block] != role)
+		__clear_bit(block, sftl->pool->gc_unsupported);
+	sftl->roles[block] = role;
+}
 
 static bool sftl_writer_enabled(const struct apple_sftl *sftl)
 {
@@ -625,6 +638,7 @@ static void sftl_count_range(struct apple_sftl *sftl, u32 address, u32 length, b
 	while (length) {
 		u32 block = address / stride, count = min(length, stride - address % stride);
 
+		__clear_bit(block, sftl->pool->gc_unsupported);
 		if (add) {
 			sftl->pool->valid[block] += count;
 		} else {
@@ -1309,7 +1323,7 @@ static int sftl_load_block_roles(struct apple_sftl *sftl, const u8 *meta, const 
 				return SFTL_BAD(sftl, -EBADMSG, "block roles: block %u is context with %u live", block, live);
 			if ((role == SFTL_CLEAN_FREE || role == SFTL_DIRTY_FREE) && live)
 				role = 0;
-			sftl->roles[block] = role;
+			sftl_set_role(sftl, block, role);
 			sftl->block_flags[block] = payload[1];
 			sftl->wear[block] = get_unaligned_le16(payload + 6);
 		} else {
@@ -2540,7 +2554,7 @@ static int sftl_ios_replay(struct apple_sftl *sftl, struct sftl_ios_scan *ios)
 			 */
 			if (role <= SFTL_OPEN_DATA || role == SFTL_DIRTY_FREE) {
 				__set_bit(block, sftl->pool->runtime_data);
-				sftl->roles[block] = SFTL_CLOSED_DATA;
+				sftl_set_role(sftl, block, SFTL_CLOSED_DATA);
 				sftl->block_flags[block] = blk->flags;
 			}
 		}
@@ -2577,7 +2591,7 @@ static void sftl_retire_boot_data(struct apple_sftl *sftl)
 			__clear_bit(block, sftl->pool->boot_retired);
 			continue;
 		}
-		sftl->roles[block] = SFTL_DIRTY_FREE;
+		sftl_set_role(sftl, block, SFTL_DIRTY_FREE);
 		/* A verified old BTOC supplies the effective flags during certification. */
 		sftl->block_flags[block] = 0;
 	}
@@ -3644,8 +3658,10 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, u16 lanes,
 	    lanes != sftl->lanes[block] ||
 	    (sftl->native_context && test_bit(block, sftl->unknown_lane_flags)))
 		return -EPERM;
-	if (sftl->pool)
+	if (sftl->pool) {
+		__clear_bit(block, sftl->pool->gc_unsupported);
 		__set_bit(block, sftl->pool->media_changed);
+	}
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
 		if (!(lanes & BIT(lane)))
 			continue;
@@ -3741,7 +3757,7 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			break;
 		}
 		if (sftl->native_context) {
-			sftl->roles[block] = SFTL_CLEAN_FREE;
+			sftl_set_role(sftl, block, SFTL_CLEAN_FREE);
 			sftl->wear[block]++;
 		}
 		*claimed = block;
@@ -3857,7 +3873,7 @@ static void sftl_retire_runtime(struct apple_sftl *sftl, u32 block)
 	    block == sftl->append_block || block == sftl->spare || block == pool->context_site ||
 	    !sftl_reuse_permitted(sftl, block))
 		return;
-	sftl->roles[block] = sftl->block_flags[block] > 1 ? SFTL_DIRTY_FREE : SFTL_ERASE_PENDING;
+	sftl_set_role(sftl, block, sftl->block_flags[block] > 1 ? SFTL_DIRTY_FREE : SFTL_ERASE_PENDING);
 	__clear_bit(block, sftl->used);
 	__set_bit(block, pool->runtime_retired);
 	pool->lanes[block] = sftl->lanes[block];
@@ -4095,7 +4111,7 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 		sftl->failed = true;
 		return ret;
 	}
-	sftl->roles[block] = SFTL_CLEAN_FREE;
+	sftl_set_role(sftl, block, SFTL_CLEAN_FREE);
 	sftl->wear[block]++;
 	__set_bit(block, sftl->linux_erased);
 	if (pool) {
@@ -4109,9 +4125,9 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 				pool->context_claimed = true;
 			else
 				pool->gc_claimed = true;
-			sftl->roles[block] = SFTL_CONTEXT;
+			sftl_set_role(sftl, block, SFTL_CONTEXT);
 		} else {
-			sftl->roles[block] = SFTL_OPEN_DATA;
+			sftl_set_role(sftl, block, SFTL_OPEN_DATA);
 		}
 		__clear_bit(block, pool->runtime_data);
 		if (test_and_clear_bit(block, pool->runtime_retired))
@@ -4316,6 +4332,8 @@ static void sftl_adopt_checkpoint(struct apple_sftl *sftl, struct apple_sftl *co
 		sftl->pool->context_site = 0;
 		sftl_hold_context(sftl, false);
 	}
+	if (sftl->pool)
+		bitmap_zero(sftl->pool->gc_unsupported, SFTL_MAX_SUBBLOCKS);
 }
 
 /* The native base lists capacity allocated to this generation. Retirement
@@ -4839,7 +4857,7 @@ static int sftl_close_block(struct apple_sftl *sftl)
 		return ret;
 	sftl->append_block = U32_MAX;
 	if (sftl->pool) {
-		sftl->roles[block] = SFTL_CLOSED_DATA;
+		sftl_set_role(sftl, block, SFTL_CLOSED_DATA);
 		sftl->block_flags[block] = meta[1];
 		__set_bit(block, sftl->pool->runtime_data);
 		sftl_retire_runtime(sftl, block);
@@ -4889,7 +4907,7 @@ static int sftl_give_up(struct apple_sftl *sftl, u32 address, const u8 *data,
 		 address, err, block);
 	__set_bit(block, sftl->abandoned);
 	if (sftl->pool)
-		sftl->roles[block] = SFTL_ABANDONED_DATA;
+		sftl_set_role(sftl, block, SFTL_ABANDONED_DATA);
 	sftl->append_block = U32_MAX;
 	sftl->evacuate = true;
 	return SFTL_RETRY;
@@ -5136,6 +5154,7 @@ static u32 sftl_gc_pick(struct apple_sftl *sftl, u32 room)
 {
 	struct sftl_reclaim_pool *pool = sftl->pool;
 	u32 block, best = 0, min_score = U32_MAX;
+	bool skipped = false;
 
 	for (block = 1; block < sftl_data_limit(sftl); block++) {
 		u32 capacity = sftl_slots(sftl, sftl->lanes[block]);
@@ -5147,18 +5166,24 @@ static u32 sftl_gc_pick(struct apple_sftl *sftl, u32 room)
 		    (!test_bit(block, pool->runtime_data) && !test_bit(block, sftl->old_closed)) ||
 		    block == sftl->append_block || block == sftl->spare ||
 		    block == pool->context_site || block == pool->gc_site ||
-		    test_bit(block, pool->gc_skip) || test_bit(block, pool->gc_pending) ||
+		    test_bit(block, pool->gc_landings) || test_bit(block, pool->gc_pending) ||
 		    test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
 		    test_bit(block, sftl->unknown_lane_flags) || test_bit(block, sftl->abandoned) ||
 		    test_bit(block, sftl->head_unread) || test_bit(block, sftl->torn) ||
 		    test_bit(block, sftl->fallback_live) || sftl->wear[block] >= 0xfffe)
 			continue;
+		if (test_bit(block, pool->gc_unsupported)) {
+			skipped = true;
+			continue;
+		}
 		score = valid * sftl_stride(sftl) / capacity;
 		if (score < min_score || (score == min_score && sftl->wear[block] < sftl->wear[best])) {
 			best = block;
 			min_score = score;
 		}
 	}
+	if (skipped)
+		gc_skipped_unsupported++;
 	return best;
 }
 
@@ -5183,14 +5208,14 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 		ret = sftl_verify_closed(sftl, &donor, deadline, true, footer, &flags);
 		kvfree(footer);
 		if (ret)
-			goto out;
+			goto check_donor;
 	}
 	ret = sftl_collect_keys(sftl, block, &keys, &count);
 	if (ret)
 		goto out;
 	if (count != before) {
 		ret = -EBADMSG;
-		goto out;
+		goto check_donor;
 	}
 	/* Suppress runtime retirement even for replay-only donors until their
 	 * last replacement and the batched context have both been verified.
@@ -5202,25 +5227,36 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 			break;
 		}
 		ret = sftl_load_move(sftl, keys, count, moved, block);
-		if (!ret)
-			ret = sftl_append_once(sftl, sftl->move, sftl->move_oob, true, block);
 		if (ret)
 			break;
+		ret = sftl_append_once(sftl, sftl->move, sftl->move_oob, true, block);
+		if (ret)
+			goto unpin;
 		moved += min(4U, count - moved);
 	}
 	if (!ret && (pool->valid[block] || sftl_block_mapped(sftl, block)))
 		ret = -EBADMSG;
-	if (ret) {
-		__clear_bit(block, pool->gc_pending);
-	} else {
+	if (!ret) {
 		sftl->block_flags[block] = flags;
 		pool->gc_count++;
+		goto out;
 	}
+check_donor:
+	/* Only the donor's format, metadata or mapped address rules it out.
+	 * Resource, transport and landing failures say nothing about it.
+	 */
+	if (ret == -EOPNOTSUPP || ret == -EBADMSG || ret == -ERANGE) {
+		__set_bit(block, pool->gc_unsupported);
+		gc_unsupported_marked++;
+	}
+unpin:
+	__clear_bit(block, pool->gc_pending);
 out:
 	kvfree(keys);
 	gc_pages_moved += moved;
-	pr_debug("apple-sftl: gc block=%u valid=%u moved=%u ms=%u ret=%d\n",
-		block, before, moved, jiffies_to_msecs(jiffies - started), ret);
+	if (!(gc_victims % 64))
+		pr_debug("apple-sftl: gc block=%u valid=%u moved=%u ms=%u ret=%d\n",
+			 block, before, moved, jiffies_to_msecs(jiffies - started), ret);
 	return ret;
 }
 
@@ -5247,14 +5283,15 @@ static int sftl_gc_service(struct apple_sftl *sftl, unsigned long deadline)
 			return 0;
 		if (ret == SFTL_RETRY)
 			return -EIO;
-		if (sftl->failed || (ret != -EOPNOTSUPP && ret != -EBADMSG && ret != -ETIMEDOUT))
+		if (sftl->failed)
 			return ret;
 		/* A deadline after some copies leaves the donor intact and
 		 * smaller. Its next pass gathers keys from the current map.
 		 */
 		if (ret == -ETIMEDOUT)
 			return 0;
-		__set_bit(block, pool->gc_skip);
+		if (!test_bit(block, pool->gc_unsupported))
+			return ret;
 		if (time_after_eq(jiffies, deadline))
 			return 0;
 	}
@@ -5378,7 +5415,7 @@ again:
 	if (!pressure || !pool->gc_site)
 		return 0;
 	pool->gc_landing = landing;
-	__set_bit(landing, pool->gc_skip);
+	__set_bit(landing, pool->gc_landings);
 	copy_deadline = jiffies + SFTL_GC_TIMEOUT;
 	if (!mandatory)
 		return sftl_gc_service(sftl, copy_deadline);
@@ -5413,9 +5450,9 @@ park:
 	if (sftl->append_block == landing) {
 		sftl->append_block = U32_MAX;
 		if (sftl->append_position)
-			sftl->roles[landing] = SFTL_ABANDONED_DATA;
+			sftl_set_role(sftl, landing, SFTL_ABANDONED_DATA);
 		else
-			sftl->roles[landing] = SFTL_CLEAN_FREE;
+			sftl_set_role(sftl, landing, SFTL_CLEAN_FREE);
 	}
 	return ret;
 }
@@ -6259,7 +6296,7 @@ verify_error:
 		if (!cold->pool->lanes[final_site])
 			goto bad;
 		for_each_set_bit(block, sftl->pool->gc_pending, sftl_data_limit(sftl)) {
-			cold->roles[block] = SFTL_CLOSED_DATA;
+			sftl_set_role(cold, block, SFTL_CLOSED_DATA);
 			cold->block_flags[block] = sftl->block_flags[block];
 			__set_bit(block, cold->pool->runtime_data);
 			__clear_bit(block, cold->pool->boot_retired);
@@ -6286,7 +6323,7 @@ verify_error:
 		/* The replacement table preceded retirement of the old site.
 		 * Carry its successful erase into the next ordinary checkpoint.
 		 */
-		sftl->roles[old_site] = SFTL_CLEAN_FREE;
+		sftl_set_role(sftl, old_site, SFTL_CLEAN_FREE);
 		sftl->block_flags[old_site] = 0;
 		sftl->wear[old_site]++;
 		__set_bit(old_site, sftl->linux_erased);
