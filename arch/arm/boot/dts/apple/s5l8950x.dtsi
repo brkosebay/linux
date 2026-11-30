@@ -201,8 +201,8 @@
 		 * them.  An unregistered gate keeps the state iBoot left.
 		 */
 		/*
-		 * CDMA (ADT id 0x31, index 0x1f).  No Linux driver claims it yet,
-		 * so no board should enable it: it must stay as iBoot left it.
+		 * CDMA (ADT id 0x31, index 0x1f).  The flash controller holds
+		 * it for its page data; a board enables it with the NAND.
 		 */
 		cdma_ps: cdma-ps@f10107c {
 			compatible = "apple,s5l8940x-pmgr-clk-gate";
@@ -491,6 +491,14 @@
 		 * ADT's seventh window, the FMI DLL at 0x1000000 (0x10 bytes),
 		 * is not used by the driver and not mapped.
 		 *
+		 * The seventh window here is CDMA (ADT /arm-io/cdma, 0x7000000),
+		 * which moves the page data.  The ADT node has no dma-channels;
+		 * iBEC's h2fmi has them fixed (table at 0xbff42c3c): FMI0 data
+		 * FIFO 0x31200014 on channel 5, request 0, FMI1 data FIFO
+		 * 0x31300014 on channel 7, request 2 (the metadata FIFOs at
+		 * +0x18, channels 6 and 8, requests 1 and 3, are not used).
+		 * Without the window and apple,dma-channels the driver uses PIO.
+		 *
 		 * Read-only: "apple,s5l8950x-fmi" has no program or erase path
 		 * and never resets the packages to SDR without
 		 * mtd_apple_h2fmi.sdr_reset=1.  Never add apple,s5l8940x-fmi as
@@ -504,10 +512,12 @@
 			      <0x1280000 0x1000>,	/* ECC0 */
 			      <0x1300000 0x1000>,	/* FMI1 */
 			      <0x1340000 0x1000>,	/* FMC1 */
-			      <0x1380000 0x1000>;	/* ECC1 */
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0x7000000 0x2d000>;	/* CDMA */
 			interrupts = <33>, <34>;
 			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
-				 <&fmi1_bch_ps>, <&fmi_dll_ps>;
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>, <&cdma_ps>;
+			apple,dma-channels = <5 0>, <7 2>;
 			status = "disabled";
 		};
 

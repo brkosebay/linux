@@ -78,6 +78,11 @@
 	status = "okay";
 };
 
+/* CDMA moves the NAND's page data (the flash controller holds this gate). */
+&cdma_ps {
+	status = "okay";
+};
+
 &nand {
 	status = "okay";
 };

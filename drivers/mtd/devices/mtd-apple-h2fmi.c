@@ -34,11 +34,13 @@
 #include <linux/clk-provider.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
+#include <linux/mm.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/panic.h>
@@ -97,6 +99,28 @@ static bool sdr_reset;
 module_param(sdr_reset, bool, 0444);
 MODULE_PARM_DESC(sdr_reset,
 		 "Allow a NAND reset to SDR on platforms that do not do it by default (S5L8950X)");
+
+/*
+ * Page data by CDMA instead of the PIO FIFO.  Bit 0: page reads, the
+ * sequence of iBEC's raw page receive (h2fmi_read_raw_page).  Bit 1: page
+ * programs, the same engine and FIFO in the other direction (iBEC only
+ * transmits through the FMI sequencer, so this pairing is inferred).
+ * Without the CDMA window and "apple,dma-channels" in the node, PIO.
+ * Off until it has run on a phone: the FTL's own first reads then stay PIO,
+ * and a test turns CDMA on with a PIO result to compare against.
+ */
+#define H2FMI_DMA_READ		BIT(0)
+#define H2FMI_DMA_PROGRAM	BIT(1)
+static unsigned int dma;
+module_param(dma, uint, 0644);
+MODULE_PARM_DESC(dma, "Move page data by CDMA: bit 0 reads, bit 1 programs (0: PIO)");
+
+/* Data-phase time and pages, [0] PIO and [1] CDMA, for measuring a flight. */
+static ulong xfer_read_us[2], xfer_read_pages[2], xfer_prog_us[2], xfer_prog_pages[2];
+module_param_array(xfer_read_us, ulong, NULL, 0644);
+module_param_array(xfer_read_pages, ulong, NULL, 0644);
+module_param_array(xfer_prog_us, ulong, NULL, 0644);
+module_param_array(xfer_prog_pages, ulong, NULL, 0644);
 
 #define H2FMI_BUSES		2
 #define H2FMI_PAGE_MASK		(H2FMI_PAGE_DATA - 1)
@@ -161,6 +185,10 @@ struct h2fmi_bus {
 	void __iomem *ecc;
 	struct mutex lock;	/* one command sequence on this bus at a time */
 	u8 *page;		/* one raw page; only touched under lock */
+	__le32 *cmds;		/* CDMA command list; NULL: PIO only */
+	dma_addr_t cmds_bus;
+	u32 fifo;		/* bus address of FMI_DATA */
+	u32 dma_ch, dma_req;
 	struct h2fmi_geometry geometry;
 	u32 if_ctrl;		/* SDR timing restored by every software reset */
 	bool sdr;		/* this driver reset the package to SDR */
@@ -221,6 +249,7 @@ struct h2fmi {
 	/* Panic a while after the controller stopped, where nothing can reset it. */
 	struct delayed_work stop_panic;
 	struct h2fmi_bus bus[H2FMI_BUSES];
+	void __iomem *cdma;
 	struct mtd_info *mtd;
 	struct h2fmi_die *die;
 	unsigned int ndies;
@@ -395,19 +424,142 @@ static int h2fmi_pio_read(struct h2fmi *fmi, struct h2fmi_bus *b,
 	return 0;
 }
 
+static void h2fmi_cdma_clock(struct h2fmi *fmi, struct h2fmi_bus *b, bool on)
+{
+	writel(BIT(b->dma_ch % 32),
+	       fmi->cdma + (on ? CDMA_CLK_ON : CDMA_CLK_OFF) + 4 * (b->dma_ch / 32));
+}
+
+/* dma_cancel: stop a channel that is still running, and gate it. */
+static void h2fmi_cdma_cancel(struct h2fmi *fmi, struct h2fmi_bus *b)
+{
+	void __iomem *ch = fmi->cdma + CDMA_CH(b->dma_ch);
+	u32 v;
+
+	h2fmi_cdma_clock(fmi, b, true);
+	if ((readl(ch + CDMA_CSR) & CDMA_CSR_STATE) == CDMA_CSR_RUNNING) {
+		writel(CDMA_CSR_ABORT, ch + CDMA_CSR);
+		if (readl_poll_timeout(ch + CDMA_CSR, v,
+				       (v & CDMA_CSR_STATE) != CDMA_CSR_RUNNING, 0, 10000))
+			dev_err(fmi->dev, "CDMA channel %u did not stop: CSR %08x\n",
+				b->dma_ch, v);
+	}
+	h2fmi_cdma_clock(fmi, b, false);
+}
+
 /*
- * h2fmi_ppn_read_data_out: 7A, then the bytes by PIO in runs of at most 0x400.
+ * One run of page data between the FMI FIFO and memory, in iBEC's order
+ * (0xbff063ac): start the channel (dma_execute_cmd, dma_continue_async),
+ * start the FMI, wait for its last sector, then for the channel, which
+ * iBEC polls for 2 s with the interrupt masked.  Caller holds b->lock and
+ * has mapped the memory.
+ */
+static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
+			 u32 len, bool tx, u32 config, u32 burst)
+{
+	void __iomem *ch = fmi->cdma + CDMA_CH(b->dma_ch);
+	u32 dcr, size, csr = 0;
+	int ret;
+
+	ret = h2fmi_cdma_dcr(b->dma_req, 4, burst, tx, &dcr);
+	if (!ret)
+		ret = h2fmi_data_size(len, &size);
+	if (!ret)
+		ret = h2fmi_cdma_commands(b->cmds, b->cmds_bus, addr, len, tx);
+	if (ret)
+		return ret;
+
+	h2fmi_cdma_clock(fmi, b, true);
+	writel(CDMA_CSR_ABORT, ch + CDMA_CSR);
+	writel(dcr, ch + CDMA_DCR);
+	writel(b->fifo, ch + CDMA_DAR);
+	writel(len, ch + CDMA_DBR);
+	writel(b->cmds_bus, ch + CDMA_CAR);
+	writel(CDMA_CSR_START, ch + CDMA_CSR);
+
+	writel(config, b->fmi + FMI_CONFIG);
+	writel(size, b->fmi + FMI_PIO_CONFIG);
+	writel(tx ? 5 : 3, b->fmi + FMI_CONTROL);
+	ret = h2fmi_wait(fmi, b->fmi, FMI_STATUS, 2, 2);
+	if (!ret)
+		ret = readl_poll_timeout(ch + CDMA_CSR, csr,
+					 csr & (CDMA_CSR_ERROR | CDMA_CSR_HALTED),
+					 0, 2000000);
+	if (!ret && ((csr & CDMA_CSR_ERROR) || readl(ch + CDMA_DBR)))
+		ret = -EIO;
+	if (ret) {
+		dev_err(fmi->dev,
+			"CDMA channel %u %s %u bytes failed (%d): CSR %08x DCR %08x DBR %08x MAR %08x CAR %08x ERR %08x, FMI status %08x fifo %08x\n",
+			b->dma_ch, tx ? "to FMI" : "from FMI", len, ret,
+			readl(ch + CDMA_CSR), readl(ch + CDMA_DCR),
+			readl(ch + CDMA_DBR), readl(ch + CDMA_MAR),
+			readl(ch + CDMA_CAR), readl(ch + CDMA_ERR),
+			readl(b->fmi + FMI_STATUS), readl(b->fmi + FMI_DMA_STATUS));
+		h2fmi_cdma_cancel(fmi, b);
+		return ret;
+	}
+	writel(CDMA_CSR_HALTED, ch + CDMA_CSR);
+	h2fmi_cdma_clock(fmi, b, false);
+	return 0;
+}
+
+/* CDMA moves whole raw pages only, and only out of the linear map. */
+static bool h2fmi_dma_ok(struct h2fmi_bus *b, const u8 *buf, u32 len,
+			 unsigned int direction)
+{
+	return (READ_ONCE(dma) & direction) && b->cmds &&
+	       len == H2FMI_PAGE_RAW && virt_addr_valid(buf) &&
+	       virt_addr_valid(buf + len - 1);
+}
+
+/*
+ * A raw page in, in the two runs of iBEC's h2fmi_read_raw_page
+ * (0xbff063ac): whole 1024-byte sectors with FMI_CONFIG 5 and bursts of 32
+ * words, then the rest as one short sector with FMI_CONFIG 0 and
+ * single-word requests.  iBEC takes the two lengths from its fmi state
+ * (+0x38 and +0x24 rounded up to words); here they are the 16384 and 64
+ * bytes the PIO path already splits a page into.
+ */
+static int h2fmi_dma_page_in(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *buf)
+{
+	dma_addr_t addr;
+	int ret;
+
+	addr = dma_map_single(fmi->dev, buf, H2FMI_PAGE_RAW, DMA_FROM_DEVICE);
+	if (dma_mapping_error(fmi->dev, addr))
+		return -ENOMEM;
+	ret = h2fmi_dma_run(fmi, b, addr, H2FMI_DMA_BODY, false, 5, 32);
+	if (!ret)
+		ret = h2fmi_dma_run(fmi, b, addr + H2FMI_DMA_BODY, H2FMI_DMA_TAIL,
+				    false, 0, 1);
+	dma_unmap_single(fmi->dev, addr, H2FMI_PAGE_RAW, DMA_FROM_DEVICE);
+	return ret;
+}
+
+/*
+ * h2fmi_ppn_read_data_out: 7A, then the bytes: a whole page by CDMA where
+ * the node has it, else by PIO in runs of at most 0x400.
  * FMI_PIO_CONFIG is (bytes << 8) | sectors.
  */
 static int h2fmi_data_out(struct h2fmi *fmi, struct h2fmi_bus *b,
 			  u8 *buf, u32 len)
 {
+	bool by_dma = h2fmi_dma_ok(b, buf, len, H2FMI_DMA_READ);
+	ktime_t start;
 	u32 off;
 	int ret;
 
 	ret = h2fmi_cmd1(fmi, b, 0x7a);
 	if (ret)
 		return ret;
+
+	start = ktime_get();
+	if (by_dma) {
+		ret = h2fmi_dma_page_in(fmi, b, buf);
+		if (ret)
+			return ret;
+		goto done;
+	}
 
 	for (off = 0; off < len; ) {
 		u32 n = min_t(u32, len - off, 0x400);
@@ -420,6 +572,11 @@ static int h2fmi_data_out(struct h2fmi *fmi, struct h2fmi_bus *b,
 		if (ret)
 			return ret;
 		off += nw;
+	}
+done:
+	if (len == H2FMI_PAGE_RAW) {
+		xfer_read_us[by_dma] += ktime_us_delta(ktime_get(), start);
+		xfer_read_pages[by_dma]++;
 	}
 	return 0;
 }
@@ -981,16 +1138,34 @@ static int h2fmi_write_address(struct h2fmi *fmi, struct h2fmi_bus *b,
 
 /* Same PIO FIFO used by iBEC's feature writer, with CONTROL=5 for data in.
  * Every chunk must finish before the next one or the program confirm.
+ * With dma bit 1, CDMA fills the FIFO for the sixteen whole sectors: the
+ * channel, FIFO, FMI_CONFIG 5 and burst iBEC's fmiss_ppn_write_multi
+ * transmits with (0xbff0afda), started by CONTROL=5 as here.  The last 64
+ * bytes stay PIO.
  */
 static int h2fmi_data_in(struct h2fmi *fmi, struct h2fmi_bus *b,
 			 const u8 *buffer, u32 length)
 {
-	u32 offset, index, value;
+	bool by_dma = h2fmi_dma_ok(b, buffer, length, H2FMI_DMA_PROGRAM);
+	ktime_t start = ktime_get();
+	u32 offset = 0, index, value;
 	int ret;
 
 	if (!length || length & 3)
 		return -EINVAL;
-	for (offset = 0; offset < length; ) {
+	if (by_dma) {
+		dma_addr_t addr = dma_map_single(fmi->dev, (void *)buffer,
+						 H2FMI_DMA_BODY, DMA_TO_DEVICE);
+
+		if (dma_mapping_error(fmi->dev, addr))
+			return -ENOMEM;
+		ret = h2fmi_dma_run(fmi, b, addr, H2FMI_DMA_BODY, true, 5, 32);
+		dma_unmap_single(fmi->dev, addr, H2FMI_DMA_BODY, DMA_TO_DEVICE);
+		if (ret)
+			return ret;
+		offset = H2FMI_DMA_BODY;
+	}
+	for (; offset < length; ) {
 		u32 bytes = min_t(u32, length - offset, 0x400);
 
 		writel(5, b->fmi + FMI_CONFIG);
@@ -1008,6 +1183,10 @@ static int h2fmi_data_in(struct h2fmi *fmi, struct h2fmi_bus *b,
 		if (ret)
 			return ret;
 		offset += bytes;
+	}
+	if (length == H2FMI_PAGE_RAW) {
+		xfer_prog_us[by_dma] += ktime_us_delta(ktime_get(), start);
+		xfer_prog_pages[by_dma]++;
 	}
 	return 0;
 }
@@ -1720,6 +1899,56 @@ static int h2fmi_clocks(struct h2fmi *fmi)
 	return 0;
 }
 
+/*
+ * CDMA for page data: the node's seventh window and one <channel request>
+ * pair per bus in "apple,dma-channels".  Anything missing leaves PIO.
+ */
+static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *cdma, *res;
+	u32 pair[2 * H2FMI_BUSES];
+	int i;
+
+	cdma = platform_get_resource(pdev, IORESOURCE_MEM, H2FMI_BUSES * 3);
+	if (!cdma || of_property_read_u32_array(dev->of_node, "apple,dma-channels",
+						pair, ARRAY_SIZE(pair))) {
+		dev_info(dev, "no CDMA in the node: page data by PIO\n");
+		return;
+	}
+	for (i = 0; i < H2FMI_BUSES; i++)
+		if (!pair[2 * i] || pair[2 * i + 1] > 0x3f ||
+		    CDMA_CH(pair[2 * i] + 1) > resource_size(cdma)) {
+			dev_warn(dev, "bad apple,dma-channels: page data by PIO\n");
+			return;
+		}
+	if (dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)))
+		return;
+	/* devm_ioremap, not _resource: the engine serves other blocks too. */
+	fmi->cdma = devm_ioremap(dev, cdma->start, resource_size(cdma));
+	if (!fmi->cdma)
+		return;
+	for (i = 0; i < H2FMI_BUSES; i++) {
+		struct h2fmi_bus *b = &fmi->bus[i];
+
+		res = platform_get_resource(pdev, IORESOURCE_MEM, i * 3);
+		b->fifo = res->start + FMI_DATA;
+		b->dma_ch = pair[2 * i];
+		b->dma_req = pair[2 * i + 1];
+		b->cmds = dmam_alloc_coherent(dev, 4 * CDMA_CMD_SIZE, &b->cmds_bus,
+					      GFP_KERNEL);
+		if (!b->cmds) {
+			fmi->bus[0].cmds = NULL;
+			dev_warn(dev, "no CDMA command memory: page data by PIO\n");
+			return;
+		}
+		dev_info(dev, "bus %d: CDMA channel %u, request %u, FIFO 0x%08x\n",
+			 i, b->dma_ch, b->dma_req, b->fifo);
+	}
+	dev_info(dev, "CDMA channel clocks 0x%08x, dma=%u\n",
+		 readl(fmi->cdma + CDMA_CLK_STATUS), dma);
+}
+
 static int h2fmi_probe(struct platform_device *pdev)
 {
 	const struct h2fmi_soc *soc;
@@ -1775,6 +2004,8 @@ static int h2fmi_probe(struct platform_device *pdev)
 		dev_info(&pdev->dev, "bus %d: FMC_ON=0x%08x IF_CTRL=0x%08x\n",
 			 i, readl(b->fmc + FMC_ON), readl(b->fmc + FMC_IF_CTRL));
 	}
+
+	h2fmi_dma_init(pdev, fmi);
 
 	/* Without iBoot's DDR state, bring both packages up in SDR first. */
 	if (readl(fmi->bus[0].fmc + FMC_ON) != FMC_ON_DDR ||

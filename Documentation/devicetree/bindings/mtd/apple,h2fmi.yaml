@@ -22,8 +22,11 @@ properties:
       - apple,s5l8950x-fmi
 
   reg:
+    description:
+      FMI, FMC and ECC of bus 0, then of bus 1. An optional seventh window
+      is the SoC's CDMA engine, which then moves the page data.
     minItems: 6
-    maxItems: 6
+    maxItems: 7
 
   interrupts:
     minItems: 2
@@ -32,10 +35,22 @@ properties:
   clocks:
     description:
       PMGR power-state gates the controller needs (on S5L8950X FMI0,
-      FMI0-BCH, FMI1, FMI1-BCH and FMI-DLL), switched on before any
-      register access.
+      FMI0-BCH, FMI1, FMI1-BCH and FMI-DLL, and CDMA where it is used),
+      switched on before any register access.
     minItems: 1
-    maxItems: 5
+    maxItems: 6
+
+  apple,dma-channels:
+    description:
+      One CDMA channel and request line per bus for the FMI data FIFO.
+      Needs the CDMA window in reg. Without it page data moves by PIO.
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    minItems: 2
+    maxItems: 2
+    items:
+      items:
+        - description: CDMA channel
+        - description: request line
 
 required:
   - compatible
