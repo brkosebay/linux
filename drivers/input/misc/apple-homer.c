@@ -3,26 +3,34 @@
  * Apple "Homer" solid-state Home button controller (iPhone 7 / 7 Plus)
  *
  * Homer is a small STM32 microcontroller behind UART7. It samples the
- * button's force sensor over I2C and decides press and release itself,
- * against two thresholds it holds. Its firmware and calibration live in its
- * own flash and are written by Apple's restore, never at boot. After reset it
- * sits in a loader that speaks the STM32 serial bootloader protocol and has
- * to be told to jump to the firmware.
+ * button's position sensor over I2C: two channels whose sum drops when the
+ * button is pushed in. Its firmware and calibration live in its own flash
+ * and are written by Apple's restore, never at boot. After reset it sits in
+ * a loader that speaks the STM32 serial bootloader protocol and has to be
+ * told to jump to the firmware.
  *
  * The firmware talks Apple's "HID transport over UART": framed packets with
  * get and set report requests from the host, and input reports from the
- * controller. Report 0x23 on interface 2 carries the force value of every
- * button decision; this driver turns it into KEY_HOMEPAGE, with the same
- * hysteresis the controller applies, and into ABS_PRESSURE on a second input
- * device.
+ * controller.
+ *
+ * The controller does not decide the press. It sends every sample to the
+ * haptics FPGA over SPI, and on iOS the press is decided behind that (which
+ * needs the FPGA and the AOP). Here the host reads the samples instead,
+ * either by polling report 0x20 on interface 1 or from the controller's
+ * sample stream (report 0x51, input report 0x50), tracks the resting level
+ * and turns a drop below it into KEY_HOMEPAGE, and the depth of the drop
+ * into ABS_PRESSURE on a second input device.
+ *
+ * Report 0x23 on interface 2 is not a force: it is the sensor's temperature
+ * in degrees Celsius, with a trip and a release limit the controller checks
+ * itself (72 and 57 by default). It is shown in sysfs and never changed.
  *
  * The firmware starts with its sensor asleep and no sample clock. On iOS the
- * haptics FPGA's side wakes it through a wake line (which needs the AOP);
- * here the host starts sampling itself through interface 1: sensor on
- * (report 0x15), samples per button decision (0x44), sample period (0x43).
+ * haptics FPGA's side wakes it through a wake line; here the host starts
+ * sampling itself through interface 1: sensor on (report 0x15), samples per
+ * temperature reading (0x44), sample period (0x43).
  *
- * The click is not made here: the controller reports the button state to
- * the haptics FPGA on its own, and that path needs the AOP.
+ * The click is not made here.
  */
 
 #include <linux/completion.h>
@@ -87,18 +95,32 @@
 #define HOMER_IFACE_CONTROL		1
 #define HOMER_REPORT_AFE_MODE		0x15	/* u8: 1 on, 2 off */
 #define HOMER_REPORT_SCAN_PERIOD	0x43	/* le16 us: 0 stops, else >= 125, needs mode 1 */
-#define HOMER_REPORT_SCAN_DIVIDER	0x44	/* le16, 0 or >= 4: a decision every (n - 1) samples */
+#define HOMER_REPORT_SCAN_DIVIDER	0x44	/* le16, 0 or >= 4: a temperature reading every (n - 1) samples */
+#define HOMER_REPORT_SAMPLE		0x20	/* get: s16 channel 0, channel 1, corrected sum */
+#define HOMER_REPORT_FRAME_MODE		0x51	/* u8: stream every sample as input report 0x50 */
+#define HOMER_REPORT_FRAME		0x50	/* input: mode, record size, count, records */
+#define HOMER_FRAME_RECORD		13	/* u8 seq, s16 ch0, ch1, u16 temp raw, aux, s16 sum, u16 temp median */
+#define HOMER_FRAME_SUM_OFFSET		9
 #define HOMER_AFE_ON			1
 #define HOMER_SCAN_PERIOD_MIN		125
 #define HOMER_SCAN_DIVIDER_MIN		4
 
-/* Interface 2 is the button */
+/*
+ * Interface 2 is the temperature monitor. The names keep the first reading
+ * of the firmware, in which the value was taken for the button's force.
+ */
 #define HOMER_IFACE_BUTTON		2
-#define HOMER_REPORT_FORCE		0x23	/* s8 force, u8 decision counter */
-#define HOMER_REPORT_RELEASE_THRESHOLD	0x24	/* s8 */
-#define HOMER_REPORT_PRESS_THRESHOLD	0x25	/* s8 */
-#define HOMER_REPORT_BUTTON_ENABLE	0x26	/* bool */
-#define HOMER_REPORT_FORCE_STREAM	0x27	/* bool */
+#define HOMER_REPORT_FORCE		0x23	/* s8 degrees Celsius, u8 reading counter */
+#define HOMER_REPORT_RELEASE_THRESHOLD	0x24	/* s8: over-temperature ends below this */
+#define HOMER_REPORT_PRESS_THRESHOLD	0x25	/* s8: over-temperature starts above this */
+#define HOMER_REPORT_BUTTON_ENABLE	0x26	/* bool: check the limits */
+#define HOMER_REPORT_FORCE_STREAM	0x27	/* bool: send 0x23 with every reading */
+
+#define HOMER_SOURCE_NONE		0
+#define HOMER_SOURCE_POLL		1
+#define HOMER_SOURCE_FRAMES		2
+#define HOMER_BASE_SHIFT		8	/* fixed point of the resting level */
+#define HOMER_HELD_MAX_MS		30000
 
 /* Raw frame log in debugfs */
 #define HOMER_LOG_ENTRIES		1024
@@ -108,9 +130,33 @@ static unsigned int scan_period_us = 2000;
 module_param(scan_period_us, uint, 0444);
 MODULE_PARM_DESC(scan_period_us, "Sensor sample period in microseconds (>= 125; 0 leaves sampling to the wake line)");
 
-static unsigned int scan_divider = HOMER_SCAN_DIVIDER_MIN;
+static unsigned int scan_divider = 500;
 module_param(scan_divider, uint, 0444);
-MODULE_PARM_DESC(scan_divider, "Controller report 0x44 (>= 4): one force value and button decision every (scan_divider - 1) samples");
+MODULE_PARM_DESC(scan_divider, "Controller report 0x44 (>= 4): one temperature reading every (scan_divider - 1) samples");
+
+static unsigned int press_source = HOMER_SOURCE_POLL;
+module_param(press_source, uint, 0444);
+MODULE_PARM_DESC(press_source, "Where the press comes from: 0 nowhere, 1 polled report 0x20, 2 the controller's sample stream (report 0x51; stops the temperature reports)");
+
+static unsigned int poll_ms = 20;
+module_param(poll_ms, uint, 0644);
+MODULE_PARM_DESC(poll_ms, "Poll interval for press_source=1 in milliseconds");
+
+static int press_delta = 16;
+module_param(press_delta, int, 0644);
+MODULE_PARM_DESC(press_delta, "Pressed when the sample sum is this far from its resting level (negative: the other direction)");
+
+static int release_delta = 9;
+module_param(release_delta, int, 0644);
+MODULE_PARM_DESC(release_delta, "Released when the sample sum is closer than this to its resting level");
+
+static unsigned int press_debounce = 2;
+module_param(press_debounce, uint, 0644);
+MODULE_PARM_DESC(press_debounce, "Values in a row beyond a threshold before the state changes");
+
+static unsigned int baseline_shift = 7;
+module_param(baseline_shift, uint, 0644);
+MODULE_PARM_DESC(baseline_shift, "The resting level follows the sum by 1/2^n of the difference per value, while not pressed");
 
 struct homer_log_entry {
 	u64 ns;
@@ -161,6 +207,17 @@ struct apple_homer {
 	s8 release;
 	s8 force;
 	bool pressed;
+
+	/* Press detection on the sample sum */
+	struct delayed_work poll_work;
+	bool have_base;
+	int base;		/* resting level << HOMER_BASE_SHIFT */
+	int sum;
+	int depth;
+	unsigned int run;
+	unsigned long pressed_since;
+	unsigned long samples;
+	unsigned long poll_errors;
 
 	/* Receive statistics, for debugfs */
 	unsigned long rx_bytes;
@@ -368,23 +425,68 @@ static int homer_bl_go(struct apple_homer *homer, u32 address)
 
 /* HID transport */
 
-/* Called with rx_lock held */
+/* Called with rx_lock held: a temperature reading */
 static void homer_report_force(struct apple_homer *homer, s8 force, u8 counter)
 {
-	bool pressed = homer->pressed;
-
 	if (homer->rx_force_reports++ && counter != (u8)(homer->last_counter + 1))
 		homer->rx_counter_gaps++;
 	homer->last_counter = counter;
 	homer->force = force;
+}
 
-	input_report_abs(homer->force_input, ABS_PRESSURE, force);
-	input_sync(homer->force_input);
+/*
+ * One value of the controller's sample sum (channel 0 + channel 1 - offset).
+ * Pushing the button moves it away from its resting level, downwards on the
+ * phones measured so far. The resting level follows the sum slowly while
+ * the button is up, and is taken anew if a press never ends. Called with
+ * rx_lock held.
+ */
+static void homer_sample(struct apple_homer *homer, int sum)
+{
+	unsigned int shift = min(baseline_shift, 16U);
+	int press = READ_ONCE(press_delta);
+	int release = READ_ONCE(release_delta);
+	bool pressed = homer->pressed;
+	int depth;
 
-	if (!pressed && force > homer->press)
-		pressed = true;
-	else if (pressed && force < homer->release)
+	homer->samples++;
+	homer->sum = sum;
+
+	if (!homer->have_base) {
+		homer->base = sum * (1 << HOMER_BASE_SHIFT);
+		homer->have_base = true;
+	}
+
+	depth = (homer->base >> HOMER_BASE_SHIFT) - sum;
+	if (press < 0) {
+		depth = -depth;
+		press = -press;
+		release = -release;
+	}
+	homer->depth = depth;
+
+	if (pressed ? depth < release : depth > press)
+		homer->run++;
+	else
+		homer->run = 0;
+
+	if (homer->run >= max(READ_ONCE(press_debounce), 1U)) {
+		pressed = !pressed;
+		homer->run = 0;
+		homer->pressed_since = jiffies;
+	}
+
+	if (!pressed) {
+		homer->base += ((sum * (1 << HOMER_BASE_SHIFT)) - homer->base) >> shift;
+	} else if (time_after(jiffies, homer->pressed_since +
+			      msecs_to_jiffies(HOMER_HELD_MAX_MS))) {
+		/* Not a finger: the resting level has moved */
+		homer->base = sum * (1 << HOMER_BASE_SHIFT);
 		pressed = false;
+	}
+
+	input_report_abs(homer->force_input, ABS_PRESSURE, clamp(depth, 0, 255));
+	input_sync(homer->force_input);
 
 	if (pressed == homer->pressed)
 		return;
@@ -392,6 +494,30 @@ static void homer_report_force(struct apple_homer *homer, s8 force, u8 counter)
 	homer->pressed = pressed;
 	input_report_key(homer->input, KEY_HOMEPAGE, pressed);
 	input_sync(homer->input);
+}
+
+/* Called with rx_lock held: ten samples; their mean is one value */
+static void homer_report_frame(struct apple_homer *homer, const u8 *data,
+			       unsigned int len)
+{
+	unsigned int count, i;
+	int total = 0;
+
+	if (len < 3 || data[1] != HOMER_FRAME_RECORD || !data[2])
+		return;
+
+	count = min_t(unsigned int, data[2], (len - 3) / HOMER_FRAME_RECORD);
+	if (!count)
+		return;
+
+	for (i = 0; i < count; i++) {
+		const u8 *rec = data + 3 + i * HOMER_FRAME_RECORD +
+				HOMER_FRAME_SUM_OFFSET;
+
+		total += (s16)(rec[0] | rec[1] << 8);
+	}
+
+	homer_sample(homer, total / (int)count);
 }
 
 /* Called with rx_lock held; payload is type, status, report, data */
@@ -421,6 +547,10 @@ static void homer_handle_frame(struct apple_homer *homer)
 	if (iface == HOMER_IFACE_BUTTON && payload[1] == 0 &&
 	    payload[2] == HOMER_REPORT_FORCE && len >= 5)
 		homer_report_force(homer, payload[3], payload[4]);
+	else if (iface == HOMER_IFACE_CONTROL && payload[1] == 0 &&
+		 payload[2] == HOMER_REPORT_FRAME &&
+		 press_source == HOMER_SOURCE_FRAMES)
+		homer_report_frame(homer, payload + 3, len - 3);
 }
 
 /* Called with rx_lock held */
@@ -617,7 +747,7 @@ static int homer_set_u16(struct apple_homer *homer, u8 iface, u8 report,
 
 /*
  * Start the controller's sampling from the host: sensor front end on, then
- * samples per button decision, then the sample period, which the firmware
+ * samples per temperature reading, then the sample period, which the firmware
  * refuses unless the front end is on. Called with the lock held.
  */
 static int homer_start_scan(struct apple_homer *homer)
@@ -654,7 +784,15 @@ static int homer_start_scan(struct apple_homer *homer)
 	if (ret)
 		goto err;
 
-	dev_dbg(dev, "sampling every %u us, a decision every %u samples\n",
+	/* RAM only in the controller; it stops the temperature reports */
+	if (press_source == HOMER_SOURCE_FRAMES) {
+		report = HOMER_REPORT_FRAME_MODE;
+		ret = homer_set_u8(homer, HOMER_IFACE_CONTROL, report, 1);
+		if (ret)
+			goto err;
+	}
+
+	dev_dbg(dev, "sampling every %u us, a temperature reading every %u samples\n",
 		scan_period_us, scan_divider - 1);
 	return 0;
 
@@ -669,7 +807,7 @@ static int homer_configure(struct apple_homer *homer)
 	u8 press, release;
 	int ret;
 
-	/* The firmware starts with its own thresholds (press 72, release 57) */
+	/* The firmware's own temperature limits (72 and 57 degrees Celsius) */
 	ret = homer_get_u8(homer, HOMER_IFACE_BUTTON,
 			   HOMER_REPORT_PRESS_THRESHOLD, &press);
 	if (ret)
@@ -693,6 +831,12 @@ static int homer_configure(struct apple_homer *homer)
 
 	/* Without sampling the button stays silent, but the link is fine */
 	homer_start_scan(homer);
+
+	/* The controller restarted: take the resting level anew */
+	spin_lock_irq(&homer->rx_lock);
+	homer->have_base = false;
+	homer->run = 0;
+	spin_unlock_irq(&homer->rx_lock);
 
 	return 0;
 }
@@ -768,6 +912,32 @@ static int homer_boot(struct apple_homer *homer)
 	return ret;
 }
 
+/* press_source=1: read the latest sample and feed the press detection */
+static void homer_poll_work(struct work_struct *work)
+{
+	struct apple_homer *homer =
+		container_of(to_delayed_work(work), struct apple_homer, poll_work);
+	unsigned int delay = clamp(READ_ONCE(poll_ms), 5U, 1000U);
+	u8 buf[6];
+	int ret;
+
+	mutex_lock(&homer->lock);
+	ret = homer_xfer(homer, HOMER_IFACE_CONTROL, HOMER_TYPE_GET,
+			 HOMER_REPORT_SAMPLE, buf, sizeof(buf), NULL);
+	mutex_unlock(&homer->lock);
+
+	spin_lock_irq(&homer->rx_lock);
+	if (ret)
+		homer->poll_errors++;
+	else
+		homer_sample(homer, (s16)(buf[4] | buf[5] << 8));
+	spin_unlock_irq(&homer->rx_lock);
+
+	/* A controller that does not answer is not asked 50 times a second */
+	schedule_delayed_work(&homer->poll_work,
+			      msecs_to_jiffies(ret ? 1000 : delay));
+}
+
 static void homer_reboot_work(struct work_struct *work)
 {
 	struct apple_homer *homer =
@@ -802,55 +972,47 @@ static irqreturn_t homer_reset_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static ssize_t force_show(struct device *dev, struct device_attribute *attr,
-			  char *buf)
+/* Degrees Celsius, from the controller's last reading */
+static ssize_t temperature_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
 {
 	struct apple_homer *homer = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf, "%d\n", READ_ONCE(homer->force));
 }
-static DEVICE_ATTR_RO(force);
+static DEVICE_ATTR_RO(temperature);
 
-static ssize_t thresholds_show(struct device *dev,
-			       struct device_attribute *attr, char *buf)
+/* The controller's over-temperature limits: "<start> <end>". Never written. */
+static ssize_t temperature_limits_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
 {
 	struct apple_homer *homer = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf, "%d %d\n", homer->press, homer->release);
 }
+static DEVICE_ATTR_RO(temperature_limits);
 
-/* "<press> <release>", in the controller's force units */
-static ssize_t thresholds_store(struct device *dev,
-				struct device_attribute *attr,
-				const char *buf, size_t count)
+/* Sample sum, its resting level, and how far the button is pushed in */
+static ssize_t deflection_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
 {
 	struct apple_homer *homer = dev_get_drvdata(dev);
-	int press, release, ret;
+	int sum, base, depth;
 
-	if (sscanf(buf, "%d %d", &press, &release) != 2)
-		return -EINVAL;
-	if (press < 1 || press > 127 || release < 0 || release >= press)
-		return -EINVAL;
+	spin_lock_irq(&homer->rx_lock);
+	sum = homer->sum;
+	base = homer->base >> HOMER_BASE_SHIFT;
+	depth = homer->depth;
+	spin_unlock_irq(&homer->rx_lock);
 
-	mutex_lock(&homer->lock);
-	ret = homer_set_u8(homer, HOMER_IFACE_BUTTON,
-			   HOMER_REPORT_RELEASE_THRESHOLD, release);
-	if (!ret)
-		ret = homer_set_u8(homer, HOMER_IFACE_BUTTON,
-				   HOMER_REPORT_PRESS_THRESHOLD, press);
-	if (!ret) {
-		homer->press = press;
-		homer->release = release;
-	}
-	mutex_unlock(&homer->lock);
-
-	return ret ?: count;
+	return sysfs_emit(buf, "%d %d %d\n", sum, base, depth);
 }
-static DEVICE_ATTR_RW(thresholds);
+static DEVICE_ATTR_RO(deflection);
 
 static struct attribute *homer_attrs[] = {
-	&dev_attr_force.attr,
-	&dev_attr_thresholds.attr,
+	&dev_attr_temperature.attr,
+	&dev_attr_temperature_limits.attr,
+	&dev_attr_deflection.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(homer);
@@ -924,15 +1086,21 @@ static int homer_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "app_mode %d\nrx_bytes %lu\nrx_junk %lu\nrx_frames %lu\n"
 		   "rx_hdr_errors %lu\nrx_csum_errors %lu\nforce_reports %lu\n"
 		   "counter_gaps %lu\nlast_counter %u\nforce %d\npressed %d\n"
-		   "press %d\nrelease %d\n",
+		   "press %d\nrelease %d\n"
+		   "samples %lu\npoll_errors %lu\nsum %d\nbase %d\ndepth %d\n",
 		   homer->app_mode, homer->rx_bytes, homer->rx_junk,
 		   homer->rx_frames, homer->rx_hdr_errors,
 		   homer->rx_csum_errors, homer->rx_force_reports,
 		   homer->rx_counter_gaps, homer->last_counter, homer->force,
-		   homer->pressed, homer->press, homer->release);
+		   homer->pressed, homer->press, homer->release,
+		   homer->samples, homer->poll_errors, homer->sum,
+		   homer->base >> HOMER_BASE_SHIFT, homer->depth);
 	spin_unlock_irqrestore(&homer->rx_lock, flags);
-	seq_printf(s, "scan_period_us %u\nscan_divider %u\n", scan_period_us,
-		   scan_divider);
+	/* force, press and release are the temperature and its two limits */
+	seq_printf(s, "scan_period_us %u\nscan_divider %u\npress_source %u\n"
+		   "poll_ms %u\npress_delta %d\nrelease_delta %d\n",
+		   scan_period_us, scan_divider, press_source, poll_ms,
+		   press_delta, release_delta);
 
 	return 0;
 }
@@ -1079,6 +1247,7 @@ static void homer_power_off(void *data)
 {
 	struct apple_homer *homer = data;
 
+	cancel_delayed_work_sync(&homer->poll_work);
 	cancel_work_sync(&homer->reboot_work);
 	gpiod_set_value_cansleep(homer->reset, 1);
 }
@@ -1100,6 +1269,7 @@ static int homer_probe(struct serdev_device *serdev)
 	init_waitqueue_head(&homer->bl_wait);
 	init_completion(&homer->resp_done);
 	INIT_WORK(&homer->reboot_work, homer_reboot_work);
+	INIT_DELAYED_WORK(&homer->poll_work, homer_poll_work);
 	serdev_device_set_drvdata(serdev, homer);
 
 	/* Only a debugging aid: the driver works without it */
@@ -1131,9 +1301,9 @@ static int homer_probe(struct serdev_device *serdev)
 	input_set_capability(homer->input, EV_KEY, KEY_HOMEPAGE);
 
 	/*
-	 * The force of every button decision, in the controller's calibrated
-	 * units (the thresholds are in the same units). A separate device, so
-	 * that the key device stays a plain keyboard for user space.
+	 * How far the button is pushed in, in sensor counts below the resting
+	 * level (press_delta is in the same units). A separate device, so that
+	 * the key device stays a plain keyboard for user space.
 	 */
 	homer->force_input = devm_input_allocate_device(dev);
 	if (!homer->force_input)
@@ -1142,7 +1312,7 @@ static int homer_probe(struct serdev_device *serdev)
 	homer->force_input->name = "Apple Home Button Force";
 	homer->force_input->phys = "apple-homer/input1";
 	homer->force_input->id.bustype = BUS_RS232;
-	input_set_abs_params(homer->force_input, ABS_PRESSURE, -128, 127, 0, 0);
+	input_set_abs_params(homer->force_input, ABS_PRESSURE, 0, 255, 0, 0);
 
 	serdev_device_set_client_ops(serdev, &homer_serdev_ops);
 	ret = devm_serdev_device_open(dev, serdev);
@@ -1182,8 +1352,11 @@ static int homer_probe(struct serdev_device *serdev)
 					     "cannot request the reset interrupt\n");
 	}
 
-	dev_info(dev, "Home button ready, press %d release %d\n",
-		 homer->press, homer->release);
+	if (press_source == HOMER_SOURCE_POLL)
+		schedule_delayed_work(&homer->poll_work, 0);
+
+	dev_info(dev, "Home button ready, press source %u, temperature limits %d/%d\n",
+		 press_source, homer->press, homer->release);
 
 	return 0;
 }
