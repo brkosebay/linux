@@ -69,6 +69,10 @@ struct apple_sftl_info {
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
+/* Scatter a completed 4 KiB chunk to request slot @index. NULL means zeros. */
+typedef void (*apple_sftl_copy_chunk)(void *priv, unsigned int index, const u8 *data);
+int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
+			  apple_sftl_copy_chunk copy, void *priv);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 #define APPLE_SFTL_WRITE_MAX 256	/* 4 KiB logical pages, 64 NAND pages */

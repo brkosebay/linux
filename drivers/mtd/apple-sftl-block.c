@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 
 #include "apple-sftl.h"
+#include "apple-sftl-provider.h"
 #include "apple-sftl-lwvm.h"
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST)
 #include "apple-n42-lwvm-alloc.h"
@@ -27,6 +28,7 @@ struct sftl_piece;
 
 struct sftl_disk {
 	struct apple_sftl *ftl;
+	struct apple_ppn *provider;
 	struct blk_mq_tag_set tags;
 	struct gendisk *disk;
 	struct mutex io_lock; /* serializes requests using buffer */
@@ -66,22 +68,25 @@ static ulong write_reads, write_reads_skipped;
 module_param(write_reads, ulong, 0644);
 module_param(write_reads_skipped, ulong, 0644);
 
-/* Request size: 2048 sectors (1 MiB) by default, 128 (64 KiB) before. */
 #define SFTL_WRITE_SECTORS (APPLE_SFTL_WRITE_MAX * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT))
-static unsigned int max_sectors = SFTL_WRITE_SECTORS;
+/* Two full N42 bus commands, 2 MiB per bus. */
+#define SFTL_READ_SECTORS (2U * APPLE_PPN_READ_MAX_PER_BUS * (APPLE_PPN_PAGE_SIZE / SECTOR_SIZE))
+#define SFTL_MAX_SECTORS ((SFTL_READ_SECTORS > SFTL_WRITE_SECTORS) ? \
+			  SFTL_READ_SECTORS : SFTL_WRITE_SECTORS)
+static unsigned int max_sectors = SFTL_MAX_SECTORS;
 module_param(max_sectors, uint, 0444);
-MODULE_PARM_DESC(max_sectors, "Largest request in 512-byte sectors (128..2048)");
+MODULE_PARM_DESC(max_sectors, "Largest request in 512-byte sectors (128..8192)");
 
 static void sftl_set_limits(struct queue_limits *limits)
 {
-	unsigned int sectors = clamp_t(unsigned int, max_sectors, 128, SFTL_WRITE_SECTORS);
+	unsigned int sectors = clamp(max_sectors, 128U, SFTL_MAX_SECTORS);
 
 	limits->max_hw_sectors = sectors;
 	/* 4 KiB segments: enough of them to fill a whole request. */
 	limits->max_segments = max_t(unsigned int, BLK_MAX_SEGMENTS,
 				     sectors / (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT));
-	/* One NAND page, the program unit. */
-	limits->io_opt = APPLE_PPN_PAGE_SIZE;
+	/* blk_apply_bdi_limits derives readahead from twice io_opt. */
+	limits->io_opt = round_down(sectors << SECTOR_SHIFT, SFTL_LOGICAL_BYTES);
 }
 
 /*
@@ -89,7 +94,7 @@ static void sftl_set_limits(struct queue_limits *limits)
  * A pieced partition passes its LwVM part: each 4 KiB page is looked up in
  * the chunk map, so a request can cross chunks in any order.
  */
-static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
+static int sftl_read_single_request(struct sftl_disk *sftl, struct request *request,
 			     const struct apple_sftl_lwvm_part *part)
 {
 	struct req_iterator iterator;
@@ -127,6 +132,106 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 		}
 	}
 	return 0;
+}
+
+/* Save a cursor at each logical page boundary. Rows may finish out of
+ * request order, and even a single 4 KiB chunk can span multiple bios.
+ */
+struct sftl_read_target {
+	struct bio *bio;
+	struct bvec_iter iter;
+	unsigned int offset, length;
+};
+
+static void sftl_copy_read_chunk(void *priv, unsigned int index, const u8 *data)
+{
+	const struct sftl_read_target *target = (struct sftl_read_target *)priv + index;
+	struct bvec_iter iter = target->iter;
+	struct bio *bio = target->bio;
+	unsigned int left = target->length, offset = target->offset;
+
+	while (left) {
+		struct bio_vec bv;
+		unsigned int n;
+		void *mapped;
+
+		while (!iter.bi_size) {
+			bio = bio->bi_next;
+			iter = bio->bi_iter;
+		}
+		bv = bio_iter_iovec(bio, iter);
+		n = min(left, bv.bv_len);
+		mapped = kmap_local_page(bv.bv_page);
+		if (data)
+			memcpy(mapped + bv.bv_offset, data + offset, n);
+		else
+			memset(mapped + bv.bv_offset, 0, n);
+		kunmap_local(mapped);
+		bio_advance_iter_single(bio, &iter, n);
+		left -= n;
+		offset += n;
+	}
+}
+
+static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
+			     const struct apple_sftl_lwvm_part *part)
+{
+	u64 pos = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
+	unsigned int offset = pos & (SFTL_LOGICAL_BYTES - 1);
+	unsigned int left = blk_rq_bytes(request), n = DIV_ROUND_UP(offset + left,
+								    SFTL_LOGICAL_BYTES);
+	struct sftl_read_target *targets;
+	struct bio *bio = request->bio;
+	struct bvec_iter iter;
+	unsigned int i;
+	u32 *logical;
+	int ret = -ENOMEM;
+
+	if (n <= 1 || !apple_sftl_provider_can_batch(sftl->provider))
+		return sftl_read_single_request(sftl, request, part);
+	targets = kvmalloc_array(n, sizeof(*targets), GFP_NOIO);
+	logical = kvmalloc_array(n, sizeof(*logical), GFP_NOIO);
+	if (!targets || !logical)
+		goto out;
+	iter = bio->bi_iter;
+	for (i = 0; i < n; i++) {
+		u64 source = pos;
+		unsigned int length = min(left, SFTL_LOGICAL_BYTES - offset);
+		unsigned int advance = length;
+
+		if (part && apple_sftl_lwvm_map(part, pos, &source)) {
+			ret = -EIO;
+			goto out;
+		}
+		logical[i] = source >> 12;
+		targets[i] = (struct sftl_read_target) {
+			.bio = bio, .iter = iter, .offset = offset, .length = length,
+		};
+		while (advance) {
+			unsigned int bytes = min(advance, iter.bi_size);
+
+			if (!bytes && !bio->bi_next) {
+				ret = -EIO;
+				goto out;
+			}
+			bio_advance_iter(bio, &iter, bytes);
+			advance -= bytes;
+			if (!iter.bi_size && bio->bi_next) {
+				bio = bio->bi_next;
+				iter = bio->bi_iter;
+			}
+		}
+		pos += length;
+		left -= length;
+		offset = 0;
+	}
+	ret = apple_sftl_read_multi(sftl->ftl, logical, n, sftl_copy_read_chunk, targets);
+out:
+	kvfree(logical);
+	kvfree(targets);
+	if (ret == -EOPNOTSUPP || ret == -ENOMEM)
+		return sftl_read_single_request(sftl, request, part);
+	return ret;
 }
 
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
@@ -201,8 +306,8 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 	return apple_sftl_write_multi(sftl->ftl, first, sftl->buffer, count);
 }
 
-/* Preserve untouched sectors at both ends and collect up to one full
- * 1 MiB request (64 physical programs) per call. Request segments can
+/* Preserve untouched sectors at both ends and collect up to one
+ * 1 MiB batch (64 physical programs) per call. Request segments can
  * split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
@@ -609,6 +714,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	if (!sftl)
 		return -ENOMEM;
 	mutex_init(&sftl->io_lock);
+	sftl->provider = provider;
 	/* The provider accepts virtually contiguous page data. */
 	sftl->buffer = kvmalloc(APPLE_SFTL_WRITE_MAX * SFTL_LOGICAL_BYTES, GFP_KERNEL);
 	if (!sftl->buffer) {
