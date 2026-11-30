@@ -32,10 +32,12 @@
 
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
@@ -54,6 +56,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 
 #include "mtd-apple-h2fmi.h"
 
@@ -121,6 +124,75 @@ module_param_array(xfer_read_us, ulong, NULL, 0644);
 module_param_array(xfer_read_pages, ulong, NULL, 0644);
 module_param_array(xfer_prog_us, ulong, NULL, 0644);
 module_param_array(xfer_prog_pages, ulong, NULL, 0644);
+
+/*
+ * Status waits, [0] program/erase (79 and its 77/7D) and [1] reads: count,
+ * time and, for interrupt waits, misses (the interrupt did not come in time
+ * and the poll took over).  Erases are counted apart from programs.
+ */
+static ulong xfer_wait_us[2], xfer_waits[2], xfer_irq_waits[2], xfer_irq_misses;
+static ulong xfer_erases, xfer_erase_us, xfer_stripes, xfer_stripe_pages, xfer_stripe_us;
+module_param_array(xfer_wait_us, ulong, NULL, 0644);
+module_param_array(xfer_waits, ulong, NULL, 0644);
+module_param_array(xfer_irq_waits, ulong, NULL, 0644);
+module_param(xfer_irq_misses, ulong, 0644);
+module_param(xfer_erases, ulong, 0644);
+module_param(xfer_erase_us, ulong, 0644);
+module_param(xfer_stripes, ulong, 0644);
+module_param(xfer_stripe_pages, ulong, 0644);
+module_param(xfer_stripe_us, ulong, 0644);
+/* The buses can run at once (program_pages): counters are updated under this. */
+static DEFINE_SPINLOCK(h2fmi_stats_lock);
+
+static void h2fmi_count(ulong *us, ulong *n, ktime_t start)
+{
+	ulong delta = ktime_us_delta(ktime_get(), start);
+
+	spin_lock(&h2fmi_stats_lock);
+	*us += delta;
+	(*n)++;
+	spin_unlock(&h2fmi_stats_lock);
+}
+
+/*
+ * verify=1 (default, the test rungs): a page is programmed only after it
+ * reads back erased and is read back and compared after the program; every
+ * page of an erased block is read back blank, and SFTL checks an erased
+ * block blank again.  verify=0 judges a program or an erase by the
+ * package's status alone, as iOS does: the 12H321 PPNVFL's program
+ * (0x80de1d00, SFTL vtable +0x20) and erase (0x80de1a10, +0xc) each build
+ * one command list, make one FIL call and look only at the per-operation
+ * status; iBEC's write path takes status 79 alone.  Runtime-writable.
+ */
+static bool verify = true;
+module_param(verify, bool, 0644);
+MODULE_PARM_DESC(verify,
+		 "Read before and after each program and after each erase (1, test rungs); 0: the status alone decides, as iOS's PPNVFL and iBEC do");
+
+/*
+ * Status waits on the FMC interrupt, as iBEC does (h2fmi_wait_status,
+ * 0xbff05b04, waits on an event the ISR at 0xbff060fc signals).  Bit 0:
+ * program and erase status, bit 1: read status.  0: poll, the flown path.
+ * The interrupt is requested at probe only when this is non-zero at boot;
+ * the bits can be changed at runtime after that.  After a miss the driver
+ * goes back to polling for the rest of the boot.
+ */
+#define H2FMI_IRQ_MUTATE	BIT(0)
+#define H2FMI_IRQ_READ		BIT(1)
+static unsigned int irq_wait;
+module_param(irq_wait, uint, 0644);
+MODULE_PARM_DESC(irq_wait,
+		 "Wait for NAND status on the FMC interrupt: bit 0 program/erase, bit 1 reads (0: poll). Must be set at boot to request the interrupt");
+static unsigned int irq_wait_ms = 50;
+module_param(irq_wait_ms, uint, 0644);
+MODULE_PARM_DESC(irq_wait_ms,
+		 "How long an interrupt status wait waits before the poll takes over and interrupts are turned off");
+
+/* program_pages: run bus 0 and bus 1 at once (1) or one after the other (0). */
+static bool parallel_buses = true;
+module_param(parallel_buses, bool, 0644);
+MODULE_PARM_DESC(parallel_buses,
+		 "program_pages programs bus 0 and bus 1 at the same time (only used when SFTL's program_batch > 1)");
 
 #define H2FMI_BUSES		2
 #define H2FMI_PAGE_MASK		(H2FMI_PAGE_DATA - 1)
@@ -193,6 +265,10 @@ struct h2fmi_bus {
 	u32 if_ctrl;		/* SDR timing restored by every software reset */
 	bool sdr;		/* this driver reset the package to SDR */
 	bool failed;		/* block further I/O in this driver instance */
+	int irq;		/* FMC interrupt; 0: none requested */
+	bool irq_on;		/* status waits may use it */
+	u32 irq_status;		/* FMI_STATUS as the ISR found it */
+	struct completion irq_done;
 };
 
 /* Resets after failed transactions in one driver instance. */
@@ -361,22 +437,79 @@ static int h2fmi_cmd_addr_cmd(struct h2fmi *fmi, struct h2fmi_bus *b,
 }
 
 /*
- * h2fmi_ppn_get_operation_status + h2fmi_get_nand_status: 77 7D, then let the
- * FMC poll the status byte until it is ready.  iBEC waits on the interrupt;
- * this polls FMC_STATUS bit 5, as the userspace tool does.
+ * iBEC's FMI interrupt handler (0xbff060fc, the idle-mode entry of the
+ * table at 0xbff42dd4): keep FMI_STATUS for the waiter, write 0 to
+ * FMC_INTMASK and FMI_INTEN, clear FMC_STATUS (0x31ffff) and FMI_STATUS
+ * (0xf), signal the event.  The waiter (h2fmi_wait_status, 0xbff05b04)
+ * takes the status as ready when bit 8 of the kept FMI_STATUS is set.
  */
-static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
+#define FMI_STATUS_FMC		0x100
+static irqreturn_t h2fmi_irq(int irq, void *data)
 {
+	struct h2fmi_bus *b = data;
+
+	WRITE_ONCE(b->irq_status, readl(b->fmi + FMI_STATUS));
+	h2fmi_clear_irqs(b);
+	complete(&b->irq_done);
+	return IRQ_HANDLED;
+}
+
+enum { H2FMI_WAIT_MUTATE, H2FMI_WAIT_READ };
+
+/*
+ * h2fmi_ppn_get_operation_status + h2fmi_get_nand_status: 77 7D, then let the
+ * FMC poll the status byte until it is ready.  By default this polls
+ * FMC_STATUS bit 5, as the userspace tool does.  With irq_wait it sleeps
+ * on the interrupt as iBEC does; the line is enabled only for that wait, so
+ * a polled wait never meets the handler.  If the interrupt does not come
+ * within irq_wait_ms the poll takes over and this bus stops using it.
+ */
+static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st,
+			     unsigned int kind)
+{
+	bool by_irq = b->irq_on &&
+		      (READ_ONCE(irq_wait) & (kind == H2FMI_WAIT_READ ? H2FMI_IRQ_READ :
+								 H2FMI_IRQ_MUTATE));
+	ktime_t start = ktime_get();
 	int ret;
 	u32 v;
 
 	h2fmi_clear_irqs(b);
+	if (by_irq) {
+		reinit_completion(&b->irq_done);
+		WRITE_ONCE(b->irq_status, 0);
+	}
 	writel(0x100, b->fmi + FMI_INTEN);
 	writel(readl(b->fmc + FMC_IF_CTRL) & ~0x100000u, b->fmc + FMC_IF_CTRL);
 	writel(0x4040, b->fmc + FMC_STATUS_MASK);
 	writel(0, b->fmc + FMC_DATANUM);
 	writel(0x20, b->fmc + FMC_INTMASK);
 	writel(0x50, b->fmc + FMC_RW_CTRL);
+
+	if (by_irq) {
+		unsigned long left;
+
+		enable_irq(b->irq);
+		left = wait_for_completion_timeout(&b->irq_done,
+						   msecs_to_jiffies(max(READ_ONCE(irq_wait_ms), 1U)));
+		disable_irq(b->irq);
+		if (READ_ONCE(b->irq_status) & FMI_STATUS_FMC) {
+			spin_lock(&h2fmi_stats_lock);
+			xfer_irq_waits[kind]++;
+			spin_unlock(&h2fmi_stats_lock);
+			goto ready;
+		}
+		/* No interrupt with the status bit: the handler has not cleared
+		 * FMC_STATUS, so the poll below still sees the status. */
+		b->irq_on = false;
+		spin_lock(&h2fmi_stats_lock);
+		xfer_irq_misses++;
+		spin_unlock(&h2fmi_stats_lock);
+		dev_warn(fmi->dev,
+			 "bus %ld: status interrupt %s (FMI status 0x%08x); polling from now on\n",
+			 (long)(b - fmi->bus), left ? "without the status bit" : "did not come",
+			 READ_ONCE(b->irq_status));
+	}
 
 	ret = readl_poll_timeout(b->fmc + FMC_STATUS, v, v & 0x20, 0, 2000000);
 	if (ret) {
@@ -388,13 +521,16 @@ static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
 		return ret;
 	}
 
+ready:
 	*st = readl(b->fmc + FMC_NAND_STATUS);
 	writel(0, b->fmc + FMC_RW_CTRL);
 	h2fmi_clear_irqs(b);
+	h2fmi_count(&xfer_wait_us[kind], &xfer_waits[kind], start);
 	return 0;
 }
 
-static int h2fmi_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
+static int h2fmi_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st,
+			unsigned int kind)
 {
 	int ret = h2fmi_cmd_write(fmi, b, 0x77, 0x7d);
 
@@ -404,7 +540,7 @@ static int h2fmi_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st)
 	ret = h2fmi_wait(fmi, b->fmc, FMC_STATUS, 3, 3);
 	if (ret)
 		return ret;
-	return h2fmi_poll_status(fmi, b, st);
+	return h2fmi_poll_status(fmi, b, st, kind);
 }
 
 static int h2fmi_pio_read(struct h2fmi *fmi, struct h2fmi_bus *b,
@@ -575,8 +711,7 @@ static int h2fmi_data_out(struct h2fmi *fmi, struct h2fmi_bus *b,
 	}
 done:
 	if (len == H2FMI_PAGE_RAW) {
-		xfer_read_us[by_dma] += ktime_us_delta(ktime_get(), start);
-		xfer_read_pages[by_dma]++;
+		h2fmi_count(&xfer_read_us[by_dma], &xfer_read_pages[by_dma], start);
 	}
 	return 0;
 }
@@ -1056,7 +1191,7 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	h2fmi_clear_irqs(b);
 	ret = h2fmi_cmd_addr_cmd(fmi, b, op, op2, address, naddr);
 	if (!ret)
-		ret = h2fmi_status(fmi, b, status);
+		ret = h2fmi_status(fmi, b, status, H2FMI_WAIT_READ);
 	/* An error status has no data phase. Device parameters require GOOD;
 	 * normal pages also admit REFRESH and ERASED. Keep the status for the
 	 * MTD reader and bad-block query without copying a stale page buffer.
@@ -1185,8 +1320,7 @@ static int h2fmi_data_in(struct h2fmi *fmi, struct h2fmi_bus *b,
 		offset += bytes;
 	}
 	if (length == H2FMI_PAGE_RAW) {
-		xfer_prog_us[by_dma] += ktime_us_delta(ktime_get(), start);
-		xfer_prog_pages[by_dma]++;
+		h2fmi_count(&xfer_prog_us[by_dma], &xfer_prog_pages[by_dma], start);
 	}
 	return 0;
 }
@@ -1198,7 +1332,7 @@ static int h2fmi_write_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *status
 
 	if (ret)
 		return ret;
-	return h2fmi_poll_status(fmi, b, status);
+	return h2fmi_poll_status(fmi, b, status, H2FMI_WAIT_MUTATE);
 }
 
 /* Caller holds the bus lock. A failed mutation resets the packages first. */
@@ -1292,6 +1426,7 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 {
 	u32 row;
 	u8 status, *expected;
+	bool checked;
 	int ret;
 
 	if (fmi->read_only)
@@ -1314,13 +1449,18 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 		kfree(expected);
 		return ret;
 	}
-	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, &status);
-	if (ret)
-		goto out;
-	if (!h2fmi_page_erased(fmi, status, b->page)) {
-		ret = -EEXIST;
-		goto out;
+	/* verify=0: no blank check before and no read-back after; status 79
+	 * alone decides (h2fmi_program_transaction), as in iOS and iBEC. */
+	checked = READ_ONCE(verify);
+	if (checked) {
+		ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
+					     b->page, H2FMI_PAGE_RAW, &status);
+		if (ret)
+			goto out;
+		if (!h2fmi_page_erased(fmi, status, b->page)) {
+			ret = -EEXIST;
+			goto out;
+		}
 	}
 	if (h2fmi_inject(h2fmi_fail_program)) {
 		dev_warn(fmi->dev, "PPN program row %08x: injected failure\n", row);
@@ -1328,8 +1468,8 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 		goto out;
 	}
 	ret = h2fmi_program_transaction(fmi, b, row, expected);
-	if (ret)
-		goto out;
+	if (ret || !checked)
+		goto landed;
 	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
 				     b->page, H2FMI_PAGE_RAW, &status);
 	if (ret || status != PPN_ST_GOOD ||
@@ -1340,7 +1480,8 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 			row, status, ret);
 		goto out;
 	}
-	if (h2fmi_inject(h2fmi_fail_program_landed)) {
+landed:
+	if (!ret && h2fmi_inject(h2fmi_fail_program_landed)) {
 		dev_warn(fmi->dev, "PPN program row %08x: injected failure after programming\n",
 			 row);
 		h2fmi_fail(fmi);
@@ -1570,7 +1711,7 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 	if (!ret)
 		ret = h2fmi_write_status(fmi, b, &queued);
 	if (!ret)
-		ret = h2fmi_status(fmi, b, &completed);
+		ret = h2fmi_status(fmi, b, &completed, H2FMI_WAIT_MUTATE);
 	if (!ret)
 		ret = h2fmi_cmd1(fmi, b, 0x77);
 	writel(0, b->fmc + FMC_CE_CTRL);
@@ -1601,6 +1742,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	struct h2fmi *fmi = priv;
 	struct h2fmi_bus *b;
 	unsigned int page;
+	ktime_t start;
 	u32 row;
 	u8 status;
 	int ret;
@@ -1624,8 +1766,11 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;
+	start = ktime_get();
 	ret = h2fmi_erase_transaction(fmi, b, row);
-	for (page = 0; !ret && page < b->geometry.pages; page++) {
+	/* verify=0: the queue and completion statuses alone decide, as the
+	 * PPNVFL erase (0x80de1a10) and iBEC's erase queue do. */
+	for (page = 0; !ret && READ_ONCE(verify) && page < b->geometry.pages; page++) {
 		ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row + page, 4,
 					     b->page, H2FMI_PAGE_RAW, &status);
 		if (!ret && !h2fmi_page_erased(fmi, status, b->page)) {
@@ -1636,8 +1781,16 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	}
 	if (ret)
 		h2fmi_fail(fmi);
+	else
+		h2fmi_count(&xfer_erase_us, &xfer_erases, start);
 	mutex_unlock(&b->lock);
 	return ret;
+}
+
+/* SFTL skips its own blank check after an erase when this says so. */
+static bool h2fmi_ppn_status_only(void *priv)
+{
+	return !READ_ONCE(verify);
 }
 
 static int h2fmi_register_sftl(struct h2fmi *fmi)
@@ -1665,6 +1818,7 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	if (fmi->read_only)
 		goto publish;
 	fmi->ppn_ops.program_page = h2fmi_ppn_program;
+	fmi->ppn_ops.status_only = h2fmi_ppn_status_only;
 	/*
 	 * Erase follows the discovered geometry. SFTL verifies every erased
 	 * block blank in both views and checks its accounting before reuse.
@@ -1949,6 +2103,37 @@ static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi)
 		 readl(fmi->cdma + CDMA_CLK_STATUS), dma);
 }
 
+/*
+ * The FMC interrupts (ADT: 33 for bus 0, 34 for bus 1), for irq_wait.  They
+ * stay disabled except during an interrupt status wait.  Without them the
+ * waits poll, as before.
+ */
+static void h2fmi_request_irqs(struct platform_device *pdev, struct h2fmi *fmi)
+{
+	int i, irq, ret;
+
+	for (i = 0; i < H2FMI_BUSES; i++) {
+		struct h2fmi_bus *b = &fmi->bus[i];
+
+		irq = platform_get_irq_optional(pdev, i);
+		if (irq <= 0) {
+			dev_warn(&pdev->dev, "bus %d: no interrupt (%d); status waits poll\n", i, irq);
+			continue;
+		}
+		ret = devm_request_irq(&pdev->dev, irq, h2fmi_irq, IRQF_NO_AUTOEN,
+				       i ? "h2fmi1" : "h2fmi0", b);
+		if (ret) {
+			dev_warn(&pdev->dev, "bus %d: interrupt %d not requested (%d); status waits poll\n",
+				 i, irq, ret);
+			continue;
+		}
+		b->irq = irq;
+		b->irq_on = true;
+		dev_info(&pdev->dev, "bus %d: status waits on interrupt %d (irq_wait=%u)\n",
+			 i, irq, irq_wait);
+	}
+}
+
 static int h2fmi_probe(struct platform_device *pdev)
 {
 	const struct h2fmi_soc *soc;
@@ -1993,6 +2178,7 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return PTR_ERR(b->ecc);
 
 		mutex_init(&b->lock);
+		init_completion(&b->irq_done);
 		b->page = devm_kzalloc(&pdev->dev, H2FMI_PAGE_RAW, GFP_KERNEL);
 		if (!b->page)
 			return -ENOMEM;
@@ -2035,6 +2221,8 @@ static int h2fmi_probe(struct platform_device *pdev)
 	}
 	if (!h2fmi_geometry_writable(&fmi->bus[0].geometry))
 		fmi->read_only = true;
+	if (irq_wait)
+		h2fmi_request_irqs(pdev, fmi);
 	/*
 	 * N42 write tests: SFTL only, raw /dev/mtd* writes stay disabled. Erase
 	 * stays physically disabled too, except under the rung-5 reclaim test,

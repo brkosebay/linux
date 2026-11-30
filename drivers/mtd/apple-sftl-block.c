@@ -54,6 +54,36 @@ static DEFINE_IDA(sftl_disk_ids);
 static int sftl_major;
 
 /*
+ * A write that covers a 4 KiB logical page whole has nothing to preserve:
+ * with write_whole_skip_read the page is not read first (counted in
+ * write_reads_skipped / write_reads).
+ */
+static bool write_whole_skip_read = true;
+module_param(write_whole_skip_read, bool, 0644);
+MODULE_PARM_DESC(write_whole_skip_read,
+		 "Do not read a 4 KiB logical page before a write that replaces it whole");
+static ulong write_reads, write_reads_skipped;
+module_param(write_reads, ulong, 0644);
+module_param(write_reads_skipped, ulong, 0644);
+
+/* Request size: 2048 sectors (1 MiB) by default, 128 (64 KiB) before. */
+static unsigned int max_sectors = 2048;
+module_param(max_sectors, uint, 0444);
+MODULE_PARM_DESC(max_sectors, "Largest request in 512-byte sectors (128..2048)");
+
+static void sftl_set_limits(struct queue_limits *limits)
+{
+	unsigned int sectors = clamp(max_sectors, 128U, 2048U);
+
+	limits->max_hw_sectors = sectors;
+	/* 4 KiB segments: enough of them to fill a whole request. */
+	limits->max_segments = max_t(unsigned int, BLK_MAX_SEGMENTS,
+				     sectors / (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT));
+	/* One NAND page, the program unit. */
+	limits->io_opt = APPLE_PPN_PAGE_SIZE;
+}
+
+/*
  * The blocking queue and this lock keep the preallocated buffer exclusive.
  * A pieced partition passes its LwVM part: each 4 KiB page is looked up in
  * the chunk map, so a request can cross chunks in any order.
@@ -178,6 +208,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	struct req_iterator iterator;
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
+	u64 end = position + blk_rq_bytes(request);
 	u32 cached = U32_MAX, first = 0;
 	unsigned int count = 0;
 	int ret;
@@ -206,10 +237,19 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 				}
 				if (!count)
 					first = logical;
-				ret = apple_sftl_read(sftl->ftl, logical,
-						      sftl->buffer + count * SFTL_LOGICAL_BYTES);
-				if (ret)
-					return ret;
+				/* The request is contiguous: a page lying wholly
+				 * inside it is replaced whole, however its
+				 * segments split it. */
+				if (READ_ONCE(write_whole_skip_read) && !offset &&
+				    end - position >= SFTL_LOGICAL_BYTES) {
+					write_reads_skipped++;
+				} else {
+					ret = apple_sftl_read(sftl->ftl, logical,
+							      sftl->buffer + count * SFTL_LOGICAL_BYTES);
+					if (ret)
+						return ret;
+					write_reads++;
+				}
 				count++;
 				cached = logical;
 			}
@@ -350,7 +390,6 @@ static void sftl_add_piece(struct platform_device *pdev, struct sftl_disk *sftl,
 	struct queue_limits limits = {
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
-		.max_hw_sectors = 128,
 	};
 	struct sftl_piece *piece;
 	struct gendisk *disk;
@@ -367,6 +406,7 @@ static void sftl_add_piece(struct platform_device *pdev, struct sftl_disk *sftl,
 				      BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING);
 	if (ret)
 		goto free_piece;
+	sftl_set_limits(&limits);
 	disk = blk_mq_alloc_disk(&piece->tags, &limits, piece);
 	if (IS_ERR(disk)) {
 		ret = PTR_ERR(disk);
@@ -544,7 +584,6 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	struct queue_limits limits = {
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
-		.max_hw_sectors = 128,
 	};
 	struct apple_ppn *provider = dev_get_platdata(&pdev->dev);
 	struct apple_sftl_info info;
@@ -621,6 +660,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	 */
 	if (sftl->writable)
 		sftl->tags.timeout = 600U * HZ;
+	sftl_set_limits(&limits);
 	disk = blk_mq_alloc_disk(&sftl->tags, &limits, sftl);
 	if (IS_ERR(disk)) {
 		ret = PTR_ERR(disk);

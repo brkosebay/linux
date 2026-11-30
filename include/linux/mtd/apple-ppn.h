@@ -12,7 +12,10 @@ struct apple_ppn_access;
 
 /* All buffers have canonical data/OOB layout, including context reads. */
 struct apple_ppn_ops {
-	/* Success means the complete page and metadata passed exact readback. */
+	/* Success means the complete page and metadata passed exact readback,
+	 * or, while status_only() is true, that the package reported the
+	 * program good (as iOS's PPNVFL judges it).
+	 */
 	int (*program_page)(void *priv, unsigned int bus, unsigned int cau,
 			    unsigned int block, unsigned int page,
 			    const u8 *data, const u8 *oob);
@@ -26,6 +29,12 @@ struct apple_ppn_ops {
 	 */
 	int (*erase_block)(void *priv, unsigned int bus, unsigned int cau,
 			   unsigned int block);
+	/* Optional, read at every use. True: program and erase are judged by
+	 * the package's status alone, with no read-back (the provider's
+	 * verify switch is off). The caller then also skips its own blank
+	 * check after an erase. NULL: false.
+	 */
+	bool (*status_only)(void *priv);
 };
 
 struct apple_ppn {

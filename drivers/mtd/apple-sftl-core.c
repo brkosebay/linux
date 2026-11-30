@@ -224,6 +224,14 @@ struct apple_sftl {
 	u32 nr_torn;
 	u32 failures;
 	bool evacuate;
+	/* apple_sftl_read's copy of the last NAND page it read (read_cache):
+	 * rcache_addr is its page-aligned provider address, U32_MAX when
+	 * empty. A programmed page only changes through an erase, which
+	 * empties it; so does a program at that address.
+	 */
+	u8 *rcache;
+	u8 rcache_oob[APPLE_PPN_OOB_SIZE];
+	u32 rcache_addr;
 	u8 *stage, *move;	/* the page being appended, a page being moved */
 	u8 stage_oob[APPLE_PPN_OOB_SIZE], move_oob[APPLE_PPN_OOB_SIZE];
 	struct mutex lock; /* serializes reads and the shared page buffer */
@@ -1984,6 +1992,18 @@ static void sftl_order_equal(const struct apple_sftl *sftl, const u8 *heads,
  * marked tolerated: the N42 install ops then refuse to save a checkpoint (the
  * map may lack what was skipped) and only append; iOS replays the rest.
  */
+/*
+ * One NAND page holds four 4 KiB logical pages. A sequential reader asks for
+ * them one by one; with read_cache the page is read once and the other three
+ * are served from the copy (counted in read_cache_hits / read_cache_misses).
+ */
+static bool read_cache = true;
+module_param(read_cache, bool, 0644);
+MODULE_PARM_DESC(read_cache, "Serve the four 4 KiB pages of a NAND page from one read");
+static ulong read_cache_hits, read_cache_misses;
+module_param(read_cache_hits, ulong, 0644);
+module_param(read_cache_misses, ulong, 0644);
+
 static bool diag_journal;
 module_param(diag_journal, bool, 0444);
 MODULE_PARM_DESC(diag_journal, "Read-only diagnosis: log journal anomalies and load past them");
@@ -2647,6 +2667,7 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	sftl->append_block = U32_MAX;
 	sftl->next_candidate = 1;
 	sftl->spare = U32_MAX;
+	sftl->rcache_addr = U32_MAX;
 	mutex_init(&sftl->lock);
 	sftl->page = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	heads = kcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
@@ -2770,6 +2791,7 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	sftl_clear_runs(sftl);
 	kvfree(sftl->footer);
 	kvfree(sftl->stage);
+	kvfree(sftl->rcache);
 	kvfree(sftl->move);
 	kvfree(sftl->context.items);
 	kvfree(sftl->closed_user_seq);
@@ -2778,12 +2800,55 @@ void apple_sftl_free(struct apple_sftl *sftl)
 }
 EXPORT_SYMBOL_GPL(apple_sftl_free);
 
+/* Caller holds sftl->lock. The page at @address into the read cache. */
+static int sftl_read_cached(struct apple_sftl *sftl, u32 address, unsigned int *chunk,
+			    const u8 **page, const u8 **oob)
+{
+	unsigned int bus, cau, block, pg;
+	u32 base = address & ~3U;
+	int ret;
+
+	if (!READ_ONCE(read_cache)) {
+		ret = sftl_read_address(sftl, address, chunk);
+		*page = sftl->page;
+		*oob = sftl->oob;
+		return ret;
+	}
+	if (!sftl->rcache) {
+		sftl->rcache = kvmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+		if (!sftl->rcache) {
+			ret = sftl_read_address(sftl, address, chunk);
+			*page = sftl->page;
+			*oob = sftl->oob;
+			return ret;
+		}
+		sftl->rcache_addr = U32_MAX;
+	}
+	*page = sftl->rcache;
+	*oob = sftl->rcache_oob;
+	if (sftl->rcache_addr == base) {
+		*chunk = address & 3;
+		read_cache_hits++;
+		return 0;
+	}
+	sftl->rcache_addr = U32_MAX;
+	ret = sftl_translate(sftl, address, &bus, &cau, &block, &pg, chunk);
+	if (!ret)
+		ret = sftl_read_page(sftl, bus, cau, block, pg, false,
+				     sftl->rcache, sftl->rcache_oob);
+	if (ret)
+		return ret;
+	sftl->rcache_addr = base;
+	read_cache_misses++;
+	return 0;
+}
+
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 {
 	struct sftl_run *run;
 	unsigned int chunk;
 	u32 address;
-	const u8 *meta;
+	const u8 *meta, *page, *oob;
 	int ret = 0;
 
 	if (!sftl || !data || logical_page >= sftl->geo->lpages)
@@ -2803,21 +2868,22 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 		goto out;
 	}
 	address = run->provider + logical_page - run->start;
-	ret = sftl_read_address(sftl, address, &chunk);
+	ret = sftl_read_cached(sftl, address, &chunk, &page, &oob);
 	if (ret) {
 		sftl_trace(sftl, "read: logical page %u at %#x (%d); reader stops", logical_page,
 			   address, ret);
 		goto failed;
 	}
-	meta = sftl->oob + chunk * SFTL_META;
+	meta = oob + chunk * SFTL_META;
 	if ((meta[0] != 1 && meta[0] != 2) || get_unaligned_le32(meta + 8) != logical_page) {
 		ret = SFTL_BAD(sftl, -EBADMSG, "read: logical page %u at %#x has meta %16ph",
 			       logical_page, address, meta);
 		goto failed;
 	}
-	memcpy(data, sftl->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
+	memcpy(data, page + chunk * SFTL_CHUNK, SFTL_CHUNK);
 	goto out;
 failed:
+	sftl->rcache_addr = U32_MAX;
 	sftl->failed = true;
 out:
 	mutex_unlock(&sftl->lock);
@@ -3008,6 +3074,11 @@ static bool sftl_retired_candidate(struct apple_sftl *sftl, u32 block)
 		sftl_closed_candidate(sftl, block) && !test_bit(block, sftl->checkpoint_used);
 }
 
+static bool sftl_status_only(const struct apple_sftl *sftl)
+{
+	return sftl->ppn->ops->status_only && sftl->ppn->ops->status_only(sftl->ppn->priv);
+}
+
 static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long deadline)
 {
 	unsigned int lane;
@@ -3022,10 +3093,17 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 			continue;
 		if (time_after_eq(jiffies, deadline))
 			return -ETIMEDOUT;
+		sftl->rcache_addr = U32_MAX;
 		ret = sftl->ppn->ops->erase_block(sftl->ppn->priv, lane & 1, lane >> 1, block);
 		if (ret)
 			return ret;
 	}
+	/* A provider that judges erases by status alone (verify=0) makes the
+	 * read-back iOS's PPNVFL does not do either: the status decides. The
+	 * two-page probe in sftl_reuse_blank_dirty still runs before this.
+	 */
+	if (sftl_status_only(sftl))
+		return 0;
 	ret = sftl_block_blank(sftl, block, deadline, &blank);
 	return ret ? ret : (blank ? 0 : -EBADMSG);
 }
@@ -3322,6 +3400,8 @@ static int sftl_program_address(struct apple_sftl *sftl, u32 address,
 	    (sftl->native_context && (block >= sftl->geo->vfl_first ||
 				      test_bit(block, sftl->unknown_lane_flags))))
 		return -EPERM;
+	if (sftl->rcache_addr == (address & ~3U))
+		sftl->rcache_addr = U32_MAX;
 	return sftl->ppn->ops->program_page(sftl->ppn->priv, bus, cau,
 					    block, page, data, oob);
 }
