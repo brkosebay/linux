@@ -202,6 +202,7 @@ struct apple_sftl {
 	u64 append_base;
 	u8 *footer;
 	bool writer_prepared;
+	bool tolerated;
 	u8 *page;
 	u8 oob[APPLE_PPN_OOB_SIZE];
 	/* Blocks given up after a failed program in this session. Their live
@@ -1874,6 +1875,29 @@ static void sftl_order_equal(const struct apple_sftl *sftl, const u8 *heads,
 	}
 }
 
+/*
+ * Diagnosis only (off by default): at a journal anomaly, log the raw metas of
+ * the position's four chunks and the block head, stop replaying that block
+ * there and go on with the load, so a read-only kernel can bind and its audit
+ * and capture views show the state. On a kernel that can write, the load is
+ * marked tolerated: the N42 install ops then refuse to save a checkpoint (the
+ * map may lack what was skipped) and only append; iOS replays the rest.
+ */
+static bool diag_journal;
+module_param(diag_journal, bool, 0444);
+MODULE_PARM_DESC(diag_journal, "Read-only diagnosis: log journal anomalies and load past them");
+
+static void sftl_diag_dump(struct apple_sftl *sftl, const u8 *head, u32 block, u32 position, int ret)
+{
+	unsigned int chunk;
+
+	pr_warn("apple-sftl diag: block %u position %u ret %d head %16ph\n", block, position, ret, head);
+	for (chunk = 0; chunk < 4; chunk++)
+		pr_warn("apple-sftl diag: block %u position %u chunk %u meta %16ph data %8ph\n", block,
+			position, chunk, sftl->oob + chunk * SFTL_META,
+			sftl->page + chunk * (APPLE_PPN_PAGE_SIZE / 4));
+}
+
 static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_records *journal)
 {
 	u64 floor = sftl->checkpoint_sequence, expected = floor + 1;
@@ -1932,15 +1956,31 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 					ret = -EBADMSG;
 			/* Nothing may follow a torn page in its block. */
 			if (torn && (ret || !erased)) {
+				if (diag_journal) {
+					sftl_diag_dump(sftl, head, block, position, ret);
+					sftl->tolerated = true;
+					/* Show the rest of the stripe, then leave the block. */
+					if (position % 4 != 3)
+						continue;
+					ret = 0;
+					break;
+				}
 				ret = SFTL_BAD(sftl, -EBADMSG, "journal block %u position %u: data after a torn page", block, position);
 				goto out;
 			}
 			if (ret) {
+				if (diag_journal)
+					sftl_diag_dump(sftl, head, block, position, ret);
 				sftl_trace(sftl, "journal block %u position %u torn (%d)", block, position, ret);
 				ret = sftl_note_torn(sftl, block, last);
 				if (ret) {
 					sftl_trace(sftl, "journal block %u: second torn page or %u torn blocks",
 						   block, sftl->nr_torn);
+					if (diag_journal) {
+						sftl->tolerated = true;
+						ret = 0;
+						break;
+					}
 					goto out;
 				}
 				torn = true;
@@ -2027,7 +2067,13 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				   record->address / stride, sequence, expected - 1,
 				   sftl->checkpoint_sequence, prev ? sftl_kind(prev) : 0,
 				   prev ? prev->key : 0, prev ? prev->address : 0);
-			goto out;
+			if (!diag_journal)
+				goto out;
+			/* Diagnosis: note the gap and replay on from this record. */
+			sftl->tolerated = true;
+			pr_warn("apple-sftl diag: replay gap %llu..%llu before block %u\n", expected - 1,
+				sequence - 1, record->address / stride);
+			expected = sequence + 1;
 		}
 		/* Context and summary chunks, and padding, map nothing. */
 		if (sftl_kind(record) == 0x1f || sftl_kind(record) == 0x1c ||
@@ -3986,6 +4032,7 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 	info->read_only = sftl->vfl_degraded || sftl->context_degraded || !sftl_writer_enabled(sftl);
 	info->unmeasured = sftl->geo->unmeasured;
 	info->lwvm_pieces = sftl->geo->lwvm_pieces;
+	info->tolerated = sftl->tolerated;
 	info->logical_pages = sftl->geo->lpages;
 	info->disk_pages = sftl->geo->disk_pages;
 	info->nr_runs = sftl->nr_runs;

@@ -57,6 +57,7 @@ struct apple_sftl_info {
 	bool read_only;
 	bool unmeasured;	/* guessed profile: log what the load decided */
 	bool lwvm_pieces;	/* profile serves scattered LwVM partitions */
+	bool tolerated;		/* diag_journal loaded past an anomaly: no checkpoint */
 	u32 logical_pages;
 	u32 disk_pages;
 	u32 nr_runs;

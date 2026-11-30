@@ -2964,6 +2964,13 @@ static int n42_rt_checkpoint(struct apple_sftl *ftl, struct n42_wt_ctx *w)
 	struct apple_sftl_checkpoint_report rep;
 	int ret;
 
+	struct apple_sftl_info info;
+
+	apple_sftl_get_info(ftl, &info);
+	if (info.tolerated) {
+		n42_wt_log(w, "checkpoint: refused, the load went past journal anomalies\n");
+		return -EPERM;
+	}
 	if (n42_rt_checkpoints >= N42_RT_MAX_CHECKPOINTS) {
 		n42_wt_log(w, "checkpoint: refused, %u already this boot\n", n42_rt_checkpoints);
 		return -EMLINK;
@@ -3270,13 +3277,63 @@ static int n42_install_op(struct apple_sftl *ftl, void *priv)
 	ret = apple_sftl_inspect(ftl, 0, insp, NULL);
 	if (ret)
 		goto free;
-	if (info.read_only || (insp->nr_torn && !insp->torn_in_place) || insp->vfl_degraded ||
-	    insp->context_degraded) {
+	if (info.read_only || (insp->nr_torn && !insp->torn_in_place && !info.tolerated) ||
+	    insp->vfl_degraded || insp->context_degraded) {
 		n42_wt_log(w, "RESULT: REFUSED (writer not clean)\n");
 		ret = -EROFS;
 		goto free;
 	}
-	if (!strcmp(c->op, "install")) {
+	/*
+	 * A load that went past journal anomalies (diag_journal) may only repair
+	 * the LwVM header and close the block it wrote: no checkpoint, no install.
+	 */
+	if (info.tolerated && strcmp(c->op, "fix") && strcmp(c->op, "pad") && strcmp(c->op, "show")) {
+		n42_wt_log(w, "RESULT: REFUSED (%s after a tolerated load)\n", c->op);
+		ret = -EPERM;
+		goto free;
+	}
+	if (!strcmp(c->op, "fix")) {
+		/* Shorten the last LwVM entry to iOS's limit (n42_lwvm_fix_check). */
+		ret = apple_sftl_read(ftl, N42_LWVM_PRIMARY_LBA, p);
+		if (!ret)
+			ret = apple_sftl_read(ftl, N42_LWVM_BACKUP_LBA, b);
+		if (ret)
+			goto free;
+		sha256(p, N42_LWVM_BYTES, digest);
+		n42_wt_log(w, "fix: header now %*phN\n", SHA256_DIGEST_SIZE, digest);
+		if (memcmp(digest, c->pre, SHA256_DIGEST_SIZE)) {
+			n42_wt_log(w, "RESULT: REFUSED (the header is not the one the fix was made for)\n");
+			ret = -ESTALE;
+			goto free;
+		}
+		if (n42_install_plan_len != N42_LWVM_BYTES) {
+			n42_wt_log(w, "RESULT: REFUSED (no 4096-byte header in lwvm_plan)\n");
+			ret = -ENODATA;
+			goto free;
+		}
+		sha256(n42_install_plan, N42_LWVM_BYTES, digest);
+		ret = n42_lwvm_fix_check(p, b, n42_install_plan, media, lw);
+		n42_wt_log(w, "fix: new %*phN check=%d\n", SHA256_DIGEST_SIZE, digest, ret);
+		if (ret) {
+			n42_wt_log(w, "RESULT: REFUSED (the new header does more than shorten the last entry to iOS's limit)\n");
+			goto free;
+		}
+		ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_BACKUP_LBA, n42_install_plan, rbuf);
+		if (!ret)
+			ret = n42_lwvm_write_copy(ftl, w, N42_LWVM_PRIMARY_LBA, n42_install_plan, rbuf);
+		if (ret) {
+			n42_wt_log(w, "RESULT: FAIL (header write, the table is in an uncertain state)\n");
+			goto free;
+		}
+		ret = n42_lwvm_install_ranges(n42_install_plan, media, lw, ranges, slots, &nr);
+		if (!ret)
+			ret = apple_sftl_set_write_fences(ftl, (const u32 (*)[2])ranges, nr);
+		for (i = 0; i < nr; i++)
+			n42_wt_log(w, "fix: write fence [%u,%u) = LwVM partition %u\n",
+				   ranges[i][0], ranges[i][1], slots[i]);
+		if (!ret)
+			ret = apple_sftl_set_reuse_dirty(ftl, true);
+	} else if (!strcmp(c->op, "install")) {
 		ret = apple_sftl_read(ftl, N42_LWVM_PRIMARY_LBA, p);
 		if (!ret)
 			ret = apple_sftl_read(ftl, N42_LWVM_BACKUP_LBA, b);
@@ -3416,7 +3473,7 @@ static ssize_t install_ctl_write(struct file *file, const char __user *in, size_
 {
 	struct n42_wt_ctx ctx = {};
 	struct n42_install_cmd c = { .w = &ctx };
-	char cmd[64];
+	char cmd[128];
 	int n;
 
 	if (!capable(CAP_SYS_ADMIN))
@@ -3426,8 +3483,17 @@ static ssize_t install_ctl_write(struct file *file, const char __user *in, size_
 	if (copy_from_user(cmd, in, count))
 		return -EFAULT;
 	cmd[count] = '\0';
+	if (!strncmp(strim(cmd), "fix ", 4)) {
+		char pre[65];
+
+		if (sscanf(strim(cmd), "fix %64s", pre) != 1 || strlen(pre) != 64 ||
+		    hex2bin(c.pre, pre, SHA256_DIGEST_SIZE))
+			return -EINVAL;
+		strscpy(c.op, "fix", sizeof(c.op));
+		return n42_install_run(&c, count);
+	}
 	n = sscanf(strim(cmd), "%11s %i", c.op, &c.arg);
-	if (n < 1 || !strcmp(c.op, "install") ||
+	if (n < 1 || !strcmp(c.op, "install") || !strcmp(c.op, "fix") ||
 	    ((!strcmp(c.op, "pad") || !strcmp(c.op, "show")) && n != 2))
 		return -EINVAL;
 	return n42_install_run(&c, count);

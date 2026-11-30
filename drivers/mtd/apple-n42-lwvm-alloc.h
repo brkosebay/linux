@@ -88,6 +88,20 @@ static inline bool n42_lwvm_is_linux_entry(const u8 *entry)
  * every partition fully and singly mapped with unique non-zero identities
  * and disjoint 4 KiB-aligned virtual ranges, and only the known sentinels.
  */
+/*
+ * iOS 8.4.1's limit on where a partition may end (LwVM FUN_80a71afc and the
+ * header check FUN_80a71f30, N42 kernelcache): the usable logical space is the
+ * media's chunk count less 8 chunks, after the header reserve of two blocks
+ * and 16 KiB. A header past it fails iOS's sanity check and iOS then waits
+ * for its root device forever (2026-11-30).
+ */
+static inline u64 n42_lwvm_ios_end(u64 media, unsigned int chunk_shift)
+{
+	u64 chunks = media >> chunk_shift;
+
+	return chunks > 8 ? ((chunks - 8) << chunk_shift) + 2 * N42_LWVM_BYTES + 0x4000 : 0;
+}
+
 static inline int n42_lwvm_check(const u8 *primary, const u8 *backup, u64 media,
 				 struct apple_sftl_lwvm *lw)
 {
@@ -107,7 +121,8 @@ static inline int n42_lwvm_check(const u8 *primary, const u8 *backup, u64 media,
 
 		if (p->error || p->mapped != p->nr_chunks || !memchr_inv(e, 0, 16) ||
 		    !memchr_inv(p->guid, 0, 16) || p->begin < N42_LWVM_BYTES ||
-		    p->begin % N42_LWVM_BYTES || p->end % N42_LWVM_BYTES || p->end > media)
+		    p->begin % N42_LWVM_BYTES || p->end % N42_LWVM_BYTES || p->end > media ||
+		    p->end > n42_lwvm_ios_end(media, lw->chunk_shift))
 			return -EINVAL;
 		for (j = 0; j < i; j++)
 			if (!memcmp(p->guid, lw->parts[j].guid, 16) ||
@@ -450,6 +465,58 @@ static inline int n42_lwvm_header_write_ok(const u8 *primary, const u8 *backup, 
 	if (ret)
 		return ret;
 	return n42_lwvm_install_ranges(next, media, lw, ranges, slots, &nr);
+}
+
+
+/*
+ * Whether NEXT repairs OLD (both copies equal) by shortening its last entry
+ * to fit iOS's limit and nothing else: the same bytes except the CRC, that
+ * entry's end (smaller, a whole number of chunks after its begin) and the
+ * map entries of its chunks past the new end, now free. NEXT must pass the
+ * full check.
+ */
+static inline int n42_lwvm_fix_check(const u8 *old, const u8 *old_backup, const u8 *next,
+				     u64 media, struct apple_sftl_lwvm *lw)
+{
+	u32 n, last, k, keep, freed = 0, eo;
+	u64 begin, old_end, new_end, chunk;
+
+	if (memcmp(old, old_backup, N42_LWVM_BYTES))
+		return -EUCLEAN;
+	if (apple_sftl_lwvm_decode(old, media, lw))
+		return -EINVAL;
+	chunk = 1ULL << lw->chunk_shift;
+	n = get_unaligned_le32(old + N42_LWVM_COUNT);
+	if (!n || n > N42_LWVM_MAX_PARTS ||
+	    get_unaligned_le32(next + N42_LWVM_CRC) != n42_lwvm_crc(next))
+		return -EPERM;
+	last = n - 1;
+	eo = N42_LWVM_PARTS + last * N42_LWVM_PART_BYTES;
+	begin = get_unaligned_le64(old + eo + 0x20);
+	old_end = get_unaligned_le64(old + eo + 0x28);
+	new_end = get_unaligned_le64(next + eo + 0x28);
+	if (new_end >= old_end || new_end <= begin || (new_end - begin) % chunk)
+		return -EPERM;
+	keep = (new_end - begin) >> lw->chunk_shift;
+	/* Everything but the CRC, the last entry's end and the map is unchanged. */
+	if (memcmp(old, next, N42_LWVM_CRC) ||
+	    memcmp(old + N42_LWVM_CRC + 4, next + N42_LWVM_CRC + 4, eo + 0x28 - N42_LWVM_CRC - 4) ||
+	    memcmp(old + eo + 0x30, next + eo + 0x30, N42_LWVM_MAP - eo - 0x30))
+		return -EPERM;
+	/* In the map, only the last entry's chunks past the new end change, to free. */
+	for (k = 0; k < (N42_LWVM_BYTES - N42_LWVM_MAP) / 2; k++) {
+		u16 was = get_unaligned_le16(old + N42_LWVM_MAP + 2 * k);
+		u16 now = get_unaligned_le16(next + N42_LWVM_MAP + 2 * k);
+		bool tail = was != N42_LWVM_FREE && was != N42_LWVM_HEAD && was != N42_LWVM_PAST &&
+			    was >> 12 == last && (was & 0x3ff) >= keep;
+
+		if (tail ? now != N42_LWVM_FREE : now != was)
+			return -EPERM;
+		freed += tail;
+	}
+	if (!freed)
+		return -EPERM;
+	return n42_lwvm_check(next, next, media, lw);
 }
 
 #endif
