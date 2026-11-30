@@ -3,6 +3,7 @@
  * Copyright (c) 2011 Broadcom Corporation
  */
 
+#include <linux/crc32.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/firmware.h>
@@ -44,7 +45,7 @@ BRCMF_FW_DEF(4373, "brcmfmac4373");
 /* Cascadia: BCM4334 on the iPad mini 1's HSIC port -- a USB device to the
  * host.  Apple's firmware for it is a TRX image (wifi/4334b1/borg.trx in the
  * iOS root filesystem), the format this driver downloads over USB. */
-BRCMF_FW_DEF(4334, "brcmfmac4334");
+BRCMF_FW_CLM_DEF(4334, "brcmfmac4334");
 /* J1: the iPad 3's BCM4330 B2 on HSIC, Apple's wifi/4330b2/mike.trx with
  * its NVRAM (mike.txt) appended by scripts/trx-add-nvram.py. */
 BRCMF_FW_DEF(4330, "brcmfmac4330");
@@ -75,10 +76,7 @@ static const struct brcmf_firmware_mapping brcmf_usb_fwnames[] = {
 #define TRX_UNCOMP_IMAGE	0x20		/* Trx holds uncompressed img */
 #define TRX_RDL_CHUNK		1500		/* size of each dl transfer */
 #define TRX_OFFSETS_DLFWLEN_IDX	0
-/* Cascadia: NVRAM appended after the firmware, its length here -- the
- * layout of Broadcom's own USB host driver (bcmdhd's dbus).  The iPad's
- * BCM4334 does not start without its module NVRAM, and over USB the image
- * is the only thing sent (scripts/trx-add-nvram.py builds it). */
+/* USB boot ROM NVRAM follows the executable in the same TRX. */
 #define TRX_OFFSETS_NVM_LEN_IDX	2
 
 /* Control messages: bRequest values */
@@ -166,8 +164,7 @@ struct brcmf_usbdev_info {
 	struct brcmf_usbreq *rx_reqs;
 
 	char fw_name[BRCMF_FW_NAME_LEN];
-	const u8 *image;	/* buffer for combine fw and nvram */
-	int image_len;
+	char nvram_name[BRCMF_FW_NAME_LEN];
 
 	struct usb_device *usbdev;
 	bool hsic_reenum;	/* Cascadia: firmware started, reset the bus */
@@ -1008,10 +1005,11 @@ brcmf_usb_dl_send_bulk(struct brcmf_usbdev_info *devinfo, void *buffer, int len)
 }
 
 static int
-brcmf_usb_dl_writeimage(struct brcmf_usbdev_info *devinfo, u8 *fw, int fwlen)
+brcmf_usb_dl_writeimage(struct brcmf_usbdev_info *devinfo, const u8 *fw, int fwlen)
 {
 	unsigned int sendlen, sent, dllen;
-	char *bulkchunk = NULL, *dlpos;
+	char *bulkchunk = NULL;
+	const u8 *dlpos;
 	struct rdl_state_le state;
 	u32 rdlstate, rdlbytes;
 	int err = 0;
@@ -1094,7 +1092,7 @@ fail:
 	return err;
 }
 
-static int brcmf_usb_dlstart(struct brcmf_usbdev_info *devinfo, u8 *fw, int len)
+static int brcmf_usb_dlstart(struct brcmf_usbdev_info *devinfo, const u8 *fw, int len)
 {
 	int err;
 
@@ -1180,35 +1178,21 @@ static int brcmf_usb_dlrun(struct brcmf_usbdev_info *devinfo)
 }
 
 static int
-brcmf_usb_fw_download(struct brcmf_usbdev_info *devinfo)
+brcmf_usb_fw_download(struct brcmf_usbdev_info *devinfo, const u8 *image,
+		      int image_len)
 {
+	struct usb_interface *intf = to_usb_interface(devinfo->dev);
 	int err;
-	struct usb_interface *intf;
 
-	brcmf_dbg(USB, "Enter\n");
-	if (!devinfo) {
-		err = -ENODEV;
-		goto out;
-	}
-
-	if (!devinfo->image) {
-		brcmf_err("No firmware!\n");
-		err = -ENOENT;
-		goto out;
-	}
-
-	intf = to_usb_interface(devinfo->dev);
 	err = usb_autopm_get_interface(intf);
 	if (err)
-		goto out;
+		return err;
 
-	err = brcmf_usb_dlstart(devinfo,
-		(u8 *)devinfo->image, devinfo->image_len);
-	if (err == 0)
+	err = brcmf_usb_dlstart(devinfo, image, image_len);
+	if (!err)
 		err = brcmf_usb_dlrun(devinfo);
 
 	usb_autopm_put_interface(intf);
-out:
 	return err;
 }
 
@@ -1234,25 +1218,59 @@ static void brcmf_usb_detach(struct brcmf_usbdev_info *devinfo)
 }
 
 
-static int check_file(const u8 *headers)
+static int brcmf_usb_download_trx(struct brcmf_usbdev_info *devinfo,
+				  const struct firmware *fw,
+				  const struct brcmf_fw_item *nvram)
 {
-	struct trx_header_le *trx;
-	int actual_len = -1;
+	const struct trx_header_le *hdr = (const void *)fw->data;
+	struct trx_header_le *image;
+	const size_t crc_offset = offsetof(struct trx_header_le, flag_version);
+	size_t code_len, len;
+	int ret;
 
-	brcmf_dbg(USB, "Enter\n");
-	/* Extract trx header */
-	trx = (struct trx_header_le *) headers;
-	if (trx->magic != cpu_to_le32(TRX_MAGIC))
-		return -1;
+	if (fw->size < sizeof(*hdr) || fw->size > INT_MAX ||
+	    hdr->magic != cpu_to_le32(TRX_MAGIC) ||
+	    !(le32_to_cpu(hdr->flag_version) & TRX_UNCOMP_IMAGE))
+		return -EINVAL;
 
-	headers += sizeof(struct trx_header_le);
+	if (!nvram)
+		return brcmf_usb_fw_download(devinfo, fw->data, fw->size);
 
-	if (le32_to_cpu(trx->flag_version) & TRX_UNCOMP_IMAGE) {
-		actual_len = le32_to_cpu(trx->offsets[TRX_OFFSETS_DLFWLEN_IDX]) +
-			     le32_to_cpu(trx->offsets[TRX_OFFSETS_NVM_LEN_IDX]);
-		return actual_len + sizeof(struct trx_header_le);
+	code_len = le32_to_cpu(hdr->offsets[TRX_OFFSETS_DLFWLEN_IDX]);
+	if (code_len > fw->size - sizeof(*hdr))
+		return -EINVAL;
+	len = sizeof(*hdr) + code_len;
+
+	/* Previously packaged BCM4334 images already include module NVRAM. */
+	if (hdr->offsets[TRX_OFFSETS_NVM_LEN_IDX]) {
+		if (le32_to_cpu(hdr->offsets[TRX_OFFSETS_NVM_LEN_IDX]) > fw->size - len)
+			return -EINVAL;
+		return brcmf_usb_fw_download(devinfo, fw->data, fw->size);
 	}
-	return -1;
+
+	if (!nvram->nv_data.data) {
+		brcmf_err("BCM4334 USB firmware requires module NVRAM\n");
+		return -ENOENT;
+	}
+	if (nvram->nv_data.len > INT_MAX - len)
+		return -EFBIG;
+
+	/* Skip the TRX file padding. The boot ROM takes the packed NVRAM
+	 * immediately after the executable, in the same bulk download.
+	 */
+	image = kvmalloc(len + nvram->nv_data.len, GFP_KERNEL);
+	if (!image)
+		return -ENOMEM;
+	memcpy(image, hdr, len);
+	memcpy((u8 *)image + len, nvram->nv_data.data, nvram->nv_data.len);
+	len += nvram->nv_data.len;
+	image->offsets[TRX_OFFSETS_NVM_LEN_IDX] = cpu_to_le32(nvram->nv_data.len);
+	image->len = cpu_to_le32(len);
+	image->crc32 = cpu_to_le32(crc32_le(~0, (u8 *)image + crc_offset,
+					    len - crc_offset));
+	ret = brcmf_usb_fw_download(devinfo, (u8 *)image, len);
+	kvfree(image);
+	return ret;
 }
 
 
@@ -1315,8 +1333,25 @@ error:
 static int brcmf_usb_get_blob(struct device *dev, const struct firmware **fw,
 			      enum brcmf_blob_type type)
 {
-	/* No blobs for USB devices... */
-	return -ENOENT;
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	char path[BRCMF_FW_NAME_LEN];
+	struct brcmf_fw_name name = { ".clm_blob", path };
+	struct brcmf_fw_request *req;
+	int ret;
+
+	/* On HSIC, the running firmware is a newly enumerated USB device.
+	 * The common preinit path has now read its actual chip and revision.
+	 */
+	if (type != BRCMF_BLOB_CLM || bus->chip != BRCM_CC_4334_CHIP_ID)
+		return -ENOENT;
+
+	req = brcmf_fw_alloc_request(bus->chip, bus->chiprev, brcmf_usb_fwnames,
+				     ARRAY_SIZE(brcmf_usb_fwnames), &name, 1);
+	if (!req)
+		return -ENOMEM;
+	ret = firmware_request_nowarn(fw, path, dev);
+	kfree(req);
+	return ret;
 }
 
 static const struct brcmf_bus_ops brcmf_usb_bus_ops = {
@@ -1329,6 +1364,7 @@ static const struct brcmf_bus_ops brcmf_usb_bus_ops = {
 };
 
 #define BRCMF_USB_FW_CODE	0
+#define BRCMF_USB_FW_NVRAM	1
 
 static void brcmf_usb_probe_phase2(struct device *dev, int ret,
 				   struct brcmf_fw_request *fwreq)
@@ -1337,27 +1373,23 @@ static void brcmf_usb_probe_phase2(struct device *dev, int ret,
 	struct brcmf_usbdev_info *devinfo = bus->bus_priv.usb->devinfo;
 	struct usb_device *udev = devinfo->usbdev;
 	const struct firmware *fw;
+	struct brcmf_fw_item *nvram = NULL;
 
 	if (ret)
 		goto error;
 
 	brcmf_dbg(USB, "Start fw downloading\n");
-
 	fw = fwreq->items[BRCMF_USB_FW_CODE].binary;
-	kfree(fwreq);
+	if (fwreq->n_items > BRCMF_USB_FW_NVRAM)
+		nvram = &fwreq->items[BRCMF_USB_FW_NVRAM];
 
-	ret = check_file(fw->data);
-	if (ret < 0) {
-		brcmf_err("invalid firmware\n");
-		release_firmware(fw);
-		goto error;
-	}
-
-	devinfo->image = fw->data;
-	devinfo->image_len = fw->size;
-
-	ret = brcmf_usb_fw_download(devinfo);
+	ret = brcmf_usb_download_trx(devinfo, fw, nvram);
+	if (ret == -EINVAL)
+		brcmf_err("invalid firmware or boot ROM rejected download\n");
+	if (nvram)
+		brcmf_fw_nvram_free(nvram->nv_data.data);
 	release_firmware(fw);
+	kfree(fwreq);
 	if (ret)
 		goto error;
 
@@ -1401,17 +1433,24 @@ brcmf_usb_prepare_fw_request(struct brcmf_usbdev_info *devinfo)
 	struct brcmf_fw_request *fwreq;
 	struct brcmf_fw_name fwnames[] = {
 		{ ".bin", devinfo->fw_name },
+		{ ".txt", devinfo->nvram_name },
 	};
+	bool needs_nvram = devinfo->bus_pub.devid == BRCM_CC_4334_CHIP_ID;
 
 	fwreq = brcmf_fw_alloc_request(devinfo->bus_pub.devid,
 				       devinfo->bus_pub.chiprev,
 				       brcmf_usb_fwnames,
 				       ARRAY_SIZE(brcmf_usb_fwnames),
-				       fwnames, ARRAY_SIZE(fwnames));
+				       fwnames, needs_nvram ? ARRAY_SIZE(fwnames) : 1);
 	if (!fwreq)
 		return NULL;
 
 	fwreq->items[BRCMF_USB_FW_CODE].type = BRCMF_FW_TYPE_BINARY;
+	if (needs_nvram) {
+		fwreq->board_types[0] = devinfo->settings->board_type;
+		fwreq->items[BRCMF_USB_FW_NVRAM].type = BRCMF_FW_TYPE_NVRAM;
+		fwreq->items[BRCMF_USB_FW_NVRAM].flags = BRCMF_FW_REQF_OPTIONAL;
+	}
 
 	return fwreq;
 }
