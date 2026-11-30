@@ -23,6 +23,17 @@ config INPUT_APPLE_J120_COVER
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple-j120-cover.
 
+config INPUT_APPLE_HOMER
+	tristate "Apple Homer solid-state Home button"
+	depends on OF && SERIAL_DEV_BUS && GPIOLIB
+	help
+	  Report the solid-state Home button of the iPhone 7 and 7 Plus.
+	  The button's force sensor is read by a small controller on a
+	  UART, which this driver starts and listens to.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple-homer.
+
 config INPUT_88PM860X_ONKEY
 	tristate "88PM860x ONKEY support"
 	depends on MFD_88PM860X
