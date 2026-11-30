@@ -24,6 +24,7 @@
 #include <linux/vmalloc.h>
 
 #include "apple-sftl.h"
+#include "apple-sftl-provider.h"
 #include "apple-sftl-vfl.h"
 #include "apple-sftl-reclaim.h"
 #include "apple-sftl-account.h"
@@ -3136,6 +3137,196 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_read);
+
+/* One logical destination. The physical key sorts by bus, then by packed
+ * row (CAU, block, page). N42 has one CE per bus and no host plane field.
+ */
+struct sftl_read_ref {
+	u16 bus, cau, block, page;
+	unsigned int index, chunk;
+};
+
+static int sftl_cmp_read_ref(const void *a, const void *b)
+{
+	const struct sftl_read_ref *x = a, *y = b;
+
+	if (x->bus != y->bus)
+		return (int)x->bus - y->bus;
+	if (x->cau != y->cau)
+		return (int)x->cau - y->cau;
+	if (x->block != y->block)
+		return (int)x->block - y->block;
+	return (int)x->page - y->page;
+}
+
+struct sftl_read_slot {
+	unsigned int first, end;
+	u8 oob[APPLE_PPN_OOB_SIZE];
+};
+
+struct sftl_read_range {
+	unsigned int next, end;
+};
+
+/* Fill one bus's part of a command. All chunks referencing a row share
+ * its data and OOB, including chunks far apart in the original request.
+ */
+static int sftl_collect_rows(struct sftl_read_range *range, const struct sftl_read_ref *refs,
+			     struct apple_ppn_read *pages, struct sftl_read_slot *slots)
+{
+	unsigned int n = 0;
+
+	while (range->next < range->end && n < APPLE_PPN_READ_MAX_PER_BUS) {
+		const struct sftl_read_ref *r = &refs[range->next];
+		struct apple_ppn_read *p = &pages[n];
+		struct sftl_read_slot *slot = &slots[n++];
+
+		slot->first = range->next++;
+		while (range->next < range->end && !sftl_cmp_read_ref(r, &refs[range->next]))
+			range->next++;
+		slot->end = range->next;
+		p->bus = r->bus;
+		p->cau = r->cau;
+		p->block = r->block;
+		p->page = r->page;
+		p->oob = slot->oob;
+		if (!p->data) {
+			p->data = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_NOIO);
+			if (!p->data)
+				return -ENOMEM;
+		}
+	}
+	return n;
+}
+
+static int sftl_scatter_rows(struct apple_sftl *sftl, const struct sftl_read_ref *refs,
+			     const struct apple_ppn_read *pages, const struct sftl_read_slot *slots,
+			     unsigned int n, const u32 *logical, apple_sftl_copy_chunk copy,
+			     void *priv)
+{
+	unsigned int i, k;
+
+	for (i = 0; i < n; i++) {
+		const struct apple_ppn_read *p = &pages[i];
+
+		/* 42 and 44 still carry valid data. A clean or uECC result
+		 * for a mapped user page cannot satisfy this request.
+		 */
+		if (p->ret || (p->status != 0x40 && p->status != 0x42 && p->status != 0x44))
+			return SFTL_BAD(sftl, p->ret ?: -EBADMSG,
+					"read bus %u cau %u block %u page %u: status %02x",
+					p->bus, p->cau, p->block, p->page, p->status);
+		for (k = slots[i].first; k < slots[i].end; k++) {
+			const struct sftl_read_ref *r = &refs[k];
+			const u8 *meta = p->oob + r->chunk * SFTL_META;
+
+			if ((meta[0] != 1 && meta[0] != 2) ||
+			    get_unaligned_le32(meta + 8) != logical[r->index])
+				return SFTL_BAD(sftl, -EBADMSG,
+						"read: logical page %u has meta %16ph",
+						logical[r->index], meta);
+			copy(priv, r->index, p->data + r->chunk * SFTL_CHUNK);
+		}
+	}
+	return 0;
+}
+
+int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
+			  apple_sftl_copy_chunk copy, void *priv)
+{
+	struct sftl_read_range bus[2] = {};
+	struct apple_ppn_read *pages = NULL;
+	struct sftl_read_slot *slots = NULL;
+	struct sftl_read_ref *refs;
+	unsigned int i, used = 0, cap = 0;
+	int ret = 0;
+
+	if (!sftl || !logical || !count || !copy)
+		return -EINVAL;
+	if (count == 1 || !sftl->ppn->ops->read_pages)
+		return -EOPNOTSUPP;
+	refs = kvmalloc_array(count, sizeof(*refs), GFP_NOIO);
+	if (!refs)
+		return -ENOMEM;
+	mutex_lock(&sftl->lock);
+	if (sftl->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; i < count; i++) {
+		struct sftl_run *run;
+		unsigned int b, cau, block, page, chunk;
+
+		if (logical[i] >= sftl->geo->lpages) {
+			ret = -EINVAL;
+			goto out;
+		}
+		run = sftl_find(sftl, logical[i]);
+		if (!run) {
+			ret = -EBADMSG;
+			goto out;
+		}
+		if (run->provider == SFTL_UNMAPPED) {
+			copy(priv, i, NULL);
+			continue;
+		}
+		ret = sftl_translate(sftl, run->provider + logical[i] - run->start,
+				     &b, &cau, &block, &page, &chunk);
+		if (ret)
+			goto out;
+		refs[used++] = (struct sftl_read_ref) {
+			.bus = b, .cau = cau, .block = block, .page = page,
+			.index = i, .chunk = chunk,
+		};
+		bus[b].end++;
+	}
+	if (!used)
+		goto out;
+	sort(refs, used, sizeof(*refs), sftl_cmp_read_ref, NULL);
+	if (!sftl_cmp_read_ref(&refs[0], &refs[used - 1])) {
+		ret = -EOPNOTSUPP;	/* Let the caller use the K7 cache. */
+		goto out;
+	}
+	bus[1].next = bus[0].end;
+	bus[1].end = used;
+	cap = min(used, 2U * APPLE_PPN_READ_MAX_PER_BUS);
+	pages = kvcalloc(cap, sizeof(*pages), GFP_NOIO);
+	slots = kvmalloc_array(cap, sizeof(*slots), GFP_NOIO);
+	if (!pages || !slots) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	while (bus[0].next < bus[0].end || bus[1].next < bus[1].end) {
+		int n0, n1;
+
+		n0 = sftl_collect_rows(&bus[0], refs, pages, slots);
+		if (n0 < 0) {
+			ret = n0;
+			break;
+		}
+		n1 = sftl_collect_rows(&bus[1], refs, pages + n0, slots + n0);
+		if (n1 < 0) {
+			ret = n1;
+			break;
+		}
+		ret = apple_sftl_provider_read_pages(sftl->ppn, pages, n0 + n1);
+		if (ret)
+			break;
+		ret = sftl_scatter_rows(sftl, refs, pages, slots, n0 + n1, logical, copy, priv);
+		if (ret)
+			break;
+	}
+out:
+	mutex_unlock(&sftl->lock);
+	if (pages)
+		for (i = 0; i < cap; i++)
+			kfree(pages[i].data);
+	kvfree(slots);
+	kvfree(pages);
+	kvfree(refs);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_read_multi);
 
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
 static int sftl_hold_context(struct apple_sftl *sftl);
