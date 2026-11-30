@@ -749,6 +749,7 @@ struct mesa_a9 {
 	u8 relay_failed_cmd;
 	u32 relay_sep_status;
 	size_t relay_reply_len;
+	unsigned long last_match_frame;	/* jiffies of the last frame a verify consumed, 0 = none */
 	bool match_result_fetched;
 	bool match_identity_found;
 	u8 match_identity[20];
@@ -2424,6 +2425,8 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	int pause_ret, relay_ret = 0, ret;
 	int irqs;
 	unsigned int rearms = 0;
+	unsigned long lift_deadline = 0, clear_since = 0;
+	bool need_lift = false;
 
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
@@ -2464,6 +2467,16 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 
 	poll_ms = clamp(capture_poll_ms, 1U, 2000U);
 	max_polls = DIV_ROUND_UP(clamp(capture_wait_ms, 100U, 600000U), poll_ms);
+	/*
+	 * One press, one verdict.  For 3 s after a frame that a verify consumed, the next verify takes a
+	 * frame only once the sensor has shown no finger (state 0x11, flags11 bit 1 clear) for 400 ms;
+	 * frames of the same resting finger are read and dropped.  Seen on 2026-11-30: one press
+	 * satisfied two fprintd-verify runs 250 ms apart.
+	 */
+	if (mode == 1 && mesa->bio.capturing && mesa->last_match_frame) {
+		lift_deadline = mesa->last_match_frame + 3 * HZ;
+		need_lift = time_before(jiffies, lift_deadline);
+	}
 	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
 		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
 			ret = -ECANCELED;
@@ -2503,10 +2516,44 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			if (!mesa->bio.capturing || rearms <= 32)
 				dev_info(&mesa->spi->dev, "capture: idle, re-armed (%u)\n", rearms);
 		}
+		if (need_lift) {
+			if (time_after(jiffies, lift_deadline)) {
+				need_lift = false;
+			} else if (st.state == 0x11 && !(st.flags11 & 0x2)) {
+				if (!clear_since)
+					clear_since = jiffies | 1;
+				else if (time_after(jiffies, clear_since + msecs_to_jiffies(400)))
+					need_lift = false;
+			} else {
+				clear_since = 0;
+			}
+		}
 		if (st.state == 7) {
 			if (st.context != MESA_A9_FRAME_LEN) {
 				ret = -EPROTO;
 				goto pause;
+			}
+			if (need_lift) {
+				u8 *drop = kvzalloc(2 * MESA_A9_FRAME_LEN, GFP_KERNEL);
+
+				if (!drop) {
+					ret = -ENOMEM;
+					goto pause;
+				}
+				ret = mesa_a9_spi_locked(mesa, read_cmd, NULL, sizeof(read_cmd));
+				if (!ret)
+					ret = mesa_a9_spi_locked(mesa, drop, drop + MESA_A9_FRAME_LEN,
+								 MESA_A9_FRAME_LEN);
+				memzero_explicit(drop, 2 * MESA_A9_FRAME_LEN);
+				kvfree(drop);
+				if (!ret)
+					ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
+								 sizeof(mesa_a9_capture_start_tx));
+				if (ret)
+					goto pause;
+				dev_info(&mesa->spi->dev, "capture: resting finger, frame dropped\n");
+				clear_since = 0;
+				goto wait;
 			}
 			break;
 		}
@@ -2514,6 +2561,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		 * Apple reads the status when the sensor interrupts.  Wake on the interrupt when there is
 		 * one; the poll interval stays as the fallback until the interrupt is proven on hardware.
 		 */
+wait:
 		irqs = atomic_read(&mesa->irq_count);
 		wait_event_timeout(mesa->irq_wait,
 				   atomic_read(&mesa->irq_count) != irqs ||
@@ -2541,6 +2589,8 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 
 	mesa->capture_complete = true;
 	mesa->capture_len = MESA_A9_FRAME_LEN;
+	if (mode == 1 && mesa->bio.capturing)
+		mesa->last_match_frame = jiffies | 1;
 	if (relay) {
 		relay_ret = mesa_a9_relay_frame_locked(mesa, frame,
 						 &image_result, mode == 2,
