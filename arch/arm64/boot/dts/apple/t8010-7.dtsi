@@ -355,3 +355,14 @@
 &usbdev {
 	usb-psy-name = "usb";
 };
+
+/*
+ * The Home button's press, decided by the AOP firmware from its force and
+ * touch sensor (an AD7149). The node name is the firmware's service name
+ * (Apple device tree: arm-io/aop/iop-aop-nub/aop-button).
+ */
+&aop {
+	aop_button: aop-button {
+		compatible = "apple,t8010-aop-button";
+	};
+};
