@@ -69,6 +69,8 @@
 #include <linux/of.h>
 #include <linux/overflow.h>
 #include <linux/property.h>
+#include <linux/random.h>
+#include <linux/workqueue.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 #include <linux/string.h>
@@ -596,7 +598,36 @@ static const u8 mesa_a9_capture_pause_tx[] = {
 #define MESA_A9_OFF_DEFAULT_MS	1000
 #define MESA_A9_OFF_MAX_MS	5000
 
+#define MESA_A9_BIO_STAGES 16
+#define MESA_A9_STATUS_RETRY 5
+
+struct mesa_a9_bio {
+	struct workqueue_struct *queue;
+	struct work_struct work;
+	wait_queue_head_t *wq;
+	/* Snapshots never take the hardware lock, which spans the finger wait. */
+	struct mutex lock;
+	struct sep_bio_a9_identities ids;
+	struct sep_bio_enrol_poll enrol;
+	struct sep_bio_verify_poll verify;
+	u8 label[SEP_BIO_LABEL_LEN];
+	u8 nonce[SEP_BIO_NONCE_LEN];
+	u8 token_nonce[SEP_BIO_NONCE_LEN];
+	u8 token_identity[SEP_BIO_UUID_LEN];
+	u64 minted_mono, minted_boot;
+	u64 generation;
+	bool news;
+	bool active;
+	bool cancel;
+	bool capturing;		/* under the hardware lock, false for debugfs */
+	bool global_loaded;
+	bool user_loaded;
+	bool restoring;
+	bool needs_recovery;
+};
+
 struct mesa_a9 {
+	struct mesa_a9_bio bio;
 	struct device *dev;
 	struct spi_device *spi;
 	struct regulator *vdd_1v8;
@@ -720,6 +751,7 @@ struct mesa_a9 {
 	size_t relay_reply_len;
 	bool match_result_fetched;
 	bool match_identity_found;
+	u8 match_identity[20];
 	u16 match_operation_state;
 	u16 match_processing_error;
 	u32 match_assessment;
@@ -830,7 +862,7 @@ static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
 	}
 
 	msleep(MESA_A9_ON_3V0_MS);
-	mesa->powered = true;
+	WRITE_ONCE(mesa->powered, true);
 	/* Keep a potentially floating sensor IRQ disabled until both rails have
 	 * settled. Firmware owns its trigger type; this only controls delivery.
 	 */
@@ -869,10 +901,10 @@ static void mesa_a9_power_off_locked(struct mesa_a9 *mesa)
 			mesa->vdd_1v8_on = false;
 	}
 
-	mesa->powered = false;
+	WRITE_ONCE(mesa->powered, false);
 	mesa->last_status_valid = false;
 	/* The Mesa patch is RAM-only and disappears with either rail. */
-	mesa->patch_loaded = false;
+	WRITE_ONCE(mesa->patch_loaded, false);
 	mesa->patch_version = 0;
 
 	if (any) {
@@ -1171,7 +1203,11 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	/* Apple waits up to one second for kCMDSetupPatchEnable to reach idle. */
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; polls < max_polls; polls++) {
+	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
+		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
+			ret = -ECANCELED;
+			goto pause;
+		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
@@ -1179,7 +1215,7 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 			break;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
-	if (polls == max_polls) {
+	if (!mesa->bio.capturing && polls == max_polls) {
 		ret = -ETIMEDOUT;
 		goto done;
 	}
@@ -1192,14 +1228,18 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 
 	max_polls = DIV_ROUND_UP(MESA_A9_PATCH_POLL_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; polls < max_polls; polls++) {
+	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
+		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
+			ret = -ECANCELED;
+			goto pause;
+		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
 		/* AppleMesa case 0x19 gates completion only on status 0x29. */
 		if (st.raw[MESA_A9_STATUS_ST_STATUS] ==
 					MESA_A9_PATCH_DONE_STATUS) {
-			mesa->patch_loaded = true;
+			WRITE_ONCE(mesa->patch_loaded, true);
 			mesa->patch_version = st.raw[15] |
 				((st.flags9 & BIT(1)) ? BIT(8) : 0);
 			ret = 0;
@@ -1403,7 +1443,11 @@ static int mesa_a9_send_encrypted_params_locked(struct mesa_a9 *mesa,
 	msleep(MESA_A9_SESSION_WAIT_MS);
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; polls < max_polls; polls++) {
+	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
+		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
+			ret = -ECANCELED;
+			goto pause;
+		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
@@ -1548,7 +1592,11 @@ static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
 
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; polls < max_polls; polls++) {
+	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
+		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
+			ret = -ECANCELED;
+			goto pause;
+		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			goto done;
@@ -1561,7 +1609,7 @@ static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
 		}
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
-	if (polls == max_polls) {
+	if (!mesa->bio.capturing && polls == max_polls) {
 		ret = -ETIMEDOUT;
 		goto done;
 	}
@@ -1706,7 +1754,11 @@ static int mesa_a9_sensor_serial_locked(struct mesa_a9 *mesa,
 
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
-	for (polls = 0; polls < max_polls; polls++) {
+	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
+		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
+			ret = -ECANCELED;
+			goto pause;
+		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
 			return ret;
@@ -1961,7 +2013,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
 		return -ENOKEY;
 
 	mesa->session_attempted = true;
-	mesa->session_ready = false;
+	WRITE_ONCE(mesa->session_ready, false);
 	mesa->session_exchange_complete = false;
 	mesa->session_counter_complete = false;
 	mesa->session_pairing_skipped = false;
@@ -2022,7 +2074,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
 	mesa->calibration_applied = mesa->flow.calibration_complete;
 	if (mesa->flow.calibration_complete)
 		mesa->calibration_result = 0;
-	mesa->session_ready = step == MESA_A9_STEP_DONE;
+	WRITE_ONCE(mesa->session_ready, step == MESA_A9_STEP_DONE);
 	mesa->last_status = st;
 	mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
 	memzero_explicit(&st, sizeof(st));
@@ -2036,8 +2088,10 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
 		 mesa_a9_stop_name(mesa->flow.stop_reason),
 		 mesa->flow.stop_ret, mesa->flow.stop_cmd,
 		 mesa->flow.stop_sep_status, mesa->flow.steps);
-	if (mesa->session_ready)
+	if (mesa->session_ready) {
+		apple_sep_a9_bio_sensor_ready();
 		return 0;
+	}
 
 	/* One attempt per boot: no retry, rails off, nothing left staged. */
 	mesa_a9_patch_clear_locked(mesa);
@@ -2267,6 +2321,8 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 	mesa->match_result_fetched = true;
 	/* Apple treats -1 in the first result word as no matched identity. */
 	mesa->match_identity_found = get_unaligned_le32(match) != U32_MAX;
+	if (mesa->match_identity_found)
+		memcpy(mesa->match_identity, match, sizeof(mesa->match_identity));
 
 	out_len = 0;
 	status = 0;
@@ -2428,7 +2484,11 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 
 	poll_ms = clamp(capture_poll_ms, 1U, 2000U);
 	max_polls = DIV_ROUND_UP(clamp(capture_wait_ms, 100U, 600000U), poll_ms);
-	for (polls = 0; polls < max_polls; polls++) {
+	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
+		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
+			ret = -ECANCELED;
+			goto pause;
+		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		mesa->capture_polls++;
 		if (ret)
@@ -2453,13 +2513,15 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		 * State 0 = idle: the sensor dropped a scan (state 0x11, error 5: the finger left) and ended
 		 * the capture.  Apple re-arms; so do we.  Seen in the sep9 and sep11 flights after touch 3.
 		 */
-		if (polls && st.state == 0 && !(st.flags11 & 0x70) && rearms < 200) {
+		if (polls && st.state == 0 && !(st.flags11 & 0x70) &&
+		    (mesa->bio.capturing || rearms < 200)) {
 			rearms++;
 			ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
 						 sizeof(mesa_a9_capture_start_tx));
 			if (ret)
 				goto pause;
-			dev_info(&mesa->spi->dev, "capture: idle, re-armed (%u)\n", rearms);
+			if (!mesa->bio.capturing || rearms <= 32)
+				dev_info(&mesa->spi->dev, "capture: idle, re-armed (%u)\n", rearms);
 		}
 		if (st.state == 7) {
 			if (st.context != MESA_A9_FRAME_LEN) {
@@ -2474,10 +2536,11 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		 */
 		irqs = atomic_read(&mesa->irq_count);
 		wait_event_timeout(mesa->irq_wait,
-				   atomic_read(&mesa->irq_count) != irqs,
+				   atomic_read(&mesa->irq_count) != irqs ||
+				   (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)),
 				   msecs_to_jiffies(poll_ms));
 	}
-	if (polls == max_polls) {
+	if (!mesa->bio.capturing && polls == max_polls) {
 		ret = -ETIMEDOUT;
 		goto pause;
 	}
@@ -2678,6 +2741,41 @@ static ssize_t mesa_a9_match_write(struct file *file,
  * zero-length token (empty-passcode keybag), then one capture per touch until
  * the 0x08 reply reports a stored identity.  Lift the finger between touches.
  */
+static void mesa_bio_changed(struct mesa_a9_bio *bio)
+{
+	lockdep_assert_held(&bio->lock);
+	bio->generation++;
+	WRITE_ONCE(bio->news, true);
+	wake_up_interruptible(bio->wq);
+}
+
+static void mesa_bio_touch(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_bio *bio = &mesa->bio;
+	unsigned int progress = min_t(unsigned int, mesa->enroll_progress, 255);
+	bool accepted = mesa->enroll_image_eligible && !mesa->enroll_step_status;
+
+	mutex_lock(&bio->lock);
+	bio->enrol.status = accepted ? 0 : MESA_A9_STATUS_RETRY;
+	if (accepted) {
+		bio->enrol.state = SEP_BIO_STATE_PROGRESS;
+		bio->enrol.stage = max(bio->enrol.stage,
+				      progress * (MESA_A9_BIO_STAGES - 1) / 255);
+		bio->enrol.progress_percent = progress * 100 / 255;
+	}
+	bio->enrol.guidance = accepted ? SEP_BIO_GUIDANCE_LIFT_AND_MOVE :
+					SEP_BIO_GUIDANCE_PLACE;
+	mesa_bio_changed(bio);
+	mutex_unlock(&bio->lock);
+	wait_event_timeout(mesa->irq_wait, READ_ONCE(bio->cancel), msecs_to_jiffies(900));
+	mutex_lock(&bio->lock);
+	if (bio->enrol.guidance != SEP_BIO_GUIDANCE_PLACE) {
+		bio->enrol.guidance = SEP_BIO_GUIDANCE_PLACE;
+		mesa_bio_changed(bio);
+	}
+	mutex_unlock(&bio->lock);
+}
+
 static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 {
 	static const u8 no_catacomb[4] = { 0xff, 0xff, 0xff, 0xff };
@@ -2705,7 +2803,8 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
 	if (ret)
 		goto out;
-	if (!mesa->enroll_no_catacomb_sent) {
+	if (!mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
+	    !mesa->bio.user_loaded && !mesa->bio.ids.count) {
 		ret = mesa_a9_sbio_xfer(0x2d, no_catacomb, sizeof(no_catacomb),
 					NULL, 0, &out_len, &status);
 		if (ret) {
@@ -2727,10 +2826,10 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 		goto out;
 	}
 
-	for (i = 0; i < touches && !mesa->enroll_complete; ) {
+	for (i = 0; (mesa->bio.capturing || i < touches) && !mesa->enroll_complete; ) {
 		ret = mesa_a9_capture_once_locked(mesa, 2, i == 0);
 		/* A wait without a finger is not a touch; two in a row end the enrolment. */
-		if (ret == -ETIMEDOUT && ++idle < 2)
+		if (!mesa->bio.capturing && ret == -ETIMEDOUT && ++idle < 2)
 			continue;
 		if (ret != -ETIMEDOUT)
 			idle = 0;
@@ -2745,8 +2844,22 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 		if (ret)
 			break;
 		/* Time to lift the finger before the next capture is started. */
-		if (!mesa->enroll_complete)
-			msleep(900);
+		if (!mesa->enroll_complete) {
+			if (mesa->bio.capturing)
+				mesa_bio_touch(mesa);
+			else
+				msleep(900);
+		}
+	}
+	if (mesa->bio.capturing && ret && !mesa->enroll_complete) {
+		int abort_ret;
+
+		/* 0x05 leaves EnrollMode even when no frame was ready. */
+		abort_ret = mesa_a9_sbio_xfer(0x05, NULL, 0, NULL, 0, &out_len, &status);
+		if (abort_ret) {
+			WRITE_ONCE(mesa->bio.needs_recovery, true);
+			dev_warn(mesa->dev, "enrol abort failed: %d SEP %#x\n", abort_ret, status);
+		}
 	}
 out:
 	mesa->enroll_result = ret;
@@ -2756,6 +2869,497 @@ out:
 		 mesa->enroll_failed_cmd, mesa->enroll_sep_status);
 	return ret;
 }
+
+static bool mesa_bio_present(struct mesa_a9 *mesa)
+{
+	return READ_ONCE(mesa->session_ready) && READ_ONCE(mesa->powered) &&
+	       READ_ONCE(mesa->patch_loaded);
+}
+
+static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid)
+{
+	unsigned int i;
+
+	for (i = 0; i < ids->count; i++)
+		if (!memcmp(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN))
+			return i;
+	return -ENOENT;
+}
+
+static void mesa_bio_info(void *priv, struct sep_bio_info *out)
+{
+	struct mesa_a9 *mesa = priv;
+	struct mesa_a9_bio *bio = &mesa->bio;
+
+	mutex_lock(&bio->lock);
+	out->sensor_present = mesa_bio_present(mesa) && !READ_ONCE(bio->needs_recovery);
+	out->enrolled = bio->ids.count;
+	out->capacity = SEP_BIO_A9_CAPACITY;
+	out->enroll_stages = MESA_A9_BIO_STAGES;
+	if (!bio->restoring) {
+		out->reserved[0] = SEP_BIO_INFO_LIVE_COUNT_VALID;
+		out->reserved[1] = bio->ids.count;
+	}
+	mutex_unlock(&bio->lock);
+}
+
+static void mesa_bio_list(void *priv, struct sep_bio_list *out)
+{
+	struct mesa_a9_bio *bio = &((struct mesa_a9 *)priv)->bio;
+
+	mutex_lock(&bio->lock);
+	out->count = bio->ids.count;
+	memcpy(out->id, bio->ids.id, out->count * sizeof(out->id[0]));
+	mutex_unlock(&bio->lock);
+}
+
+static void mesa_bio_clear_op(struct mesa_a9_bio *bio)
+{
+	memset(&bio->enrol, 0, sizeof(bio->enrol));
+	memzero_explicit(&bio->verify, sizeof(bio->verify));
+	memzero_explicit(bio->nonce, sizeof(bio->nonce));
+	memzero_explicit(bio->token_nonce, sizeof(bio->token_nonce));
+	memset(bio->token_identity, 0, sizeof(bio->token_identity));
+	memset(bio->label, 0, sizeof(bio->label));
+	WRITE_ONCE(bio->news, false);
+}
+
+static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce)
+{
+	struct mesa_a9_bio *bio = &mesa->bio;
+	int ret = 0;
+
+	mutex_lock(&bio->lock);
+	if (bio->active || bio->restoring)
+		ret = -EBUSY;
+	else if (!mesa_bio_present(mesa) || READ_ONCE(bio->needs_recovery))
+		ret = -ENODEV;
+	else if (label && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+		ret = -ENOSPC;
+	if (ret)
+		goto out;
+	mesa_bio_clear_op(bio);
+	WRITE_ONCE(bio->cancel, false);
+	if (label) {
+		memcpy(bio->label, label, sizeof(bio->label));
+		bio->enrol.state = SEP_BIO_STATE_PENDING;
+		bio->enrol.stages_total = MESA_A9_BIO_STAGES;
+		bio->enrol.guidance = SEP_BIO_GUIDANCE_PLACE;
+	} else if (!bio->ids.count) {
+		bio->verify.state = SEP_BIO_STATE_DONE;
+		bio->verify.result = SEP_BIO_NO_MATCH;
+		mesa_bio_changed(bio);
+		goto out;
+	} else {
+		memcpy(bio->nonce, nonce, sizeof(bio->nonce));
+		bio->verify.state = SEP_BIO_STATE_PENDING;
+		bio->verify.guidance = SEP_BIO_GUIDANCE_PLACE;
+	}
+	WRITE_ONCE(bio->active, true);
+	mesa_bio_changed(bio);
+	queue_work(bio->queue, &bio->work);
+out:
+	mutex_unlock(&bio->lock);
+	return ret;
+}
+
+static int mesa_bio_enrol(void *priv, const struct sep_bio_enrol_start *req)
+{
+	return mesa_bio_start(priv, req->label, NULL);
+}
+
+static int mesa_bio_verify(void *priv, const struct sep_bio_verify_start *req)
+{
+	return mesa_bio_start(priv, NULL, req->nonce);
+}
+
+/* Both the SEP user and its per-finger UUID must match the local index. */
+static int mesa_bio_match(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_bio *bio = &mesa->bio;
+	struct sep_bio_verify_poll *v = &bio->verify;
+	const u8 *uuid = mesa->match_identity + sizeof(__le32);
+	int ret;
+
+	if (!mesa->match_result_fetched) {
+		v->status = MESA_A9_STATUS_RETRY;
+		return -ENODATA;
+	}
+	if (!mesa->match_identity_found) {
+		v->result = SEP_BIO_NO_MATCH;
+		return 0;
+	}
+	if (get_unaligned_le32(mesa->match_identity) != MESA_A9_USER_ID ||
+	    mesa_bio_find(&bio->ids, uuid) < 0)
+		return -EPROTO;
+	ret = get_random_bytes_wait(v->token, sizeof(v->token));
+	if (ret || !memchr_inv(v->token, 0, sizeof(v->token))) {
+		memzero_explicit(v->token, sizeof(v->token));
+		return ret ?: -EIO;
+	}
+	memcpy(v->uuid, uuid, sizeof(v->uuid));
+	memcpy(bio->token_nonce, bio->nonce, sizeof(bio->nonce));
+	memcpy(bio->token_identity, uuid, sizeof(bio->token_identity));
+	bio->minted_mono = ktime_get_ns();
+	bio->minted_boot = ktime_get_boottime_ns();
+	v->deadline_ns = bio->minted_mono + 10ULL * NSEC_PER_SEC;
+	v->result = SEP_BIO_MATCH;
+	return 0;
+}
+
+static int mesa_bio_record(struct mesa_a9 *mesa, const u8 *label)
+{
+	struct sep_bio_a9_identities *ids = &mesa->bio.ids;
+	const u8 *uuid = mesa->enroll_identity + sizeof(__le32);
+	int i;
+
+	if (get_unaligned_le32(mesa->enroll_identity) != MESA_A9_USER_ID ||
+	    !memchr_inv(uuid, 0, SEP_BIO_UUID_LEN))
+		return -EPROTO;
+	i = mesa_bio_find(ids, uuid);
+	if (i < 0) {
+		if (ids->count == SEP_BIO_A9_CAPACITY)
+			return -ENOSPC;
+		i = ids->count++;
+	}
+	memcpy(ids->id[i].uuid, uuid, SEP_BIO_UUID_LEN);
+	if (label)
+		memcpy(ids->id[i].label, label, SEP_BIO_LABEL_LEN);
+	return 0;
+}
+
+static void mesa_bio_work(struct work_struct *work)
+{
+	struct mesa_a9_bio *bio = container_of(work, struct mesa_a9_bio, work);
+	struct mesa_a9 *mesa = container_of(bio, struct mesa_a9, bio);
+	bool enrol, stored = false, dirty = false;
+	int ret;
+
+	mutex_lock(&mesa->lock);
+	enrol = bio->enrol.state != SEP_BIO_STATE_IDLE;
+	bio->capturing = true;
+	if (READ_ONCE(bio->cancel))
+		ret = -ECANCELED;
+	else if (!mesa_bio_present(mesa))
+		ret = -ENODEV;
+	else if (bio->restoring)
+		ret = -EBUSY;
+	else if (enrol && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+		ret = -ENOSPC;
+	else if (enrol) {
+		mesa->enroll_complete = false;
+		ret = mesa_a9_enroll_locked(mesa, 0);
+		stored = mesa->enroll_complete;
+	} else {
+		ret = mesa_a9_capture_once_locked(mesa, 1, true);
+		if (READ_ONCE(bio->cancel) && mesa_a9_match_cancel_locked(mesa))
+			WRITE_ONCE(bio->needs_recovery, true);
+	}
+	bio->capturing = false;
+	mutex_lock(&bio->lock);
+	if (enrol) {
+		if (stored) {
+			/* 0x08 may have stored the template even if frame close failed. */
+			int record_ret = mesa_bio_record(mesa, bio->label);
+
+			if (!record_ret) {
+				memcpy(bio->enrol.uuid, mesa->enroll_identity + 4,
+				       sizeof(bio->enrol.uuid));
+				dirty = true;
+			}
+			ret = ret ?: record_ret;
+		}
+		if (!ret && !dirty)
+			ret = -EPROTO;
+		bio->enrol.guidance = SEP_BIO_GUIDANCE_NONE;
+		bio->enrol.status = 0;
+		if (ret) {
+			bio->enrol.state = SEP_BIO_STATE_FAILED;
+			if (!READ_ONCE(bio->cancel))
+				bio->enrol.status = mesa->enroll_sep_status ?: mesa->relay_sep_status ?: 2;
+		} else {
+			bio->enrol.state = SEP_BIO_STATE_DONE;
+			bio->enrol.stage = MESA_A9_BIO_STAGES;
+			bio->enrol.progress_percent = 100;
+		}
+	} else {
+		if (READ_ONCE(bio->cancel))
+			ret = -ECANCELED;
+		if (!ret)
+			ret = mesa_bio_match(mesa);
+		bio->verify.guidance = SEP_BIO_GUIDANCE_NONE;
+		bio->verify.state = ret ? SEP_BIO_STATE_FAILED : SEP_BIO_STATE_DONE;
+		if (ret) {
+			bio->verify.result = SEP_BIO_NOT_COMPARED;
+			if (!bio->verify.status && ret != -ECANCELED)
+				bio->verify.status = mesa->relay_sep_status ?: 2;
+		}
+	}
+	WRITE_ONCE(bio->active, false);
+	mesa_bio_changed(bio);
+	mutex_unlock(&bio->lock);
+	mutex_unlock(&mesa->lock);
+	if (dirty)
+		apple_sep_a9_bio_dirty();
+}
+
+static void mesa_bio_cancel(void *priv, bool closing)
+{
+	struct mesa_a9 *mesa = priv;
+	struct mesa_a9_bio *bio = &mesa->bio;
+
+	mutex_lock(&bio->lock);
+	if (bio->active)
+		WRITE_ONCE(bio->cancel, true);
+	mutex_unlock(&bio->lock);
+	wake_up(&mesa->irq_wait);
+	flush_work(&bio->work);
+	if (closing) {
+		mutex_lock(&bio->lock);
+		mesa_bio_clear_op(bio);
+		mutex_unlock(&bio->lock);
+	}
+}
+
+static bool mesa_bio_token_valid(struct mesa_a9_bio *bio)
+{
+	u64 mono = ktime_get_ns();
+	u64 elapsed = ktime_get_boottime_ns() - bio->minted_boot;
+
+	return mono <= bio->verify.deadline_ns &&
+	       elapsed <= (mono - bio->minted_mono) + NSEC_PER_MSEC &&
+	       !memcmp(bio->nonce, bio->token_nonce, sizeof(bio->nonce)) &&
+	       !memcmp(bio->verify.uuid, bio->token_identity, sizeof(bio->token_identity));
+}
+
+static int mesa_bio_snapshot(void *priv, unsigned int cmd, void *out, u64 *generation)
+{
+	struct mesa_a9_bio *bio = &((struct mesa_a9 *)priv)->bio;
+	int ret = 0;
+
+	mutex_lock(&bio->lock);
+	*generation = bio->generation;
+	if (cmd == SEP_BIO_ENROL_POLL) {
+		struct sep_bio_enrol_poll *e = out;
+
+		if (bio->verify.state)
+			ret = -EBUSY;
+		*e = bio->enrol;
+		e->stages_total = MESA_A9_BIO_STAGES;
+	} else {
+		struct sep_bio_verify_poll *v = out;
+
+		if (bio->enrol.state)
+			ret = -EBUSY;
+		*v = bio->verify;
+		if (v->state == SEP_BIO_STATE_DONE && v->result == SEP_BIO_MATCH &&
+		    !mesa_bio_token_valid(bio)) {
+			v->result = SEP_BIO_NOT_COMPARED;
+			memset(v->uuid, 0, sizeof(v->uuid));
+			memzero_explicit(v->token, sizeof(v->token));
+			v->deadline_ns = 0;
+		}
+	}
+	mutex_unlock(&bio->lock);
+	return ret;
+}
+
+static void mesa_bio_ack(void *priv, u64 generation)
+{
+	struct mesa_a9_bio *bio = &((struct mesa_a9 *)priv)->bio;
+
+	mutex_lock(&bio->lock);
+	if (generation == bio->generation) {
+		WRITE_ONCE(bio->news, false);
+		if (bio->enrol.state == SEP_BIO_STATE_PROGRESS)
+			bio->enrol.state = SEP_BIO_STATE_PENDING;
+		if (bio->active)
+			bio->enrol.status = 0;
+		if (bio->verify.state == SEP_BIO_STATE_DONE &&
+		    bio->verify.result == SEP_BIO_MATCH) {
+			bio->verify.result = SEP_BIO_NOT_COMPARED;
+			memset(bio->verify.uuid, 0, sizeof(bio->verify.uuid));
+			memzero_explicit(bio->verify.token, sizeof(bio->verify.token));
+			bio->verify.deadline_ns = 0;
+		}
+	}
+	mutex_unlock(&bio->lock);
+}
+
+static bool mesa_bio_ready(void *priv)
+{
+	struct mesa_a9 *mesa = priv;
+
+	return READ_ONCE(mesa->bio.news);
+}
+
+/* The misc layer serializes START with these maintenance operations. Never
+ * wait behind an active capture (its hardware lock spans the finger wait).
+ */
+static int mesa_bio_lock_idle(struct mesa_a9 *mesa)
+{
+	if (!mutex_trylock(&mesa->lock))
+		return -EBUSY;
+	if (READ_ONCE(mesa->bio.active)) {
+		mutex_unlock(&mesa->lock);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static void mesa_bio_reset_ids(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_bio *bio = &mesa->bio;
+
+	mutex_lock(&bio->lock);
+	mesa_bio_clear_op(bio);
+	memset(&bio->ids, 0, sizeof(bio->ids));
+	bio->global_loaded = false;
+	bio->user_loaded = false;
+	bio->restoring = false;
+	mesa->enroll_no_catacomb_sent = true;
+	mutex_unlock(&bio->lock);
+}
+
+static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
+{
+	struct mesa_a9 *mesa = priv;
+	__le32 global = cpu_to_le32(U32_MAX);
+	size_t length;
+	u32 status;
+	int ret;
+
+	ret = mesa_bio_lock_idle(mesa);
+	if (ret)
+		return ret;
+	if (req && mesa_bio_find(&mesa->bio.ids, req->uuid) < 0)
+		ret = -ENOENT;
+	else if (req && mesa->bio.ids.count != 1)
+		ret = -EOPNOTSUPP;
+	else {
+		ret = mesa_a9_sbio_xfer(0x2d, &global, sizeof(global), NULL, 0, &length, &status);
+		if (!ret)
+			mesa_bio_reset_ids(mesa);
+	}
+	mutex_unlock(&mesa->lock);
+	if (!ret)
+		apple_sep_a9_bio_dirty();
+	return ret;
+}
+
+static void mesa_bio_loaded(struct mesa_a9 *mesa, bool global)
+{
+	mutex_lock(&mesa->bio.lock);
+	if (global)
+		mesa->bio.global_loaded = true;
+	else
+		mesa->bio.user_loaded = true;
+	mesa->bio.restoring = true;
+	mutex_unlock(&mesa->bio.lock);
+}
+
+static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len)
+{
+	struct mesa_a9 *mesa = priv;
+	u8 key[24] = {};
+	size_t length;
+	u32 status;
+	int ret;
+
+	ret = mesa_bio_lock_idle(mesa);
+	if (ret)
+		return ret;
+	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
+	switch (cmd) {
+	case SEP_BIO_A9_CATACOMB_PREPARE:
+		ret = mesa_a9_sbio_xfer(0x6c, key, sizeof(key), data, SEP_BIO_A9_BLOB_MAX,
+					&length, &status);
+		if (!ret && (length < 0x40 || length > SEP_BIO_A9_BLOB_MAX))
+			ret = -EPROTO;
+		if (!ret)
+			*len = length;
+		break;
+	case SEP_BIO_A9_CATACOMB_CONFIRM:
+		ret = mesa_a9_sbio_xfer(0x37, key, sizeof(key), NULL, 0, &length, &status);
+		break;
+	case SEP_BIO_A9_CATACOMB_LOAD: {
+		u32 uid = get_unaligned_le32(data + 8);
+		bool global = uid == U32_MAX;
+
+		if ((!global && uid != MESA_A9_USER_ID) || memchr_inv(data + 12, 0, 20))
+			ret = -EINVAL;
+		else {
+			ret = mesa_a9_sbio_xfer(0x6d, data, *len, NULL, 0, &length, &status);
+			if (!ret)
+				mesa_bio_loaded(mesa, global);
+		}
+		break;
+	}
+	default:
+		ret = -ENOTTY;
+	}
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
+static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bool set)
+{
+	struct mesa_a9 *mesa = priv;
+	struct mesa_a9_bio *bio = &mesa->bio;
+	unsigned int i, j;
+	int ret;
+
+	ret = mesa_bio_lock_idle(mesa);
+	if (ret)
+		return ret;
+	mutex_lock(&bio->lock);
+	if (!set) {
+		*ids = bio->ids;
+		goto out;
+	}
+	if (ids->count > SEP_BIO_A9_CAPACITY || ids->reserved) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (bio->restoring && !(bio->global_loaded && bio->user_loaded)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < ids->count; i++) {
+		if (!memchr_inv(ids->id[i].uuid, 0, SEP_BIO_UUID_LEN)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		for (j = 0; j < i; j++)
+			if (!memcmp(ids->id[j].uuid, ids->id[i].uuid, SEP_BIO_UUID_LEN)) {
+				ret = -EINVAL;
+				goto out;
+			}
+	}
+	mesa_bio_clear_op(bio);
+	memset(&bio->ids, 0, sizeof(bio->ids));
+	bio->ids.count = ids->count;
+	memcpy(bio->ids.id, ids->id, ids->count * sizeof(ids->id[0]));
+	bio->restoring = false;
+out:
+	mutex_unlock(&bio->lock);
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
+static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
+	.info = mesa_bio_info,
+	.list = mesa_bio_list,
+	.enrol = mesa_bio_enrol,
+	.verify = mesa_bio_verify,
+	.snapshot = mesa_bio_snapshot,
+	.ack = mesa_bio_ack,
+	.ready = mesa_bio_ready,
+	.cancel = mesa_bio_cancel,
+	.delete = mesa_bio_delete,
+	.blob = mesa_bio_blob,
+	.identities = mesa_bio_identities,
+};
 
 static ssize_t mesa_a9_enroll_write(struct file *file,
 				    const char __user *ubuf,
@@ -2774,6 +3378,11 @@ static ssize_t mesa_a9_enroll_write(struct file *file,
 
 	mutex_lock(&mesa->lock);
 	ret = mesa_a9_enroll_locked(mesa, touches);
+	if (!ret && mesa->enroll_complete) {
+		mutex_lock(&mesa->bio.lock);
+		mesa_bio_record(mesa, NULL);
+		mutex_unlock(&mesa->bio.lock);
+	}
 	mutex_unlock(&mesa->lock);
 	return ret ? ret : count;
 }
@@ -2834,6 +3443,10 @@ static ssize_t mesa_a9_sbio_raw_write(struct file *file, const char __user *ubuf
 	mutex_lock(&mesa->lock);
 	ret = mesa_a9_sbio_xfer(req[0], count > 1 ? req + 1 : NULL, count - 1,
 				reply + 12, MESA_A9_SBIO_RAW_MAX, &out_len, &status);
+	if (!ret && req[0] == 0x6d && count >= 1 + 0x40)
+		mesa_bio_loaded(mesa, get_unaligned_le32(req + 9) == U32_MAX);
+	if (!ret && req[0] == 0x2d && count == 5 && get_unaligned_le32(req + 1) == U32_MAX)
+		mesa_bio_reset_ids(mesa);
 	put_unaligned_le32(ret, reply);
 	put_unaligned_le32(status, reply + 4);
 	put_unaligned_le32(out_len, reply + 8);
@@ -3334,6 +3947,16 @@ static int mesa_a9_probe(struct spi_device *spi)
 		mesa->irq_requested = true;
 	}
 
+	mutex_init(&mesa->bio.lock);
+	INIT_WORK(&mesa->bio.work, mesa_bio_work);
+	mesa->bio.queue = alloc_ordered_workqueue("mesa-a9-bio", 0);
+	if (!mesa->bio.queue)
+		return -ENOMEM;
+	ret = apple_sep_a9_bio_register(&mesa_bio_ops, mesa, &mesa->bio.wq);
+	if (ret) {
+		destroy_workqueue(mesa->bio.queue);
+		return ret;
+	}
 	mesa_a9_debugfs_init(mesa);
 
 	dev_info(dev,
@@ -3352,6 +3975,8 @@ static void mesa_a9_remove(struct spi_device *spi)
 {
 	struct mesa_a9 *mesa = spi_get_drvdata(spi);
 
+	apple_sep_a9_bio_unregister(mesa);
+	destroy_workqueue(mesa->bio.queue);
 	debugfs_remove_recursive(mesa->dbg);
 	mutex_lock(&mesa->lock);
 	mesa_a9_patch_clear_locked(mesa);
@@ -3368,6 +3993,7 @@ static void mesa_a9_shutdown(struct spi_device *spi)
 {
 	struct mesa_a9 *mesa = spi_get_drvdata(spi);
 
+	apple_sep_a9_bio_unregister(mesa);
 	mutex_lock(&mesa->lock);
 	mesa_a9_patch_clear_locked(mesa);
 	mesa_a9_calibration_clear_locked(mesa);
