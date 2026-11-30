@@ -28,3 +28,7 @@
 &isp {
 	apple,platform-id = <0x24>;
 };
+
+&sep {
+	compatible = "apple,s8003-sep", "apple,s8000-sep";
+};
