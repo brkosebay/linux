@@ -2387,6 +2387,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	bool started = false;
 	int pause_ret, relay_ret = 0, ret;
 	int irqs;
+	unsigned int rearms = 0;
 
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
@@ -2447,6 +2448,18 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			seen_flags11 = st.flags11;
 			seen_context = st.context;
 			logged++;
+		}
+		/*
+		 * State 0 = idle: the sensor dropped a scan (state 0x11, error 5: the finger left) and ended
+		 * the capture.  Apple re-arms; so do we.  Seen in the sep9 and sep11 flights after touch 3.
+		 */
+		if (polls && st.state == 0 && !(st.flags11 & 0x70) && rearms < 200) {
+			rearms++;
+			ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
+						 sizeof(mesa_a9_capture_start_tx));
+			if (ret)
+				goto pause;
+			dev_info(&mesa->spi->dev, "capture: idle, re-armed (%u)\n", rearms);
 		}
 		if (st.state == 7) {
 			if (st.context != MESA_A9_FRAME_LEN) {
