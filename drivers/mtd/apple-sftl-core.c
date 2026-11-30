@@ -471,6 +471,18 @@ static int sftl_read_address(struct apple_sftl *sftl, u32 address,
 			      sftl->page, sftl->oob);
 }
 
+/* The caller owns page/oob throughout a sequential record walk. */
+static int sftl_read_record(struct apple_sftl *sftl, u32 address, u32 *page,
+			    unsigned int *chunk)
+{
+	if ((address & ~3U) == *page) {
+		*chunk = address & 3;
+		return 0;
+	}
+	*page = address & ~3U;
+	return sftl_read_address(sftl, address, chunk);
+}
+
 static struct sftl_run *sftl_find(struct apple_sftl *sftl, u32 logical)
 {
 	struct rb_node *node = sftl->runs.rb_node;
@@ -1305,7 +1317,7 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 				  unsigned long *fallback_refs)
 {
 	u32 cursor = 0, map_records = 0, i, previous_order = 0, stride = sftl_stride(sftl);
-	u32 subblocks = sftl->geo->subblocks;
+	u32 subblocks = sftl->geo->subblocks, page = U32_MAX;
 	u64 first_sequence = records->items[first].stamp & SFTL_SEQUENCE;
 	bool base_tags = true, at_base = false, native = false, short_range = false;
 
@@ -1320,7 +1332,7 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 		    order < previous_order || (record->address & 3) != (index & 3))
 			return SFTL_BAD(sftl, -EBADMSG, "generation record %u at %#x: stamp %#llx, first sequence %llu, order %u after %u", index, record->address, record->stamp, first_sequence, order, previous_order);
 		previous_order = order;
-		ret = sftl_read_address(sftl, record->address, &chunk);
+		ret = sftl_read_record(sftl, record->address, &page, &chunk);
 		if (ret)
 			return ret;
 		meta = sftl->oob + chunk * SFTL_META;
@@ -1925,11 +1937,14 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	footer = kmalloc(chunks * SFTL_CHUNK, GFP_KERNEL);
 	if (!footer)
 		return -ENOMEM;
-	for (index = 0; index < chunks / 4; index++) {
-		ret = sftl_read_address(sftl, block * sftl_stride(sftl) +
-					(pages - chunks / 4 + index) * 4, &chunk);
-		if (ret)
-			goto out;
+	/* The caller just read the last page to identify this summary. */
+	for (index = chunks / 4; index-- > 0; ) {
+		if (index != chunks / 4 - 1) {
+			ret = sftl_read_address(sftl, block * sftl_stride(sftl) +
+						(pages - chunks / 4 + index) * 4, &chunk);
+			if (ret)
+				goto out;
+		}
 		for (chunk = 0; chunk < 4; chunk++)
 			if (memcmp(footer_meta, sftl->oob + chunk * SFTL_META, SFTL_META)) {
 				ret = SFTL_BAD(sftl, -EBADMSG, "summary block %u page %u chunk %u: meta %16ph differs", block, pages - chunks / 4 + index, chunk, sftl->oob + chunk * SFTL_META);
@@ -6104,7 +6119,7 @@ static int sftl_snapshot_locked(struct apple_sftl *sftl, size_t max_bytes,
 {
 	struct apple_sftl_snapshot *snapshot;
 	size_t map_bytes, context_bytes;
-	u32 i = 0;
+	u32 i = 0, page = U32_MAX;
 	unsigned int chunk;
 	int ret = 0;
 
@@ -6139,7 +6154,7 @@ static int sftl_snapshot_locked(struct apple_sftl *sftl, size_t max_bytes,
 		const struct sftl_record *reference = &sftl->context.items[i];
 		struct apple_sftl_context_record *record = &snapshot->opaque[i];
 
-		ret = sftl_read_address(sftl, reference->address, &chunk);
+		ret = sftl_read_record(sftl, reference->address, &page, &chunk);
 		if (ret) {
 			sftl->failed = true;
 			goto failed;
