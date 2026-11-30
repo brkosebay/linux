@@ -554,7 +554,7 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 /* Proven AppleMesa command frames and bounds. */
 #define MESA_A9_PATCH_MAX		(64 * 1024)
 #define MESA_A9_PATCH_POLL_MS		1000
-#define MESA_A9_CAPTURE_WAIT_MS		30000
+#define MESA_A9_CAPTURE_WAIT_MS		600000
 #define MESA_A9_POLL_INTERVAL_MS	10
 #define MESA_A9_FRAME_LEN		19668
 #define MESA_A9_SENSOR_ID		0x3350
@@ -735,7 +735,11 @@ struct mesa_a9 {
  * memory reads and need no capability.
  */
 /* Capture bring-up knobs, changeable at runtime under /sys/module/mesa_a9/parameters. */
-static unsigned int capture_poll_ms = MESA_A9_POLL_INTERVAL_MS;
+/*
+ * 250 ms: with a 10 ms status poll the sensor never reached state 7 (frame ready); at 250 ms every touch
+ * produced a frame (sep9 flight, 2026-11-30).  Apple does not poll at all, it waits for the interrupt.
+ */
+static unsigned int capture_poll_ms = 250;
 static unsigned int capture_wait_ms = MESA_A9_CAPTURE_WAIT_MS;
 
 static int mesa_a9_may_mutate(void)
@@ -2417,7 +2421,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	started = true;
 
 	poll_ms = clamp(capture_poll_ms, 1U, 2000U);
-	max_polls = DIV_ROUND_UP(clamp(capture_wait_ms, 100U, 60000U), poll_ms);
+	max_polls = DIV_ROUND_UP(clamp(capture_wait_ms, 100U, 600000U), poll_ms);
 	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		mesa->capture_polls++;
@@ -2654,7 +2658,7 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	u8 record[MESA_A9_MATCH_MODE_LEN] = { };
 	size_t out_len = 0;
 	u32 status = 0;
-	unsigned int i;
+	unsigned int i, idle = 0;
 	int ret;
 
 	ret = mesa_a9_guard(mesa, true);
@@ -2697,20 +2701,23 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 		goto out;
 	}
 
-	for (i = 0; i < touches && !mesa->enroll_complete; i++) {
+	for (i = 0; i < touches && !mesa->enroll_complete; ) {
 		ret = mesa_a9_capture_once_locked(mesa, 2, i == 0);
-		mesa->enroll_touches = i + 1;
+		/* A wait without a finger is not a touch; two in a row end the enrolment. */
+		if (ret == -ETIMEDOUT && ++idle < 2)
+			continue;
+		if (ret != -ETIMEDOUT)
+			idle = 0;
+		mesa->enroll_touches = ++i;
 		dev_info(&mesa->spi->dev,
 			 "enroll: touch %u ret=%d eligible=%u image_error=%d step=%#x progress=%u stored=%u complete=%u failed_cmd=%#x relay_cmd=%#x sep_status=%#x\n",
-			 i + 1, ret, mesa->enroll_image_eligible,
+			 i, ret, mesa->enroll_image_eligible,
 			 mesa->enroll_image_error, mesa->enroll_step_status,
 			 mesa->enroll_progress, mesa->enroll_stored,
 			 mesa->enroll_complete, mesa->enroll_failed_cmd,
 			 mesa->relay_failed_cmd, mesa->relay_sep_status);
-		/* No finger within the wait is not fatal: the SEP stays in enrol mode. */
-		if (ret && ret != -ETIMEDOUT)
+		if (ret)
 			break;
-		ret = 0;
 		/* Time to lift the finger before the next capture is started. */
 		if (!mesa->enroll_complete)
 			msleep(900);
