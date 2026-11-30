@@ -101,6 +101,9 @@ patternProperties:
   "^regulator-touch-(analog|core|hv)$":
     $ref: /schemas/regulator/apple,pmic-touch-regulator.yaml
 
+  "^regulator@[0-9a-f]+$":
+    $ref: /schemas/regulator/apple,d2365-mesa-ldo.yaml
+
 required:
   - compatible
   - reg
