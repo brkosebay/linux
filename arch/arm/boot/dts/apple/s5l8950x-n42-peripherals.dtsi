@@ -7,7 +7,7 @@
  *
  * Expects the core lane's s5l8950x.dtsi labels:
  *   &soc, &gpio (pin-count = <232>), &aic, &refclk24mhz,
- *   &spi1_ps, &i2c0_ps, &i2c1_ps, &uart3_ps, &uart5_ps, &uart3, &otgphy.
+ *   &spi1_ps, &i2c0_ps, &i2c1_ps, &i2c2_ps, &uart3_ps, &uart5_ps, &uart3, &otgphy.
  *
  * Verified against the live iPhone5,2 iOS 8.4.1 (12H321) IODeviceTree/ioreg
  * capture and the iPhone5,2 10.3.4 (14G61) ADT and kernelcache.
@@ -117,6 +117,10 @@
 };
 
 &i2c1_ps {
+	status = "okay";
+};
+
+&i2c2_ps {
 	status = "okay";
 };
 
@@ -317,6 +321,26 @@
 		compass@c {
 			compatible = "asahi-kasei,ak8963";
 			reg = <0x0c>;
+		};
+	};
+
+	/* The live ADT's als@29 has interrupt statistics on I2C2. */
+	i2c2: i2c@3400000 {
+		compatible = "apple,s5l8940x-i2c";
+		reg = <0x3400000 0x1000>;
+		clock-frequency = <100000>;
+		interrupts = <20>;
+		clocks = <&i2c2_ps>;
+		clock-names = "i2c";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		light-sensor@29 {
+			compatible = "amstaos,tsl2581";
+			reg = <0x29>;
+			interrupt-parent = <&gpio>;
+			interrupts = <230 IRQ_TYPE_LEVEL_LOW>;
 		};
 	};
 
