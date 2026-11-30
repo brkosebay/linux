@@ -85,8 +85,14 @@ static void sftl_set_limits(struct queue_limits *limits)
 	/* 4 KiB segments: enough of them to fill a whole request. */
 	limits->max_segments = max_t(unsigned int, BLK_MAX_SEGMENTS,
 				     sectors / (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT));
-	/* blk_apply_bdi_limits derives readahead from twice io_opt. */
-	limits->io_opt = round_down(sectors << SECTOR_SHIFT, SFTL_LOGICAL_BYTES);
+	/*
+	 * blk_apply_bdi_limits derives readahead from twice io_opt. One stripe
+	 * (four 16 KiB NAND pages, 64 KiB) gives 128 KiB of readahead: io_opt at
+	 * the request size gave 8 MiB, so every file access read 8 MiB from NAND
+	 * and Omarchy-A on the iPhone 5 crawled and drained its battery
+	 * (2026-11-30). Large requests still go whole up to max_hw_sectors.
+	 */
+	limits->io_opt = 4 * 16384;
 }
 
 /*
