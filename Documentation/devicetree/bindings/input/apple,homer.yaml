@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/apple,homer.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Homer solid-state Home button controller
+
+maintainers:
+  - Berkay Kösebay <berkaykosebay@gmail.com>
+
+description:
+  The Home button of the iPhone 7 and 7 Plus does not move. A microcontroller
+  called Homer reads its force sensor, decides press and release, and talks
+  to the application processor over a UART with Apple's HID transport
+  protocol. Its firmware and calibration are stored in its own flash.
+
+allOf:
+  - $ref: /schemas/serial/serial-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: apple,homer
+
+  reset-gpios:
+    maxItems: 1
+
+  bootstrap-gpios:
+    maxItems: 1
+    description:
+      Selects the microcontroller's ROM loader when it is active at the end
+      of reset. Only needed to rewrite the flash.
+
+  interrupts:
+    maxItems: 1
+    description: Raised by the controller after it reset on its own.
+
+required:
+  - compatible
+  - reset-gpios
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    serial {
+        button {
+            compatible = "apple,homer";
+            reset-gpios = <&pmu_gpio 19 GPIO_ACTIVE_LOW>;
+            bootstrap-gpios = <&pinctrl_ap 203 GPIO_ACTIVE_HIGH>;
+        };
+    };
