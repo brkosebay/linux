@@ -17,6 +17,28 @@
 	compatible = "apple,n42ap", "apple,s5l8950x", "apple,arm";
 	model = "Apple iPhone 5 (Global) (iPhone5,2)";
 
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-level = <2>;
+		};
+
+		opp-840000000 {
+			opp-hz = /bits/ 64 <840000000>;
+			opp-level = <3>;
+		};
+
+		opp-1104000000 {
+			opp-hz = /bits/ 64 <1104000000>;
+			opp-level = <4>;
+		};
+
+		/* Slot 5 requires SoC boost and a thermal time budget. */
+	};
+
 	aliases {
 		serial0 = &uart6;
 	};
@@ -42,6 +64,18 @@
 		linux,initrd-start = <0x88000000>;
 		linux,initrd-end   = <0x88000000>;
 	};
+};
+
+&cpu0 {
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+&cpu1 {
+	operating-points-v2 = <&cpu_opp_table>;
+};
+
+&cpufreq {
+	status = "okay";
 };
 
 &uart6_ps {
