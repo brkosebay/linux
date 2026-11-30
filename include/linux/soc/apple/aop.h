@@ -42,6 +42,15 @@ void apple_aop_unlisten(const struct apple_aop_service *service);
 int apple_aop_call(const struct apple_aop_service *service, u16 subtype,
 		   const void *data, size_t len, void *reply, size_t reply_len);
 
+/*
+ * As apple_aop_call(), but returns 0 once the service replied and stores its
+ * return code unchanged in @retcode. For services that answer with IOReturn
+ * codes (0xe00002xx), which apple_aop_call() folds into -EIO.
+ */
+int apple_aop_call_ret(const struct apple_aop_service *service, u16 subtype,
+		       const void *data, size_t len, void *reply, size_t reply_len,
+		       u32 *retcode);
+
 /* The EPIC notification subtype that sets a service property */
 #define APPLE_AOP_SET_PROPERTY		0x4
 
