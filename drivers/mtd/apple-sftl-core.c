@@ -181,7 +181,7 @@ struct sftl_records {
 	u32 count, capacity;
 };
 
-#define SFTL_STRIPE_MAX 4
+#define SFTL_STRIPE_MAX (APPLE_SFTL_WRITE_MAX / 4)
 
 #define SFTL_GC_BATCH 32U
 #define SFTL_GC_TIMEOUT (15U * HZ)
@@ -293,6 +293,7 @@ struct apple_sftl {
 	u8 *rcache;
 	u8 rcache_oob[APPLE_PPN_OOB_SIZE];
 	u32 rcache_addr;
+	struct apple_ppn_program stripe_prog[SFTL_STRIPE_MAX];
 	u8 stripe_oob[SFTL_STRIPE_MAX][APPLE_PPN_OOB_SIZE];
 	u8 *stage, *move;	/* the page being appended, a page being moved */
 	u8 stage_oob[APPLE_PPN_OOB_SIZE], move_oob[APPLE_PPN_OOB_SIZE];
@@ -2151,17 +2152,11 @@ static ulong read_cache_hits, read_cache_misses;
 module_param(read_cache_hits, ulong, 0644);
 module_param(read_cache_misses, ulong, 0644);
 
-/*
- * Stripes (K5a): user writes of more than one NAND page program up to
- * program_batch pages of the open block at once, one per lane, through the
- * provider's program_pages, which runs the two buses at the same time.
- * 4 (default, one page per lane, as iOS queues several per bus); 1: one page
- * at a time, as before.
- */
-static unsigned int program_batch = 4;
+/* Up to two N42 package queues per write to the open block. */
+static unsigned int program_batch = SFTL_STRIPE_MAX;
 module_param(program_batch, uint, 0644);
 MODULE_PARM_DESC(program_batch,
-		 "NAND pages a user write programs at once, one per lane (1: one at a time; at most 4)");
+		 "Maximum physical pages per user program batch (1..64)");
 static ulong stripes, stripe_pages, stripe_failures;
 module_param(stripes, ulong, 0644);
 module_param(stripe_pages, ulong, 0644);
@@ -5136,7 +5131,7 @@ static int sftl_write_page(struct apple_sftl *sftl, u32 logical_page,
 
 /*
  * How many whole pages a stripe may take at the append point: at most
- * @want, one per lane of the open block, none of them past the point where
+ * @want, in lane order in the open block, none of them past the point where
  * the block must close (the last one may close it), and nothing pending.
  * 0 or 1: write page by page.
  */
@@ -5148,7 +5143,9 @@ static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want)
 	if (want < 2 || !sftl->ppn->ops->program_pages || block == U32_MAX ||
 	    sftl->evacuate || sftl->failed || !sftl->writer_prepared)
 		return 0;
-	m = min3(want, (unsigned int)SFTL_STRIPE_MAX, (unsigned int)hweight16(sftl->lanes[block]));
+	m = min_t(unsigned int, want, SFTL_STRIPE_MAX);
+	if (sftl->geo != &sftl_16gb_n42)
+		m = min3(m, 4U, (unsigned int)hweight16(sftl->lanes[block]));
 	if (sftl->sequence > SFTL_SEQUENCE - 4ULL * m - 4)
 		return 0;
 	slots = sftl_slots(sftl, sftl->lanes[block]);
@@ -5179,7 +5176,7 @@ static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want)
 static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u8 *data,
 			      unsigned int count, unsigned int m, unsigned int *written)
 {
-	struct apple_ppn_program prog[SFTL_STRIPE_MAX];
+	struct apple_ppn_program *prog = sftl->stripe_prog;
 	u32 first = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
 	u64 base = sftl->sequence;
 	unsigned int k, chunk, failed;

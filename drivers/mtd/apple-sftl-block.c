@@ -67,13 +67,14 @@ module_param(write_reads, ulong, 0644);
 module_param(write_reads_skipped, ulong, 0644);
 
 /* Request size: 2048 sectors (1 MiB) by default, 128 (64 KiB) before. */
-static unsigned int max_sectors = 2048;
+#define SFTL_WRITE_SECTORS (APPLE_SFTL_WRITE_MAX * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT))
+static unsigned int max_sectors = SFTL_WRITE_SECTORS;
 module_param(max_sectors, uint, 0444);
 MODULE_PARM_DESC(max_sectors, "Largest request in 512-byte sectors (128..2048)");
 
 static void sftl_set_limits(struct queue_limits *limits)
 {
-	unsigned int sectors = clamp(max_sectors, 128U, 2048U);
+	unsigned int sectors = clamp_t(unsigned int, max_sectors, 128, SFTL_WRITE_SECTORS);
 
 	limits->max_hw_sectors = sectors;
 	/* 4 KiB segments: enough of them to fill a whole request. */
@@ -200,9 +201,9 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 	return apple_sftl_write_multi(sftl->ftl, first, sftl->buffer, count);
 }
 
-/* Preserve untouched sectors at both ends and collect up to sixteen 4 KiB
- * pages (four physical programs, a stripe with apple_sftl.program_batch)
- * per call. Request segments can split a logical page.
+/* Preserve untouched sectors at both ends and collect up to one full
+ * 1 MiB request (64 physical programs) per call. Request segments can
+ * split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 {
@@ -608,8 +609,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	if (!sftl)
 		return -ENOMEM;
 	mutex_init(&sftl->io_lock);
-	/* APPLE_SFTL_WRITE_MAX logical pages: four NAND pages for a stripe. */
-	sftl->buffer = kmalloc(APPLE_SFTL_WRITE_MAX * SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	/* The provider accepts virtually contiguous page data. */
+	sftl->buffer = kvmalloc(APPLE_SFTL_WRITE_MAX * SFTL_LOGICAL_BYTES, GFP_KERNEL);
 	if (!sftl->buffer) {
 		ret = -ENOMEM;
 		goto free_state;
@@ -697,7 +698,7 @@ free_id:
 free_ftl:
 	apple_sftl_free(sftl->ftl);
 free_buffer:
-	kfree(sftl->buffer);
+	kvfree(sftl->buffer);
 free_state:
 	kfree(sftl);
 	return ret;
@@ -717,7 +718,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 	blk_mq_free_tag_set(&sftl->tags);
 	ida_free(&sftl_disk_ids, sftl->id);
 	apple_sftl_free(sftl->ftl);
-	kfree(sftl->buffer);
+	kvfree(sftl->buffer);
 	kfree(sftl);
 }
 
