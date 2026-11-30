@@ -156,6 +156,50 @@ module_param(xfer_stripe_us, ulong, 0644);
 /* The buses can run at once (program_pages): counters are updated under this. */
 static DEFINE_SPINLOCK(h2fmi_stats_lock);
 
+static unsigned int xfer_multi_max_pages[2];
+module_param_array(xfer_multi_max_pages, uint, NULL, 0444);
+MODULE_PARM_DESC(xfer_multi_max_pages, "Largest single-bus command in rows: program,read");
+
+/* There are exactly two buses: each accrues the same intersection. Keep
+ * a single 64-bit total and take a coherent snapshot on 32-bit ARM.
+ */
+static u64 h2fmi_overlap_us;
+
+static int h2fmi_get_overlap(char *buffer, const struct kernel_param *kp)
+{
+	u64 us;
+
+	spin_lock(&h2fmi_stats_lock);
+	us = h2fmi_overlap_us;
+	spin_unlock(&h2fmi_stats_lock);
+	return sysfs_emit(buffer, "%llu,%llu\n", us, us);
+}
+
+static const struct kernel_param_ops h2fmi_overlap_ops = {
+	.get = h2fmi_get_overlap,
+};
+module_param_cb(xfer_multi_overlap_us, &h2fmi_overlap_ops, NULL, 0444);
+MODULE_PARM_DESC(xfer_multi_overlap_us, "Us with both multi commands outstanding: bus0,bus1");
+
+struct h2fmi_command_time {
+	ktime_t submit, complete;
+};
+
+/* Wall time common to the two observed submit-to-completion intervals.
+ * Excludes software staging before submission, cleanup and recovery.
+ */
+static void h2fmi_count_overlap(const struct h2fmi_command_time *a,
+				const struct h2fmi_command_time *b)
+{
+	s64 us = ktime_us_delta(min(a->complete, b->complete), max(a->submit, b->submit));
+
+	if (us > 0) {
+		spin_lock(&h2fmi_stats_lock);
+		h2fmi_overlap_us += us;
+		spin_unlock(&h2fmi_stats_lock);
+	}
+}
+
 static void h2fmi_count(ulong *us, ulong *n, ktime_t start)
 {
 	ulong delta = ktime_us_delta(ktime_get(), start);
@@ -1884,6 +1928,7 @@ static void h2fmi_seq_recover(struct h2fmi *fmi, struct h2fmi_bus *b,
 }
 
 struct h2fmi_read_job {
+	struct h2fmi_command_time time;
 	struct work_struct work;
 	struct h2fmi *fmi;
 	struct h2fmi_bus *b;
@@ -2067,6 +2112,7 @@ static int h2fmi_read_sequence(struct h2fmi_read_job *j)
 	writel(0x2403, b->fmi + FMI_CONFIG);
 	writel(0x20840004, b->fmi + FMI_PIO_CONFIG);
 	h2fmi_seq_start(b, 0x5302);
+	j->time.submit = ktime_get();
 
 	j->deadline = jiffies + 2 * HZ;
 	for (i = 0; i < j->n; i++) {
@@ -2136,6 +2182,7 @@ static void h2fmi_read_bus(struct h2fmi_read_job *j)
 	}
 	h2fmi_save_ddr(b, &state);
 	ret = h2fmi_read_sequence(j);
+	j->time.complete = ktime_get();
 	if (ret) {
 		for (i = 2; i-- > 0; )
 			if (j->active[i] && h2fmi_cdma_cancel(j->fmi, b->dma_ch + i))
@@ -2213,7 +2260,11 @@ static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsign
 	} else {
 		h2fmi_read_bus(jobs[0].n ? &jobs[0] : &jobs[1]);
 	}
+	h2fmi_count_overlap(&jobs[0].time, &jobs[1].time);
 	spin_lock(&h2fmi_stats_lock);
+	for (bus = 0; bus < H2FMI_BUSES; bus++)
+		if (jobs[bus].time.submit)
+			xfer_multi_max_pages[1] = max(xfer_multi_max_pages[1], jobs[bus].n);
 	xfer_multi_reads++;
 	xfer_multi_read_pages += n;
 	xfer_multi_read_us += ktime_us_delta(ktime_get(), start);
@@ -2349,6 +2400,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 }
 
 struct h2fmi_batch {
+	struct h2fmi_command_time time;
 	struct apple_ppn_program *page[H2FMI_QUEUE_MAX];
 	struct h2fmi_bus *b;
 	unsigned int n, done, cmd_level, arg_level;
@@ -2535,6 +2587,7 @@ static void h2fmi_multi_prep(struct h2fmi *fmi, struct h2fmi_batch *q)
 	q->error = h2fmi_seq_dma_start(fmi, b, false, b->queue_bus, 4 * q->n, 32);
 	if (q->error)
 		return;
+	q->time.submit = ktime_get();
 	writel(5, b->fmi + FMI_CONFIG);
 	h2fmi_seq_push(q, SEQ_CMD, SEQ_SELECT | BIT(H2FMI_CE));
 	h2fmi_seq_push(q, SEQ_ARG, (q->n << 8) | 0x87);
@@ -2782,6 +2835,8 @@ static void h2fmi_multi_finish(struct h2fmi *fmi, struct h2fmi_batch *q)
 		ret = h2fmi_seq_dma_wait(fmi, b->dma_ch);
 	if (!ret)
 		ret = h2fmi_seq_dma_wait(fmi, b->dma_ch + 1);
+	if (q->time.submit)
+		q->time.complete = ktime_get();
 	if (ret) {
 		if (q->payload && h2fmi_cdma_cancel(fmi, b->dma_ch + 1))
 			b->failed = true;
@@ -2794,6 +2849,8 @@ static void h2fmi_multi_finish(struct h2fmi *fmi, struct h2fmi_batch *q)
 		h2fmi_seq_recover(fmi, b, &q->state);
 
 	spin_lock(&h2fmi_stats_lock);
+	if (q->time.submit)
+		xfer_multi_max_pages[0] = max(xfer_multi_max_pages[0], q->n);
 	xfer_multi_programs++;
 	xfer_multi_pages += q->n;
 	xfer_multi_us += ktime_us_delta(ktime_get(), q->start);
@@ -2924,8 +2981,10 @@ static void h2fmi_run_queues(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned 
 	for (i = 0; i < buses; i++)
 		if (q[i].started)
 			h2fmi_multi_finish(fmi, &q[i]);
-	if (buses == 2)
+	if (buses == 2) {
+		h2fmi_count_overlap(&q[0].time, &q[1].time);
 		mutex_unlock(&q[1].b->lock);
+	}
 	mutex_unlock(&q[0].b->lock);
 failed:
 	for (i = 0; i < buses; i++)
