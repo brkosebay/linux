@@ -1225,7 +1225,7 @@ static int brcmf_usb_download_trx(struct brcmf_usbdev_info *devinfo,
 	const struct trx_header_le *hdr = (const void *)fw->data;
 	struct trx_header_le *image;
 	const size_t crc_offset = offsetof(struct trx_header_le, flag_version);
-	size_t code_len, len;
+	size_t code_len, file_len, len;
 	int ret;
 
 	if (fw->size < sizeof(*hdr) || fw->size > INT_MAX ||
@@ -1251,6 +1251,14 @@ static int brcmf_usb_download_trx(struct brcmf_usbdev_info *devinfo,
 	if (!nvram->nv_data.data) {
 		brcmf_err("BCM4334 USB firmware requires module NVRAM\n");
 		return -ENOENT;
+	}
+	/* Replacing the CRC must not mask a damaged input image. */
+	file_len = le32_to_cpu(hdr->len);
+	if (file_len < len || file_len > fw->size ||
+	    crc32_le(~0, fw->data + crc_offset, file_len - crc_offset) !=
+	    le32_to_cpu(hdr->crc32)) {
+		brcmf_err("bad input TRX length or CRC\n");
+		return -EBADMSG;
 	}
 	if (nvram->nv_data.len > INT_MAX - len)
 		return -EFBIG;
