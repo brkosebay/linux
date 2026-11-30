@@ -244,6 +244,9 @@ struct sftl_reclaim_pool {
 	DECLARE_BITMAP(gc_unsupported, SFTL_MAX_SUBBLOCKS); /* current donor state */
 	u32 gc_site, gc_landing, gc_count; /* batch checkpoint and current copy destination */
 	u64 oldest_base;
+	/* Complete, exclusive one-site fallbacks, newest first. */
+	u16 fallback_sites[SFTL_MAX_CONTEXTS];
+	u16 nr_fallback_sites;
 	/* Cold-scan evidence for the next checkpoint. Writes invalidate it. */
 	u64 media_high[SFTL_MAX_SUBBLOCKS];
 	u8 media_kind[SFTL_MAX_SUBBLOCKS];
@@ -277,6 +280,10 @@ module_param(reclaim_runtime_retired, ulong, 0444);
 module_param(reclaim_runtime_claimed, ulong, 0444);
 MODULE_PARM_DESC(reclaim_runtime_retired, "Closed N42 data blocks retired during writes");
 MODULE_PARM_DESC(reclaim_runtime_claimed, "Runtime-retired N42 blocks successfully erased for reuse");
+
+static ulong gc_fallback_retired;
+module_param(gc_fallback_retired, ulong, 0444);
+MODULE_PARM_DESC(gc_fallback_retired, "Obsolete historical N42 context sites verified blank");
 
 static ulong gc_victims, gc_pages_moved, gc_retired;
 static ulong gc_unsupported_marked, gc_skipped_unsupported;
@@ -1559,6 +1566,24 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 
 static void sftl_mark_mapped(struct apple_sftl *sftl, unsigned long *blocks);
 
+/* The context scan read all pages (including the erased tail). The base
+ * must name only this site and every record must occupy its native offset.
+ * Distinct groups passing this test cannot share a physical site.
+ */
+static bool sftl_one_site(const struct apple_sftl *sftl, const struct sftl_records *records,
+			  u32 first, u32 end, const unsigned long *named)
+{
+	u32 start = records->items[first].address, stride = sftl_stride(sftl), i;
+
+	if (start % stride || bitmap_weight(named, SFTL_MAX_SUBBLOCKS) != 1 ||
+	    !test_bit(start / stride, named) || end - first > stride)
+		return false;
+	for (i = first; i < end; i++)
+		if (records->items[i].address != start + i - first)
+			return false;
+	return true;
+}
+
 static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_records *journal)
 {
 	struct sftl_records records = {};
@@ -1763,6 +1788,9 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	 */
 	if (sftl->pool && sftl->native_context && !sftl->context_degraded &&
 	    !oldest && end == records.count) {
+		DECLARE_BITMAP(refs, SFTL_MAX_SUBBLOCKS) = {};
+		struct sftl_reclaim_pool *pool = sftl->pool;
+		bool exclusive = sftl_one_site(sftl, &records, first, end, named);
 		u32 stop = first;
 
 		while (stop) {
@@ -1773,11 +1801,23 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				base--;
 			bitmap_zero(named, SFTL_MAX_SUBBLOCKS);
 			if (sftl_decode_generation(sftl, &records, base, stop, named,
-						   sftl->fallback_live, NULL))
+						   refs, NULL))
 				break;
+			if (exclusive && sftl_one_site(sftl, &records, base, stop, named) &&
+			    pool->nr_fallback_sites < ARRAY_SIZE(pool->fallback_sites))
+				pool->fallback_sites[pool->nr_fallback_sites++] =
+					records.items[base].address / stride;
+			else
+				exclusive = false;
 			bitmap_or(sftl->fallback_live, sftl->fallback_live, named, SFTL_MAX_SUBBLOCKS);
 			stop = base;
 		}
+		bitmap_or(sftl->fallback_live, sftl->fallback_live, refs, SFTL_MAX_SUBBLOCKS);
+		for (i = 0; i < pool->nr_fallback_sites; i++)
+			if (test_bit(pool->fallback_sites[i], refs))
+				exclusive = false;
+		if (stop || !exclusive)
+			pool->nr_fallback_sites = 0;
 		sftl->pool->maps_complete = !stop;
 		if (!stop)
 			sftl->pool->oldest_base = records.items[0].stamp & SFTL_SEQUENCE;
@@ -3481,12 +3521,20 @@ EXPORT_SYMBOL_GPL(apple_sftl_read_multi);
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
 static int sftl_hold_context(struct apple_sftl *sftl, bool certify);
 
+static int sftl_prune_fallbacks(struct apple_sftl *sftl);
+
 static int sftl_writer_prepare(struct apple_sftl *sftl)
 {
 	u32 block;
 
 	if (sftl->vfl_degraded || sftl->context_degraded || !sftl_writer_enabled(sftl))
 		return -EROFS;
+	if (sftl->pool && sftl->pool->nr_fallback_sites) {
+		int ret = sftl_prune_fallbacks(sftl);
+
+		if (ret)
+			return ret;
+	}
 	if (sftl->pool && sftl_hold_context(sftl, true))
 		return -ENOSPC;
 	if (sftl->writer_prepared)
@@ -5582,6 +5630,11 @@ park:
 	return ret;
 }
 #else
+static int sftl_prune_fallbacks(struct apple_sftl *sftl)
+{
+	return 0;
+}
+
 static int sftl_gc_service(struct apple_sftl *sftl, unsigned long deadline)
 {
 	return 0;
@@ -6191,6 +6244,128 @@ static bool sftl_gc_map_matches(const struct apple_sftl *cold,
 			return false;
 	}
 	return true;
+}
+
+/* Independently select the same newer generation, recover the same live map
+ * and compare its opaque records before and after retiring historical sites.
+ * A full reopen here rebuilds the union of fallback references from media.
+ */
+static int sftl_prune_reopen(struct apple_sftl *live, const struct apple_sftl_snapshot *snap,
+			     unsigned long deadline, struct apple_sftl **out)
+{
+	struct apple_sftl *cold;
+	u32 i, page = U32_MAX;
+	unsigned int chunk;
+	int ret;
+
+	ret = sftl_load(live->ppn, out, deadline ?: 1);
+	if (ret)
+		return ret;
+	cold = *out;
+	if (!cold->pool || !cold->pool->maps_complete || cold->tolerated ||
+	    cold->vfl_degraded || cold->context_degraded ||
+	    memcmp(cold->lanes, live->lanes, sizeof(live->lanes)) ||
+	    !bitmap_equal(cold->vfl_reserved, live->vfl_reserved, SFTL_MAX_BLOCKS) ||
+	    !bitmap_equal(cold->unknown_lane_flags, live->unknown_lane_flags, SFTL_MAX_BLOCKS) ||
+	    cold->checkpoint_sequence != snap->checkpoint_sequence ||
+	    cold->sequence != snap->sequence || cold->journal_sequence != snap->journal_sequence ||
+	    cold->context.count != snap->nr_opaque || !sftl_gc_map_matches(cold, snap))
+		return -ESTALE;
+	for (i = 0; i < cold->context.count; i++) {
+		u32 address = cold->context.items[i].address;
+
+		if (address != live->context.items[i].address)
+			return -ESTALE;
+		ret = sftl_read_record(cold, address, &page, &chunk);
+		if (ret)
+			return ret;
+		if (!sftl_record_matches(&snap->opaque[i], cold->oob + chunk * SFTL_META,
+					 cold->page + chunk * SFTL_CHUNK))
+			return -EBADMSG;
+	}
+	return 0;
+}
+
+/* 0x80dd10e0: retire obsolete context sites only after a newer verified
+ * generation exists. Never clear a fallback bit to manufacture free space.
+ * A fresh load or ordinary checkpoint adoption supplies this one-shot list.
+ */
+static int sftl_prune_fallbacks(struct apple_sftl *sftl)
+{
+	struct sftl_reclaim_pool *pool = sftl->pool;
+	struct apple_sftl_snapshot *snap = NULL;
+	struct apple_sftl *cold = NULL;
+	u16 sites[SFTL_MAX_CONTEXTS], nr = pool->nr_fallback_sites;
+	unsigned long deadline = jiffies + SFTL_CLAIM_TIMEOUT;
+	u32 i, block;
+	bool blank, pinned = false;
+	int ret = 0;
+
+	memcpy(sites, pool->fallback_sites, nr * sizeof(*sites));
+	pool->nr_fallback_sites = 0;
+	if (!pool->maps_complete || sftl->failed || sftl->tolerated || sftl->failures ||
+	    sftl->append_block != U32_MAX || pool->gc_count || sftl->closed_user_seq)
+		return 0;
+	for_each_set_bit(block, sftl->fallback_live, sftl_data_limit(sftl))
+		if (pool->media_kind[block] == SFTL_MEDIA_DATA_FOOTER) {
+			pinned = true;
+			break;
+		}
+	if (!pinned)
+		return 0;
+	for (i = 0; i < nr; i++) {
+		block = sites[i];
+		if (!sftl_owns_context_block(sftl, block) || sftl->roles[block] != SFTL_CONTEXT ||
+		    sftl->wear[block] >= 0xfffe || pool->valid[block] ||
+		    test_bit(block, sftl->abandoned) || test_bit(block, sftl->torn) ||
+		    test_bit(block, pool->saved_live))
+			return 0;
+	}
+	ret = sftl_snapshot_locked(sftl, SFTL_GC_MAP_BYTES, &snap);
+	if (ret)
+		goto out;
+	ret = sftl_prune_reopen(sftl, snap, deadline, &cold);
+	if (ret)
+		goto out;
+	if (cold->pool->nr_fallback_sites != nr ||
+	    memcmp(sites, cold->pool->fallback_sites, nr * sizeof(*sites))) {
+		ret = -ESTALE;
+		goto out;
+	}
+	apple_sftl_free(cold);
+	cold = NULL;
+	for (i = nr; i; i--) {
+		block = sites[i - 1];
+		ret = sftl_erase_verified(sftl, block, sftl->lanes[block], deadline);
+		if (!ret)
+			ret = sftl_block_blank(sftl, block, deadline, &blank);
+		if (ret || !blank) {
+			ret = ret ?: -EBADMSG;
+			goto fail_stop;
+		}
+	}
+	ret = sftl_prune_reopen(sftl, snap, deadline, &cold);
+	if (ret || !cold->checkpoint_start) {
+		ret = ret ?: -ESTALE;
+		goto fail_stop;
+	}
+	sftl_scan_reuse(cold);
+	sftl_adopt_checkpoint(sftl, cold);
+	for (i = 0; i < nr; i++) {
+		block = sites[i];
+		sftl_set_role(sftl, block, SFTL_CLEAN_FREE);
+		sftl->wear[block]++;
+		sftl->block_flags[block] = 0;
+		__set_bit(block, sftl->linux_erased);
+	}
+	gc_fallback_retired += nr;
+	goto out;
+fail_stop:
+	sftl->failed = true;
+out:
+	apple_sftl_free(cold);
+	apple_sftl_snapshot_free(snap);
+	return ret;
 }
 
 static int sftl_write_checkpoint_locked(struct apple_sftl *sftl,
