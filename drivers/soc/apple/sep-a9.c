@@ -5214,7 +5214,7 @@ static int sep_boot_capture(struct sep_a9 *sep)
 	return seq_buf_has_overflowed(&b->log) ? -EOVERFLOW : 0;
 }
 
-static int sep_boot_tz(struct sep_a9 *sep)
+static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 {
 	struct platform_device *pdev = to_platform_device(sep->dev);
 	struct seq_buf *log = &sep->boot->log;
@@ -5241,10 +5241,20 @@ static int sep_boot_tz(struct sep_a9 *sep)
 		seq_buf_puts(log, "stop: TZ0 unlocked; Pongo would program and lock ranges\n");
 		return -EPERM;
 	}
+	/*
+	 * iBoot chooses the TZ0 range (ibss route: 0x87ab5c000 + 0x1e00000; the
+	 * Pongo route programmed 0x87bc64000 + 0xcf8000).  It only has to stay
+	 * out of the memory Linux uses.
+	 */
+	*tz_base = base;
+	*tz_size = size;
 	ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "tz0", &r);
-	if (ret || r.start != base || resource_size(&r) != size) {
-		seq_buf_puts(log, "stop: TZ0 differs from its Linux reservation\n");
-		return ret ?: -ERANGE;
+	if (ret || r.start != base || resource_size(&r) != size)
+		seq_buf_puts(log, "note: TZ0 differs from its Linux reservation\n");
+	if (!size || region_intersects(base, size, IORESOURCE_SYSTEM_RAM,
+				       IORES_DESC_NONE) != REGION_DISJOINT) {
+		seq_buf_puts(log, "stop: TZ0 overlaps Linux system RAM\n");
+		return -ERANGE;
 	}
 	fuse = devm_platform_ioremap_resource_byname(pdev, "fuse-lock");
 	if (IS_ERR(fuse)) {
@@ -5354,9 +5364,27 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	dma_sync_single_for_device(sep->dev, dma, size, DMA_TO_DEVICE);
 	seq_buf_printf(&b->log, "sep fw adopted: pa=%pa len=%zx\n", &pa, sep->upload_size);
 	sep_boot_image_info(sep);
-	ret = sep_boot_tz(sep);
+	ret = sep_boot_tz(sep, &tz_base, &tz_size);
 	if (ret)
 		goto out;
+	if (r.start < tz_base + tz_size && r.start + SEP_BOOT_PAGE > tz_base) {
+		/*
+		 * The reserved root page lies inside iBoot's TZ0, where the AP
+		 * cannot write.  Use one page of ordinary RAM instead; sepOS
+		 * keeps it, so it is never freed.
+		 */
+		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+		if (!pg || upper_32_bits(page_to_phys(pg) >> 12)) {
+			seq_buf_puts(&b->log, "stop: no page for the root shmem\n");
+			ret = -ENOMEM;
+			goto out;
+		}
+		root = page_address(pg);
+		r.start = page_to_phys(pg);
+		r.end = r.start + SEP_BOOT_PAGE - 1;
+		seq_buf_printf(&b->log, "root moved out of TZ0: pa=%pa\n", &r.start);
+	}
 
 	/* sep_xnu_cmd(status split32), with no ping, ART, TMM or resume. */
 	ret = sep_boot_expect(sep, 0x02, 0x66, 1, 50000);
