@@ -112,6 +112,41 @@ properties:
       - compatible
     additionalProperties: false
 
+  turtle:
+    type: object
+    description:
+      The iPhone 7's AD7149 service, which samples the Home button's
+      capacitance sensor for the button service.
+    properties:
+      compatible:
+        const: apple,t8010-aop-turtle
+
+    patternProperties:
+      "^apple,(bt-pico-cal|orb-offset-cal|bt-inverse-filter-cal|turtle-temperature-cal|turtle-hot-probe-cal)$":
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        maxItems: 64
+        description:
+          The unit's factory calibration of the sensor, copied by the
+          bootloader from the property of the same name (without the
+          prefix) in the Apple device tree.
+
+    required:
+      - compatible
+    additionalProperties: false
+
+  mesa:
+    type: object
+    description:
+      The AOP's side of the iPhone 7's Touch ID sensor. It tells the button
+      service when the sensor came out of reset.
+    properties:
+      compatible:
+        const: apple,t8010-aop-mesa
+
+    required:
+      - compatible
+    additionalProperties: false
+
 patternProperties:
   "^(accel|gyro|compass|pressure)$":
     type: object
