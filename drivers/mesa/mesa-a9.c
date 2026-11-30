@@ -608,6 +608,8 @@ struct mesa_a9 {
 	 * deadlock against the handler.
 	 */
 	struct mutex lock;
+	u8 *sbio_raw_reply;
+	size_t sbio_raw_len;
 
 	struct dentry *dbg;
 
@@ -2780,6 +2782,67 @@ static const struct file_operations mesa_a9_enroll_fops = {
 	.write = mesa_a9_enroll_write,
 };
 
+/*
+ * debugfs "sbio": one raw SBIO command, for the save/load bring-up from user space.
+ * write: u8 command, then the request bytes.  read: s32 ret, u32 sep status, u32 reply length, reply bytes.
+ */
+#define MESA_A9_SBIO_RAW_MAX	0x10000
+
+static ssize_t mesa_a9_sbio_raw_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	size_t out_len = 0;
+	u32 status = 0;
+	u8 *req, *reply;
+	int ret;
+
+	if (!count || count > MESA_A9_SBIO_RAW_MAX)
+		return -EINVAL;
+	req = memdup_user(ubuf, count);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+	reply = kvzalloc(12 + MESA_A9_SBIO_RAW_MAX, GFP_KERNEL);
+	if (!reply) {
+		kfree(req);
+		return -ENOMEM;
+	}
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_sbio_xfer(req[0], count > 1 ? req + 1 : NULL, count - 1,
+				reply + 12, MESA_A9_SBIO_RAW_MAX, &out_len, &status);
+	put_unaligned_le32(ret, reply);
+	put_unaligned_le32(status, reply + 4);
+	put_unaligned_le32(out_len, reply + 8);
+	kvfree(mesa->sbio_raw_reply);
+	mesa->sbio_raw_reply = reply;
+	mesa->sbio_raw_len = 12 + min_t(size_t, out_len, MESA_A9_SBIO_RAW_MAX);
+	mutex_unlock(&mesa->lock);
+	dev_info(&mesa->spi->dev, "sbio raw: cmd %#x in %zu ret=%d status=%#x out %zu\n",
+		 req[0], count - 1, ret, status, out_len);
+	kfree(req);
+	return count;
+}
+
+static ssize_t mesa_a9_sbio_raw_read(struct file *file, char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&mesa->lock);
+	ret = simple_read_from_buffer(ubuf, count, ppos, mesa->sbio_raw_reply,
+				      mesa->sbio_raw_reply ? mesa->sbio_raw_len : 0);
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
+static const struct file_operations mesa_a9_sbio_raw_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = mesa_a9_sbio_raw_read,
+	.write = mesa_a9_sbio_raw_write,
+};
+
 static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				  size_t count, loff_t *ppos)
 {
@@ -3156,6 +3219,7 @@ static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
 			    &mesa_a9_patch_apply_fops);
 	debugfs_create_file("capture", 0200, mesa->dbg, mesa,
 			    &mesa_a9_capture_fops);
+	debugfs_create_file("sbio", 0600, mesa->dbg, mesa, &mesa_a9_sbio_raw_fops);
 	debugfs_create_file("enroll", 0600, mesa->dbg, mesa,
 			    &mesa_a9_enroll_fops);
 	debugfs_create_file("match", 0200, mesa->dbg, mesa,
