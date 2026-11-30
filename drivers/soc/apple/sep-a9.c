@@ -53,6 +53,10 @@
 #include <linux/poll.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/seq_buf.h>
+#include <linux/vmalloc.h>
 #include <linux/fs.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
@@ -1037,7 +1041,30 @@ struct sep_core_snap {
 	u32 reg[SEP_CORE_NREGS];
 };
 
+/* Pongo sep_dump_capture retains 256 words. Bound the additional Linux
+ * transcript separately and stop consuming RX before it would lose a word.
+ */
+#define SEP_BOOT_RING 256
+#define SEP_BOOT_RX_LIMIT 4096
+#define SEP_BOOT_MAX_FW SZ_16M
+#define SEP_BOOT_PAGE SZ_4K /* sep_xnu_cmd: j71t uses 4 KiB SEP pages */
+#define SEP_BOOT_NULL 0x6e756c6c /* sep_xnu_cmd: empty root channel table */
+#define SEP_BOOT_FAULT GENMASK(19, 18) /* sep_stat_cmd: RX under/overflow */
+
+struct sep_boot {
+	struct seq_buf log;
+	u64 ring[SEP_BOOT_RING];
+	u32 count, pings;
+	DECLARE_BITMAP(seen, 256);	/* sep_handle_msg_from_seprom */
+	u32 data[256];
+	bool booted, discovered, wake_attempted;
+};
+
 struct sep_a9 {
+	struct sep_boot *boot;		/* synchronous cold path, under cfg_lock */
+	void *upload;
+	size_t upload_size;
+	bool uploading, upload_failed;
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *mbox;
@@ -1795,6 +1822,25 @@ static bool sep_xart_capture_prearm_rx(struct sep_a9 *sep, u64 msg)
 	return true;
 }
 
+/* Pongo sep_handle_msg_from_sep, sep_handle_msg_from_seprom and
+ * sep_handle_ctrl_msg_from_sep. Keep early events from the same FIFO burst.
+ */
+static void sep_boot_rx(struct sep_boot *boot, u64 msg)
+{
+	u8 ep = SEP_MSG_GET_EP(msg), op = SEP_MSG_GET_OP(msg);
+
+	seq_buf_printf(&boot->log, "RX raw=%016llx\n", msg);
+	boot->ring[boot->count++ % SEP_BOOT_RING] = msg;
+	if (ep == 0xff) {
+		__set_bit(op, boot->seen);
+		boot->data[op] = SEP_MSG_GET_DATA(msg);
+		if (op == 0x65)
+			boot->pings++;
+	} else if (!ep && op == 0x0d) {
+		boot->booted = true;
+	}
+}
+
 /*
  * Drain everything the SEP queued. The status bit is the same handshake
  * pongoOS uses; there is no separate acknowledge on the AP side.
@@ -1811,15 +1857,22 @@ static bool sep_xart_capture_prearm_rx(struct sep_a9 *sep, u64 msg)
  * GenericTransfer only accepts 0xfc..0xff for the endpoint of the transaction in
  * flight; everything else on the selected async endpoint is captured read-only.
  */
-static int sep_drain(struct sep_a9 *sep)
+static int sep_drain_capture(struct sep_a9 *sep, struct sep_boot *boot)
 {
 	unsigned int drained = 0;
 
 	mutex_lock(&sep->lock);
 	while (!(readl(sep->mbox + SEP_MBOX_RECV_STS) & SEP_MBOX_STS_EMPTY)) {
-		u64 msg = sep_read_msg(sep);
+		u64 msg;
 		enum sep_gt_rx_kind kind;
 
+		if (boot && boot->count >= SEP_BOOT_RX_LIMIT) {
+			mutex_unlock(&sep->lock);
+			return -EOVERFLOW;
+		}
+		msg = sep_read_msg(sep);
+		if (boot)
+			sep_boot_rx(boot, msg);
 		sep_wake_rx(sep, msg);
 		if (SEP_MSG_GET_EP(msg) == SEP_EP_DISCOVERY) {
 			sep_discovery_rx(sep, msg);
@@ -1869,6 +1922,11 @@ next:
 	return drained;
 }
 
+static int sep_drain(struct sep_a9 *sep)
+{
+	return sep_drain_capture(sep, NULL);
+}
+
 static void sep_poll_work(struct work_struct *work)
 {
 	struct sep_a9 *sep = container_of(to_delayed_work(work),
@@ -1881,36 +1939,45 @@ static void sep_poll_work(struct work_struct *work)
 	schedule_delayed_work(&sep->poll, usecs_to_jiffies(sep->poll_us));
 }
 
-/*
- * Send one already-built message once the AP->SEP FIFO has room. The mailbox
- * must be armed: nothing touches the SEP registers before that.
- *
- * This is the only AP->SEP write in the driver (cntl, GenericTransfer and the
- * wake test all come here): a single 64-bit writeq() of low | high << 32 to
- * +0x4010, then mb() (dsb sy, as pongoOS "sep msg64" does, so both probes issue
- * the same sequence). XNU's postMailbox is one 64-bit store; tri53-sep..sep3
- * and pongoOS wrote the two halves with two 32-bit stores, and on 2026-10-26
- * such a word was left unconsumed even under pongoOS (16:18). noinline keeps
- * one store site in the object code, so the instruction can be checked.
+/* Runtime traffic and the post-discovery wake use a single 64-bit store.
+ * Only the ROM handshake opts into the Pongo split32 transport.
  */
-static noinline int sep_send_word(struct sep_a9 *sep, u64 msg)
+enum sep_tx_mode { SEP_TX_NORMAL, SEP_TX_BOOT_SPLIT, SEP_TX_BOOT_WAKE };
+
+static noinline int sep_post_word(struct sep_a9 *sep, u64 msg,
+				  enum sep_tx_mode mode)
 {
 	u32 sts;
 	int ret;
 
-	if (!sep->running)
+	if (mode == SEP_TX_NORMAL && !sep->running)
 		return -ENXIO;
 
 	mutex_lock(&sep->tx_lock);
-	ret = readl_poll_timeout(sep->mbox + SEP_MBOX_SND_STS, sts,
+	if (mode != SEP_TX_NORMAL) {
+		/* Pongo sep_msg64_cmd rechecks EMPTY at the store. Boot
+		 * handshake words only require room (mailbox_write_split32).
+		 */
+		sts = readl(sep->mbox + SEP_MBOX_SND_STS);
+		ret = (sts & SEP_MBOX_STS_FULL) ||
+		      (mode == SEP_TX_BOOT_WAKE && !(sts & SEP_MBOX_STS_EMPTY));
+	} else {
+		ret = readl_poll_timeout(sep->mbox + SEP_MBOX_SND_STS, sts,
 				 !(sts & SEP_MBOX_STS_FULL), 100,
 				 SEP_TX_TIMEOUT_US);
+	}
 	if (ret) {
 		sep->tx_busy++;
 		dev_warn(sep->dev,
 			 "tx FIFO full (snd_sts=%#x), message not sent\n", sts);
 	} else {
-		writeq(msg, sep->mbox + SEP_MBOX_SND);
+		if (mode == SEP_TX_BOOT_SPLIT) {
+			/* mailbox_write_split32: low half, then high half. */
+			writel(lower_32_bits(msg), sep->mbox + SEP_MBOX_SND);
+			writel(upper_32_bits(msg), sep->mbox + SEP_MBOX_SND + sizeof(u32));
+		} else {
+			writeq(msg, sep->mbox + SEP_MBOX_SND);
+		}
 		/* dsb sy: the word is visible before the SEP can drop the FIFO */
 		mb();
 		sep->tx_count++;
@@ -1918,6 +1985,11 @@ static noinline int sep_send_word(struct sep_a9 *sep, u64 msg)
 	mutex_unlock(&sep->tx_lock);
 
 	return ret ? -EBUSY : 0;
+}
+
+static int sep_send_word(struct sep_a9 *sep, u64 msg)
+{
+	return sep_post_word(sep, msg, SEP_TX_NORMAL);
 }
 
 /*
@@ -4982,6 +5054,581 @@ static const struct file_operations sep_dbg_notify_fops = {
 	.read = sep_dbg_notify_read,
 };
 
+/* One SEP per machine. Keep the attempt consumed across driver rebind. */
+static bool sep_boot_attempted;
+
+static int sep_boot_power(struct sep_a9 *sep)
+{
+	u32 ps = 0;
+	int ret = sep_pwrstate_read(&ps);
+
+	seq_buf_printf(&sep->boot->log, "PMGR sep=%08x read=%d\n", ps, ret);
+	if (ret || FIELD_GET(SEP_PS_ACTUAL, ps) != SEP_PS_ACTIVE || (ps & SEP_PS_RESET)) {
+		seq_buf_puts(&sep->boot->log, "stop: SEP power or reset precludes mailbox access\n");
+		return ret ?: -EIO;
+	}
+	return 0;
+}
+
+/* sep_stat_cmd only reads the two status registers. */
+static int sep_boot_stat(struct sep_a9 *sep, const char *when, u32 *snd, u32 *rx)
+{
+	*snd = readl(sep->mbox + SEP_MBOX_SND_STS);
+	*rx = readl(sep->mbox + SEP_MBOX_RECV_STS);
+	seq_buf_printf(&sep->boot->log, "%s recv_sts=%x snd_sts=%x total=%u fifo_peek=0\n",
+		       when, *rx, *snd, sep->boot->count);
+	return (*rx & SEP_BOOT_FAULT) ? -EIO : 0;
+}
+
+static int sep_boot_tx(struct sep_a9 *sep, u64 msg, enum sep_tx_mode mode)
+{
+	int ret = sep_post_word(sep, msg, mode);
+
+	seq_buf_printf(&sep->boot->log, "%s raw=%016llx ret=%d\n",
+		       ret ? "TX refused" : "TX", msg, ret);
+	return ret;
+}
+
+static int sep_boot_poll(struct sep_a9 *sep)
+{
+	struct sep_boot *b = sep->boot;
+	int ret;
+
+	if (readl(sep->mbox + SEP_MBOX_RECV_STS) & SEP_BOOT_FAULT) {
+		seq_buf_puts(&b->log, "stop: RX FIFO fault\n");
+		return -EIO;
+	}
+	ret = sep_drain_capture(sep, b);
+	if (ret < 0)
+		return ret;
+	/* sep_handle_msg_from_seprom: ROM panic is terminal. */
+	if (test_bit(0xff, b->seen))
+		return -EIO;
+	return 0;
+}
+
+/* sep_wait_op / sep_xnu_cmd. -1 selects the separate ep0 boot notification. */
+static int sep_boot_wait(struct sep_a9 *sep, int op, unsigned int ms)
+{
+	struct sep_boot *b = sep->boot;
+	ktime_t deadline = ktime_add_ms(ktime_get(), ms);
+	int ret;
+
+	do {
+		ret = sep_boot_poll(sep);
+		if (ret)
+			return ret;
+		if (op < 0 ? b->booted : test_and_clear_bit(op, b->seen))
+			return 0;
+		if (b->booted && op == 0x66) {
+			seq_buf_puts(&b->log, "stop: sepOS already running\n");
+			return -EBUSY;
+		}
+		usleep_range(1000, 1500); /* sep_wait_op: 1 ms sampling */
+	} while (ktime_before(ktime_get(), deadline));
+	seq_buf_printf(&b->log, "timeout waiting for %s %02x after %u ms\n",
+		       op < 0 ? "ep0" : "SEPROM", op < 0 ? 0x0d : op, ms);
+	return -ETIMEDOUT;
+}
+
+/* sep_send_expect and sep_xnu_cmd: all ROM commands have ep ff/tag 1/mode 0. */
+static int sep_boot_expect(struct sep_a9 *sep, u8 op, u8 ack, int data,
+			   unsigned int ms)
+{
+	struct sep_boot *b = sep->boot;
+	int ret;
+
+	__clear_bit(ack, b->seen);
+	ret = sep_boot_tx(sep, SEP_MSG(0xff, 1, op, 0, 0), SEP_TX_BOOT_SPLIT);
+	if (ret)
+		return ret;
+	ret = sep_boot_wait(sep, ack, ms);
+	if (!ret && data >= 0 && b->data[ack] != data) {
+		seq_buf_printf(&b->log, "stop: ROM ack %02x data=%x expected=%x\n",
+			       ack, b->data[ack], data);
+		ret = -EBUSY;
+	}
+	return ret;
+}
+
+static int sep_boot_capture(struct sep_a9 *sep)
+{
+	struct sep_boot *b = sep->boot;
+	ktime_t now = ktime_get(), quiet = now;
+	/* sep_capture_postboot: sample at 10 ms, 3 s quiet, 10 s maximum. */
+	ktime_t deadline = ktime_add_ms(now, 10000);
+	unsigned int entries = 0, complete = 0, i, retained, count;
+	char name[5];
+	int ret;
+
+	do {
+		count = b->count;
+		usleep_range(10000, 10500);
+		ret = sep_boot_poll(sep);
+		if (ret)
+			return ret;
+		now = ktime_get();
+		if (b->count != count ||
+		    !(readl(sep->mbox + SEP_MBOX_RECV_STS) & SEP_MBOX_STS_EMPTY))
+			quiet = now;
+	} while (ktime_ms_delta(now, quiet) < 3000 && ktime_before(now, deadline));
+
+	seq_buf_printf(&b->log, "post-boot quiet=%lld ms\n", ktime_ms_delta(now, quiet));
+	/* sep_dump_capture / sep_dump_msg: parser consumes these exact rows. */
+	retained = min_t(u32, b->count, SEP_BOOT_RING);
+	seq_buf_printf(&b->log, "sep capture: total=%u retained=%u overwritten=%u ping=%u\n",
+		       b->count, retained, b->count - retained, b->pings);
+	for (i = b->count - retained; i < b->count; i++) {
+		u64 m = b->ring[i % SEP_BOOT_RING];
+
+		seq_buf_printf(&b->log, "sep capture: msg ep=%x tag=%x op=%x param=%x data=%x (raw=%llx)\n",
+			       SEP_MSG_GET_EP(m), SEP_MSG_GET_TAG(m), SEP_MSG_GET_OP(m),
+			       SEP_MSG_GET_PARAM(m), SEP_MSG_GET_DATA(m), m);
+	}
+	seq_buf_puts(&b->log, "sep discovery: begin\n");
+	mutex_lock(&sep->lock);
+	for (i = 0; i < SEP_EP_COUNT; i++) {
+		struct sep_ep *e = &sep->eps[i];
+		bool named = e->has_name && !e->name_manual;
+		bool ool = e->has_ool && !e->ool_manual;
+		unsigned int j;
+
+		if (!named && !ool)
+			continue;
+		entries++;
+		complete += named && ool;
+		/* sep_format_4cc substitutes a dot per nonprintable byte. */
+		for (j = 0; j < 4; j++) {
+			u8 c = e->name >> (24 - 8 * j);
+
+			name[j] = named && c >= 0x20 && c <= 0x7e ? c : '.';
+		}
+		name[4] = 0;
+		seq_buf_printf(&b->log, "SEP-DISC name=%s id=%02x in_min=%u in_max=%u out_min=%u out_max=%u have_name=%u have_ool=%u\n",
+			       name, i, ool ? e->in_min : 0, ool ? e->in_max : 0,
+			       ool ? e->out_min : 0, ool ? e->out_max : 0, named, ool);
+	}
+	mutex_unlock(&sep->lock);
+	seq_buf_printf(&b->log, "sep discovery: end entries=%u complete=%u\n",
+		       entries, complete);
+	return seq_buf_has_overflowed(&b->log) ? -EOVERFLOW : 0;
+}
+
+static int sep_boot_tz(struct sep_a9 *sep)
+{
+	struct platform_device *pdev = to_platform_device(sep->dev);
+	struct seq_buf *log = &sep->boot->log;
+	struct resource r;
+	void __iomem *tz, *fuse;
+	u32 first, last, locked, v;
+	u64 base, size;
+	int ret;
+
+	tz = devm_platform_ioremap_resource_byname(pdev, "tz");
+	if (IS_ERR(tz)) {
+		seq_buf_puts(log, "stop: TZ register mapping unavailable\n");
+		return PTR_ERR(tz);
+	}
+	/* tz0_base, tz0_size, tz0_is_locked: A9 page indices, inclusive end. */
+	first = readl(tz);
+	last = readl(tz + 4);
+	locked = readl(tz + 16);
+	base = 0x800000000ULL + ((u64)first << 12);
+	size = last < first ? 0 : ((u64)last - first + 1) << 12;
+	seq_buf_printf(log, "sep xnu: tz0 %s base=%llx size=%llx\n",
+		       locked ? "locked" : "UNLOCKED", base, size);
+	if (!locked) {
+		seq_buf_puts(log, "stop: TZ0 unlocked; Pongo would program and lock ranges\n");
+		return -EPERM;
+	}
+	ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "tz0", &r);
+	if (ret || r.start != base || resource_size(&r) != size) {
+		seq_buf_puts(log, "stop: TZ0 differs from its Linux reservation\n");
+		return ret ?: -ERANGE;
+	}
+	fuse = devm_platform_ioremap_resource_byname(pdev, "fuse-lock");
+	if (IS_ERR(fuse)) {
+		seq_buf_puts(log, "stop: AP fuse lock mapping unavailable\n");
+		return PTR_ERR(fuse);
+	}
+	/* sep_xnu_cmd -> fuse_lock: AP fuse word 1 bit 31, independent of TZ. */
+	v = readl(fuse);
+	if (!(v & BIT(31)))
+		writel(v | BIT(31), fuse);
+	seq_buf_printf(log, "AP fuse lock before=%08x after=%08x\n", v, readl(fuse));
+	return (readl(fuse) & BIT(31)) ? 0 : -EIO;
+}
+
+/* sep_info_cmd is diagnostic only. The original IMG4 is sent byte-for-byte. */
+static void sep_boot_image_info(struct sep_a9 *sep)
+{
+	static const u32 offsets[] = { 0, 0x34010c, 0x341900 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+		size_t n;
+
+		if (offsets[i] >= sep->upload_size)
+			continue;
+		n = min_t(size_t, sep->upload_size - offsets[i], 64);
+		if (!i || n == 64)
+			seq_buf_printf(&sep->boot->log, "staged SEPFW +%x: %*phN\n",
+				       offsets[i], (int)n, sep->upload + offsets[i]);
+	}
+}
+
+static int sep_a9_cold_boot(struct sep_a9 *sep)
+{
+	struct sep_boot *b = sep->boot;
+	struct resource r;
+	dma_addr_t dma;
+	struct page *fw;
+	void *root;
+	phys_addr_t pa;
+	size_t size = PAGE_ALIGN(sep->upload_size);
+	u32 rx, snd, marker;
+	bool submitted = false;
+	int ret;
+
+	lockdep_assert_held(&sep->cfg_lock);
+	if (sep->running || sep->armed_once || sep->rx_count || sep->tx_count) {
+		seq_buf_puts(&b->log, "stop: existing mailbox owner or traffic\n");
+		return -EBUSY;
+	}
+	ret = sep_boot_power(sep);
+	if (ret)
+		return ret;
+	if (!of_machine_is_compatible("apple,j71t") || !sep->dev->of_node) {
+		seq_buf_puts(&b->log, "stop: cold boot needs the j71t SEP device tree\n");
+		return -ENODEV;
+	}
+	ret = sep_boot_stat(sep, "preflight", &snd, &rx);
+	if (ret || !(snd & rx & SEP_MBOX_STS_EMPTY)) {
+		seq_buf_puts(&b->log, "stop: inherited mailbox busy or faulted; possible running sepOS\n");
+		return ret ?: -EBUSY;
+	}
+	ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "root", &r);
+	if (ret || resource_size(&r) < SEP_BOOT_PAGE || !IS_ALIGNED(r.start, SEP_BOOT_PAGE) ||
+	    upper_32_bits(r.start >> 12)) {
+		seq_buf_puts(&b->log, "stop: missing or unusable root shmem reservation\n");
+		return ret ?: -ERANGE;
+	}
+	root = devm_memremap(sep->dev, r.start, SEP_BOOT_PAGE, MEMREMAP_WB);
+	if (IS_ERR(root)) {
+		seq_buf_puts(&b->log, "stop: cannot map reserved root shmem\n");
+		return PTR_ERR(root);
+	}
+	marker = get_unaligned_le32(root);
+	seq_buf_printf(&b->log, "inherited root pa=%pa word=%08x\n", &r.start, marker);
+	if (marker == SEP_BOOT_NULL) {
+		seq_buf_puts(&b->log, "stop: Pongo root descriptor present; possible running sepOS\n");
+		return -EBUSY;
+	}
+	if (!size || sep->upload_failed) {
+		seq_buf_puts(&b->log, "stop: complete firmware upload required\n");
+		return -ENODATA;
+	}
+
+	/* sep_adopt_uploaded_fw / sep_xnu_cmd require a 32-bit physical page
+	 * number. dma_alloc_pages uses contiguous backing (CMA on this board).
+	 */
+	ret = dma_set_mask_and_coherent(sep->dev, DMA_BIT_MASK(32 + 12));
+	if (ret) {
+		seq_buf_puts(&b->log, "stop: firmware DMA mask unavailable\n");
+		return ret;
+	}
+	fw = dma_alloc_pages(sep->dev, size, &dma, DMA_TO_DEVICE, GFP_KERNEL);
+	if (!fw) {
+		seq_buf_puts(&b->log, "stop: contiguous firmware allocation failed\n");
+		return -ENOMEM;
+	}
+	pa = page_to_phys(fw);
+	if (dma != pa || !IS_ALIGNED(pa, SEP_BOOT_PAGE) ||
+	    upper_32_bits((pa + size - 1) >> 12)) {
+		seq_buf_puts(&b->log, "stop: firmware requires identity-mapped physical pages\n");
+		ret = -ERANGE;
+		goto out;
+	}
+	memset(page_address(fw), 0, size);
+	memcpy(page_address(fw), sep->upload, sep->upload_size);
+	dma_sync_single_for_device(sep->dev, dma, size, DMA_TO_DEVICE);
+	seq_buf_printf(&b->log, "sep fw adopted: pa=%pa len=%zx\n", &pa, sep->upload_size);
+	sep_boot_image_info(sep);
+	ret = sep_boot_tz(sep);
+	if (ret)
+		goto out;
+
+	/* sep_xnu_cmd(status split32), with no ping, ART, TMM or resume. */
+	ret = sep_boot_expect(sep, 0x02, 0x66, 1, 50000);
+	if (ret)
+		goto out;
+	__clear_bit(0xd2, b->seen);
+	ret = sep_boot_expect(sep, 0x05, 0x69, -1, 60000);
+	if (ret)
+		goto out;
+	ret = sep_boot_wait(sep, 0xd2, 3000);
+	if (ret == -ETIMEDOUT)
+		seq_buf_puts(&b->log, "no unsolicited d2; checking status directly\n");
+	else if (ret || b->data[0xd2] != 2) {
+		seq_buf_printf(&b->log, "stop: d2 data=%x ret=%d\n", b->data[0xd2], ret);
+		ret = ret ?: -EPROTO;
+		goto out;
+	}
+	ret = sep_boot_expect(sep, 0x02, 0x66, 2, 50000);
+	if (ret)
+		goto out;
+
+	/* sep_xnu_cmd: zero one SEP page with the 'null' root terminator. */
+	memset(root, 0, SEP_BOOT_PAGE);
+	put_unaligned_le32(SEP_BOOT_NULL, root);
+	dcache_clean_inval_poc((unsigned long)root, (unsigned long)root + SEP_BOOT_PAGE);
+	mb();
+	__clear_bit(0x6a, b->seen);
+	ret = sep_boot_tx(sep, SEP_MSG(0xff, 1, 6, 0, pa >> 12), SEP_TX_BOOT_SPLIT);
+	if (ret)
+		goto out;
+	submitted = true;
+	seq_buf_printf(&b->log, "sep: -> root shmem ep=fe tag=1 pages=1 data=%x\n",
+		       (u32)(r.start >> 12));
+	ret = sep_boot_tx(sep, SEP_MSG(0xfe, 1, 1, 0, r.start >> 12), SEP_TX_BOOT_SPLIT);
+	if (ret)
+		goto out;
+	ret = sep_boot_wait(sep, 0x6a, 60000);
+	if (ret)
+		goto out;
+	ret = sep_boot_wait(sep, -1, 60000);
+	if (ret)
+		goto out;
+	seq_buf_puts(&b->log, "sep xnu: SEPOS BOOTED\n");
+	ret = sep_boot_capture(sep);
+	if (!ret)
+		ret = sep_boot_stat(sep, "sep stat:", &snd, &rx);
+	b->discovered = !ret;
+out:
+	/* ROM gives no release fence for a submitted image, even on timeout. */
+	if (!submitted)
+		dma_free_pages(sep->dev, size, fw, dma, DMA_TO_DEVICE);
+	return ret;
+}
+
+static int sep_boot_wake(struct sep_a9 *sep)
+{
+	struct sep_boot *b = sep->boot;
+	ktime_t until, deadline = ktime_add_ms(ktime_get(), 120000);
+	u32 snd, rx;
+	int ret;
+
+	if (sep->armed_once || sep->running || !b->discovered) {
+		seq_buf_puts(&b->log, "wake refused: need completed discovery and unclaimed mailbox\n");
+		return -EBUSY;
+	}
+	if (b->wake_attempted)
+		return -EALREADY;
+	b->wake_attempted = true;
+	ret = sep_boot_power(sep);
+	if (ret)
+		return ret;
+	ret = sep_boot_stat(sep, "wake preflight 1", &snd, &rx);
+	if (ret)
+		return ret;
+
+	/* pongo-msg64-wake.sh: 65 s of fault-free observation. There is no
+	 * transition that proves the observation interval finished early.
+	 */
+	until = ktime_add_ms(ktime_get(), 65000);
+	while (ktime_before(ktime_get(), until)) {
+		if (msleep_interruptible(10))
+			return -EINTR;
+		ret = sep_boot_poll(sep);
+		if (ret)
+			return ret;
+	}
+	if (ktime_compare(ktime_add_us(ktime_get(), SEP_DRAIN_TIMEOUT_US), deadline) >= 0) {
+		seq_buf_puts(&b->log, "wake deadline expired before send\n");
+		return -ETIMEDOUT;
+	}
+	ret = sep_boot_stat(sep, "wake preflight 2", &snd, &rx);
+	if (ret || !(snd & SEP_MBOX_STS_EMPTY))
+		return ret ?: -EBUSY;
+	/* sep_msg64_cmd, arguments from pongo-msg64-wake.sh: one e0000. */
+	ret = sep_boot_tx(sep, SEP_MSG(0, 0, SEP_OP_NAP_WAKE, 0, 0), SEP_TX_BOOT_WAKE);
+	if (ret)
+		return ret;
+	/* Final stat in the script follows the word by one second. */
+	ret = sep_tx_drain(sep, snd, "cold boot wake");
+	if (sep_boot_stat(sep, "wake final", &snd, &rx)) {
+		seq_buf_puts(&b->log, "RESULT pongo-msg64=rx-fault-after\n");
+		return -EIO;
+	}
+	seq_buf_printf(&b->log, "RESULT pongo-msg64=%s\n", ret ? "stuck" : "drained");
+	return ret;
+}
+
+static int sep_upload_open(struct inode *inode, struct file *file)
+{
+	struct sep_a9 *sep = inode->i_private;
+	int ret = 0;
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep_boot_attempted)
+		ret = -EALREADY;
+	else if (sep->uploading)
+		ret = -EBUSY;
+	else {
+		if (!sep->upload)
+			sep->upload = vmalloc(SEP_BOOT_MAX_FW);
+		if (!sep->upload)
+			ret = -ENOMEM;
+		else {
+			sep->upload_size = 0;
+			sep->upload_failed = false;
+			sep->uploading = true;
+			file->private_data = sep;
+		}
+	}
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static ssize_t sep_upload_write(struct file *file, const char __user *buf,
+				size_t count, loff_t *pos)
+{
+	struct sep_a9 *sep = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep->upload_failed || *pos != sep->upload_size)
+		ret = -EINVAL;
+	else if (count > SEP_BOOT_MAX_FW - sep->upload_size)
+		ret = -EFBIG;
+	else if (copy_from_user(sep->upload + sep->upload_size, buf, count))
+		ret = -EFAULT;
+	else {
+		sep->upload_size += count;
+		*pos += count;
+		ret = count;
+	}
+	if (ret < 0)
+		sep->upload_failed = true;
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static int sep_upload_release(struct inode *inode, struct file *file)
+{
+	struct sep_a9 *sep = file->private_data;
+
+	/* An open fd may outlive platform unbind. */
+	if (!debugfs_file_get(file->f_path.dentry)) {
+		mutex_lock(&sep->cfg_lock);
+		sep->uploading = false;
+		mutex_unlock(&sep->cfg_lock);
+		debugfs_file_put(file->f_path.dentry);
+	}
+	return 0;
+}
+
+static const struct file_operations sep_upload_fops = {
+	.owner = THIS_MODULE,
+	.open = sep_upload_open,
+	.write = sep_upload_write,
+	.release = sep_upload_release,
+};
+
+static ssize_t sep_boot_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+	struct sep_a9 *sep = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep->boot)
+		ret = simple_read_from_buffer(buf, count, pos, sep->boot->log.buffer,
+					      seq_buf_used(&sep->boot->log));
+	else
+		ret = simple_read_from_buffer(buf, count, pos, "idle\n", 5);
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static bool sep_boot_go(const char __user *buf, size_t count)
+{
+	char cmd[3];
+
+	return (count == 2 || count == 3) && !copy_from_user(cmd, buf, count) &&
+	       !memcmp(cmd, "go", 2) && (count == 2 || cmd[2] == '\n');
+}
+
+static ssize_t sep_boot_write(struct file *file, const char __user *buf,
+			      size_t count, loff_t *pos)
+{
+	struct sep_a9 *sep = file->private_data;
+	char *log;
+	int ret;
+
+	if (!sep_boot_go(buf, count))
+		return -EINVAL;
+	mutex_lock(&sep->cfg_lock);
+	if (sep_boot_attempted) {
+		ret = -EALREADY;
+		goto out;
+	}
+	if (sep->uploading) {
+		ret = -EBUSY;
+		goto out;
+	}
+	/* 4096 raw rows, 256 decoded rows and 256 endpoint rows fit. */
+	log = vzalloc(SZ_256K);
+	if (!log) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	sep->boot = devm_kzalloc(sep->dev, sizeof(*sep->boot), GFP_KERNEL);
+	if (!sep->boot) {
+		vfree(log);
+		ret = -ENOMEM;
+		goto out;
+	}
+	seq_buf_init(&sep->boot->log, log, SZ_256K);
+	sep_boot_attempted = true;
+	__module_get(THIS_MODULE); /* preserve one-shot state in modular builds */
+	ret = sep_a9_cold_boot(sep);
+	seq_buf_printf(&sep->boot->log, "boot result=%d\n", ret);
+	vfree(sep->upload);
+	sep->upload = NULL;
+out:
+	mutex_unlock(&sep->cfg_lock);
+	return ret ?: count;
+}
+
+static ssize_t sep_boot_wake_write(struct file *file, const char __user *buf,
+				   size_t count, loff_t *pos)
+{
+	struct sep_a9 *sep = file->private_data;
+	int ret;
+
+	if (!sep_boot_go(buf, count))
+		return -EINVAL;
+	mutex_lock(&sep->cfg_lock);
+	ret = sep->boot ? sep_boot_wake(sep) : -ENODATA;
+	if (sep->boot && ret != -EALREADY && ret != -EBUSY)
+		seq_buf_printf(&sep->boot->log, "wake result=%d\n", ret);
+	mutex_unlock(&sep->cfg_lock);
+	return ret ?: count;
+}
+
+static const struct file_operations sep_boot_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sep_boot_read,
+	.write = sep_boot_write,
+};
+
+static const struct file_operations sep_boot_wake_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = sep_boot_wake_write,
+};
+
 static void sep_debugfs_init(struct sep_a9 *sep)
 {
 	sep->dbg = debugfs_create_dir("sep-a9", NULL);
@@ -4990,6 +5637,9 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 		return;
 	}
 
+	debugfs_create_file("boot-firmware", 0200, sep->dbg, sep, &sep_upload_fops);
+	debugfs_create_file("boot", 0600, sep->dbg, sep, &sep_boot_fops);
+	debugfs_create_file("boot-wake", 0200, sep->dbg, sep, &sep_boot_wake_fops);
 	debugfs_create_file("status", 0444, sep->dbg, sep, &sep_dbg_status_fops);
 	debugfs_create_file("log", 0444, sep->dbg, sep, &sep_dbg_log_fops);
 	debugfs_create_file("endpoints", 0444, sep->dbg, sep,
@@ -5112,6 +5762,11 @@ static void sep_remove(struct platform_device *pdev)
 {
 	struct sep_a9 *sep = platform_get_drvdata(pdev);
 
+	debugfs_remove_recursive(sep->dbg);
+	vfree(sep->upload);
+	if (sep->boot)
+		vfree(sep->boot->log.buffer);
+
 	mutex_lock(&sep_bio_lock);
 	bio_online = false;
 	bio_detached = bio_opened;
@@ -5147,7 +5802,6 @@ static void sep_remove(struct platform_device *pdev)
 	memzero_explicit(sep->xart_record[1], SEP_XART_MAX_PAYLOAD);
 	sep_a9_instance = NULL;
 	writel(SEP_MBOX_INT_ENABLE, sep->mbox + SEP_MBOX_DIS_INT);
-	debugfs_remove_recursive(sep->dbg);
 	/* Published OOL buffers stay allocated: the SEP may still use them. */
 }
 

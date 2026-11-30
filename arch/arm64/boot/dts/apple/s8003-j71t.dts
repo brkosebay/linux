@@ -34,12 +34,28 @@
 		#size-cells = <2>;
 		ranges;
 
+		/* sep_xnu_cmd: j71t TZ0 window. Linux never maps its contents. */
+		sep_tz0: sep-tz0@87bc64000 {
+			reg = <0x8 0x7bc64000 0 0xcf8000>;
+			no-map;
+		};
+
 		/* sepOS root shared memory handed over by pongoOS. */
-		sep-shmem@87adb0000 {
+		sep_root: sep-shmem@87adb0000 {
 			reg = <0x8 0x7adb0000 0x0 0x4000>;
 			no-map;
 		};
 	};
+};
+
+/* tz_setup: arm-io + 0x480. fuse_init/fuse_lock: A9 fuse word 1. */
+&sep {
+	reg = <0x2 0x0da00000 0 0x10000>,
+	      <0x2 0x00000480 0 0x18>,
+	      <0x2 0x102bc004 0 4>;
+	reg-names = "sep", "tz", "fuse-lock";
+	memory-region = <&sep_root>, <&sep_tz0>;
+	memory-region-names = "root", "tz0";
 };
 
 #include "s8003-j71t-mesa-status.dtsi"
