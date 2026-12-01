@@ -46,6 +46,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/thermal.h>
 
 #define ULCON		0x00
 #define UCON		0x04
@@ -121,6 +122,7 @@ struct hdq_battery {
 	bool valid;
 	/* S5L8950X path only */
 	const struct hdq_variant *var;
+	ktime_t sampled;
 	unsigned long fail_stamp;	/* jiffies of the last failed refresh */
 	int fail_ret;
 	unsigned int fails, retries;
@@ -386,6 +388,7 @@ static int hdq_apple_refresh(struct hdq_battery *b)
 	b->stamp = jiffies;
 	b->valid = true;
 	b->fail_ret = 0;
+	b->sampled = ktime_get_boottime();
 	return 0;
 
 failed:
@@ -395,6 +398,28 @@ stale:
 		return 0;
 	return b->fail_ret;
 }
+
+/* A policy reader needs to distinguish a failed transaction from the
+ * last good reading still served to the power-supply UI.
+ */
+static int hdq_apple_thermal_read(struct thermal_zone_device *tz, int *mc)
+{
+	struct hdq_battery *b = thermal_zone_device_priv(tz);
+	int ret;
+
+	guard(mutex)(&b->lock);
+	ret = hdq_apple_refresh(b);
+	if (ret || b->fail_ret)
+		return ret ?: b->fail_ret;
+	if (!b->valid || ktime_ms_delta(ktime_get_boottime(), b->sampled) > 5000)
+		return -ENODATA;
+	*mc = (b->temp - 2731) * 100;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops hdq_apple_thermal_ops = {
+	.get_temp = hdq_apple_thermal_read,
+};
 
 /* UART5 as the boot chain left it, and whether the break bit clears itself */
 static void hdq_apple_probe_log(struct hdq_battery *b)
@@ -576,7 +601,17 @@ static int hdq_probe(struct platform_device *pdev)
 	cfg.drv_data = b;
 	cfg.of_node = pdev->dev.of_node;
 	b->psy = devm_power_supply_register(&pdev->dev, &hdq_desc, &cfg);
-	return PTR_ERR_OR_ZERO(b->psy);
+	if (IS_ERR(b->psy))
+		return PTR_ERR(b->psy);
+	if (IS_REACHABLE(CONFIG_THERMAL_OF) && b->var->apple_txn &&
+	    of_property_present(pdev->dev.of_node, "#thermal-sensor-cells")) {
+		struct thermal_zone_device *tz;
+
+		tz = devm_thermal_of_zone_register(b->dev, 0, b, &hdq_apple_thermal_ops);
+		if (IS_ERR(tz))
+			dev_warn(b->dev, "TG0B thermal zone unavailable: %ld\n", PTR_ERR(tz));
+	}
+	return 0;
 }
 
 static const struct of_device_id hdq_of_match[] = {
