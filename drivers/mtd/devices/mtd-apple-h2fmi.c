@@ -2272,6 +2272,31 @@ static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsign
 	return jobs[0].ret ?: jobs[1].ret;
 }
 
+/* A sequencer exception can end the data stream before every row has
+ * produced bytes. In that case the caller retries the window individually.
+ * For exceptional rows of a completed stream use the canonical reader:
+ * it owns retirement, uECC and the bounded clean-status normalization.
+ */
+static int h2fmi_ppn_read_scan_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
+{
+	unsigned int i;
+	int ret = h2fmi_ppn_read_pages(priv, pages, n);
+
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *p = &pages[i];
+
+		if (!p->ret && (p->status == PPN_ST_GOOD || p->status == PPN_ST_REFRESH ||
+		    (p->status == PPN_ST_ERASED && !memchr_inv(p->data, 0xff, H2FMI_PAGE_DATA) &&
+		     !memchr_inv(p->oob, 0xff, H2FMI_PAGE_OOB))))
+			continue;
+		p->ret = h2fmi_ppn_read(priv, p->bus, p->cau, p->block, p->page, false,
+					p->data, p->oob, &p->status);
+	}
+	return 0;
+}
+
 static int h2fmi_ppn_program(void *priv, unsigned int bus, unsigned int cau,
 			     unsigned int block, unsigned int page,
 			     const u8 *data, const u8 *oob)
@@ -3193,6 +3218,7 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		fmi->wq = NULL;
 	if (fmi->wq && h2fmi_read_dma_init(fmi)) {
 		fmi->ppn_ops.read_pages = h2fmi_ppn_read_pages;
+		fmi->ppn_ops.read_scan_pages = h2fmi_ppn_read_scan_pages;
 		fmi->ppn_ops.read_pages_enabled = h2fmi_multi_read_enabled;
 	}
 	/* A read-only provider has neither program nor erase: SFTL stays read-only. */

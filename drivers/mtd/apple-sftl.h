@@ -9,6 +9,7 @@
 #include "apple-sftl-vfl.h"
 
 struct apple_sftl;
+struct mutex;
 
 enum apple_sftl_retired_phase {
 	APPLE_SFTL_PREPARE_RETIRED,
@@ -66,6 +67,7 @@ struct apple_sftl_info {
 	u64 journal_sequence;
 };
 
+void apple_sftl_start_gc(struct apple_sftl *sftl, struct mutex *disk_io_lock);
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);

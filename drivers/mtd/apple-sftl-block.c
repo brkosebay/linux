@@ -841,6 +841,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence);
+	if (sftl->writable)
+		apple_sftl_start_gc(sftl->ftl, &sftl->io_lock);
 	sftl_add_pieces(pdev, sftl, &info);
 	return 0;
 

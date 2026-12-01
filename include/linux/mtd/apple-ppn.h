@@ -47,6 +47,8 @@ struct apple_ppn_ops {
 	/* Optional live capability check for providers with a runtime switch. */
 	bool (*read_pages_enabled)(void *priv);
 	int (*read_pages)(void *priv, struct apple_ppn_read *pages, unsigned int n);
+	/* Normal-view scan with canonical single-page status/error semantics. */
+	int (*read_scan_pages)(void *priv, struct apple_ppn_read *pages, unsigned int n);
 	/* Optional. Caller owns the complete physical erase extent in all views.
 	 * Success means one normal-view CAU/block was erased and every byte
 	 * of data and OOB read back blank. On failure the extent may have
