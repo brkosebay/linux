@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/pm_runtime.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/scatterlist.h>
@@ -171,11 +172,20 @@ static inline void reg_mask(struct apple_spi *spi, int offset, u32 clear, u32 se
 	reg_write(spi, offset, val);
 }
 
-static bool apple_spi_t8010_uses_descriptor(struct spi_transfer *t,
+static bool apple_spi_t8010_uses_descriptor(struct spi_device *device,
+					    struct spi_transfer *t,
 					    unsigned int words)
 {
+	/*
+	 * A device may ask for the descriptor register setup on full-duplex
+	 * transfers of any length, as iOS's AppleSamsungSPI configures every
+	 * PIO transfer on the A12: the iPad 8's touch controller needs it,
+	 * while the iPhone XR's reads come back corrupt with it.
+	 */
 	if (t->tx_buf && t->rx_buf)
-		return words <= APPLE_SPI_FIFO_DEPTH;
+		return words <= APPLE_SPI_FIFO_DEPTH ||
+		       device_property_read_bool(&device->dev,
+						 "apple,spi-full-duplex-descriptor");
 
 	/* Short transmit-only commands use the descriptor register format. */
 	return t->tx_buf && !t->rx_buf &&
@@ -732,7 +742,7 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 	speed_hz = clk_get_rate(spi->clk) / div;
 
 	use_descriptor = spi->hw->has_descriptor_dma &&
-			 apple_spi_t8010_uses_descriptor(t, words);
+			 apple_spi_t8010_uses_descriptor(device, t, words);
 	reg_write(spi, APPLE_SPI_CLKDIV, div);
 	reg_write(spi, APPLE_SPI_WORD_DELAY,
 		  apple_spi_t8010_word_delay(spi, device, use_descriptor));

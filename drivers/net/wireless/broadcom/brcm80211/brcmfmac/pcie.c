@@ -52,6 +52,8 @@ enum brcmf_pcie_state {
 
 BRCMF_FW_DEF(43602, "brcmfmac43602-pcie");
 BRCMF_FW_CLM_DEF(4345, "brcmfmac4345-pcie");
+BRCMF_FW_CLM_DEF(43452A2, "brcmfmac43452a2-pcie");
+BRCMF_FW_CLM_DEF(43452A3, "brcmfmac43452a3-pcie");
 BRCMF_FW_DEF(4350, "brcmfmac4350-pcie");
 BRCMF_FW_DEF(4350C, "brcmfmac4350c2-pcie");
 BRCMF_FW_CLM_DEF(4355, "brcmfmac4355-pcie");
@@ -87,7 +89,9 @@ MODULE_FIRMWARE(BRCMF_FW_DEFAULT_PATH "brcmfmac*-pcie.*.txcap_blob");
 
 static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 	BRCMF_FW_ENTRY(BRCM_CC_43602_CHIP_ID, 0xFFFFFFFF, 43602),
-	BRCMF_FW_ENTRY(BRCM_CC_4345_CHIP_ID, 0xFFFFFFFF, 4345),
+	BRCMF_FW_ENTRY(BRCM_CC_4345_CHIP_ID, 0x0000007F, 4345),
+	BRCMF_FW_ENTRY(BRCM_CC_4345_CHIP_ID, 0x00000080, 43452A2),
+	BRCMF_FW_ENTRY(BRCM_CC_4345_CHIP_ID, 0xFFFFFF00, 43452A3),
 	BRCMF_FW_ENTRY(BRCM_CC_43465_CHIP_ID, 0xFFFFFFF0, 4366C),
 	BRCMF_FW_ENTRY(BRCM_CC_4350_CHIP_ID, 0x000000FF, 4350C),
 	BRCMF_FW_ENTRY(BRCM_CC_4350_CHIP_ID, 0xFFFFFF00, 4350),
@@ -2090,8 +2094,9 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 {
 	const struct pci_dev *pdev = devinfo->pdev;
 	struct brcmf_bus *bus = dev_get_drvdata(&pdev->dev);
-	u32 coreid, base, words, idx, sromctl, otpsize;
+	u32 coreid, base, words, idx, sromctl = 0, otpsize;
 	bool optional = false;
+	bool has_sprom;
 	u16 *otp;
 	struct brcmf_core *core;
 	int ret;
@@ -2168,8 +2173,11 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 		return -ENODEV;
 	}
 
-	if (coreid == BCMA_CORE_CHIPCOMMON) {
-		/* Chips with OTP accessed via ChipCommon need additional
+	has_sprom = coreid == BCMA_CORE_CHIPCOMMON &&
+		    (devinfo->ci->cc_caps & BCMA_CC_CAP_SPROM);
+
+	if (has_sprom) {
+		/* Chips with SPROM/OTP accessed via ChipCommon need additional
 		 * handling to access the OTP
 		 */
 		brcmf_pcie_select_core(devinfo, coreid);
@@ -2200,7 +2208,7 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 		brcmf_dbg(PCIE, "[%8x] 0x%04x\n", base + 2 * idx, otp[idx]);
 	}
 
-	if (coreid == BCMA_CORE_CHIPCOMMON) {
+	if (has_sprom) {
 		brcmf_pcie_select_core(devinfo, coreid);
 		WRITECC32(devinfo, sromcontrol, sromctl);
 	}
@@ -2921,6 +2929,7 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
 
 static const struct pci_device_id brcmf_pcie_devid_table[] = {
 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4345_DEVICE_ID, WCC_SEED),
+	BRCMF_PCIE_DEVICE(BRCM_PCIE_43452_DEVICE_ID, WCC_SEED),
 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4350_DEVICE_ID, WCC),
 	BRCMF_PCIE_DEVICE_SUB(0x4355, BRCM_PCIE_VENDOR_ID_BROADCOM, 0x4355, WCC),
 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4354_RAW_DEVICE_ID, WCC),

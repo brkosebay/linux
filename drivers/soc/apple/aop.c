@@ -158,15 +158,18 @@
 #define EPIC_CATEGORY_REPORT		0x00
 #define EPIC_CATEGORY_NOTIFY		0x10
 #define EPIC_CATEGORY_REPLY		0x20
-#define EPIC_SUBTYPE_RETCODE		0x84
-#define EPIC_SUBTYPE_STRING		0x8a
-#define EPIC_SUBTYPE_RETCODE_PAYLOAD	0xa0
+/*
+ * A reply's subtype is its request's with bit 7 set: 0x84 for set-property
+ * (4), 0x8a for get-property (0xa), 0xa4 for a service's command 0x24.
+ */
+#define EPIC_SUBTYPE_REPLY		0x80
 #define EPIC_SUBTYPE_STD_SERVICE	0xc0
 #define EPIC_SUBTYPE_REPORT_FIRST	0xc1	/* service reports: samples, fake HID */
 #define EPIC_SUBTYPE_REPORT_LAST	0xcf
 
 #define APPLE_AOP_MAX_CALLS		8
-#define APPLE_AOP_CALL_TIMEOUT		msecs_to_jiffies(1000)
+/* iOS's AppleSPU waits 10 s for a service's reply */
+#define APPLE_AOP_CALL_TIMEOUT		msecs_to_jiffies(10000)
 
 /* Service properties */
 #define APPLE_AOP_PROPERTY_MAX		128
@@ -217,6 +220,7 @@ struct afk_ring {
 
 struct apple_aop_call {
 	struct completion done;
+	u16 subtype;
 	u32 retcode;
 	void *reply;
 	size_t reply_len;
@@ -901,7 +905,8 @@ static void apple_aop_report(struct apple_aop_ep *ep, u32 channel, u16 subtype,
 	}
 }
 
-static void apple_aop_reply(struct apple_aop_ep *ep, u16 tag, const void *data, size_t len)
+static void apple_aop_reply(struct apple_aop_ep *ep, u16 subtype, u16 tag, const void *data,
+			    size_t len)
 {
 	struct apple_aop_call *call;
 
@@ -916,6 +921,9 @@ static void apple_aop_reply(struct apple_aop_ep *ep, u16 tag, const void *data, 
 		return;
 	}
 	call = ep->calls[tag - 1];
+	if (subtype != (call->subtype | EPIC_SUBTYPE_REPLY))
+		dev_warn(ep->aop->dev, "endpoint 0x%02x: reply 0x%x to request 0x%x (tag %u)\n",
+			 ep->index, subtype, call->subtype, tag);
 	ep->calls[tag - 1] = NULL;
 	call->retcode = get_unaligned_le32(data);
 	call->reply_len = min(call->reply_len, len - sizeof(u32));
@@ -949,9 +957,11 @@ static void apple_aop_handle(struct apple_aop_ep *ep, u32 channel, const void *m
 				ep->index, subtype);
 		break;
 	case EPIC_CATEGORY_REPLY:
-		if (subtype == EPIC_SUBTYPE_RETCODE || subtype == EPIC_SUBTYPE_STRING ||
-		    subtype == EPIC_SUBTYPE_RETCODE_PAYLOAD)
-			apple_aop_reply(ep, le16_to_cpu(hdr->tag), data, len);
+		if (subtype & EPIC_SUBTYPE_REPLY)
+			apple_aop_reply(ep, subtype, le16_to_cpu(hdr->tag), data, len);
+		else
+			dev_warn(ep->aop->dev, "endpoint 0x%02x: reply subtype 0x%x tag %u, %zu bytes\n",
+				 ep->index, subtype, le16_to_cpu(hdr->tag), len);
 		break;
 	default:
 		dev_dbg(ep->aop->dev, "endpoint 0x%02x: category 0x%x subtype 0x%x\n",
@@ -1172,7 +1182,9 @@ int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const v
 		   size_t len, void *reply, size_t reply_len)
 {
 	struct apple_aop_ep *ep = apple_aop_ep(service->aop, service->endpoint);
-	struct apple_aop_call call = { .reply = reply, .reply_len = reply_len };
+	struct apple_aop_call call = {
+		.subtype = subtype, .reply = reply, .reply_len = reply_len,
+	};
 	int tag, ret;
 
 	if (!ep)
@@ -1488,6 +1500,16 @@ static const struct apple_aop_hw apple_aop_t8011_hw = {
 };
 
 /*
+ * The iPhone 7 and 7 Plus share one firmware (t8010aop), which tells the
+ * boards apart by the AOP target, as iOS passes it (4 on the D101).
+ */
+static const struct apple_aop_hw apple_aop_d10_hw = {
+	.header = 0x20,
+	.nonce = true,
+	.target_bootarg = true,
+};
+
+/*
  * The A12's AOP is a 64-bit core. Its firmware is a Mach-O that runs from the
  * SRAM, which its reset vector base points at, as iOS's ASCWrapV2 and the
  * A12's PMP do. Its external text runs from the SRAM too, at the address
@@ -1508,6 +1530,7 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 
 static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,s8000-aop", .data = &apple_aop_s8000_hw },
+	{ .compatible = "apple,d10-aop", .data = &apple_aop_d10_hw },
 	{ .compatible = "apple,t8010-aop", .data = &apple_aop_t8010_hw },
 	{ .compatible = "apple,t8011-aop", .data = &apple_aop_t8011_hw },
 	/* The A11's AOP takes the A10's loader and interface. */
