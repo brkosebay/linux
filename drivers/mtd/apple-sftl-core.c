@@ -361,7 +361,7 @@ struct apple_sftl {
 	u64 append_base;
 	bool append_has_trim;
 	u8 *footer;
-	bool writer_prepared, reuse_scan_pending;
+	bool writer_prepared, reuse_scan_pending, prune_requested;
 	bool tolerated;
 	u8 *page;
 	u8 oob[APPLE_PPN_OOB_SIZE];
@@ -3808,6 +3808,21 @@ EXPORT_SYMBOL_GPL(apple_sftl_read_multi);
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
 static int sftl_hold_context(struct apple_sftl *sftl, bool certify);
 
+static void sftl_gc_wake(struct apple_sftl *sftl)
+{
+	atomic_set(&sftl->gc_wake, 1);
+	wake_up(&sftl->gc_wait);
+}
+
+/* Leave cold fallback generations pinned until a writer needs capacity. */
+static void sftl_request_prune(struct apple_sftl *sftl)
+{
+	if (sftl->gc_task && sftl->pool->nr_fallback_sites && !sftl->prune_requested) {
+		sftl->prune_requested = true;
+		sftl_gc_wake(sftl);
+	}
+}
+
 static int sftl_prune_fallbacks(struct apple_sftl *sftl);
 
 static int sftl_writer_prepare(struct apple_sftl *sftl)
@@ -3821,8 +3836,10 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 		return -EOPNOTSUPP;
 	if (sftl->reuse_scan_pending)
 		sftl_scan_reuse(sftl);
-	if (sftl->pool && sftl_hold_context(sftl, true))
+	if (sftl->pool && sftl_hold_context(sftl, true)) {
+		sftl_request_prune(sftl);
 		return -ENOSPC;
+	}
 	if (sftl->writer_prepared)
 		return 0;
 	sftl->footer = kvzalloc(SFTL_FOOTER_BYTES, GFP_KERNEL);
@@ -5313,6 +5330,8 @@ static int sftl_close_block(struct apple_sftl *sftl)
 		return ret;
 	sftl->append_block = U32_MAX;
 	if (sftl->pool) {
+		if (sftl->prune_requested)
+			sftl_gc_wake(sftl);
 		sftl_set_role(sftl, block, SFTL_CLOSED_DATA);
 		sftl->block_flags[block] = meta[1];
 		if (sftl->append_has_trim) {
@@ -5924,12 +5943,6 @@ static bool sftl_gc_has_space(struct apple_sftl *sftl, u32 need, unsigned long d
 	}
 }
 
-static void sftl_gc_wake(struct apple_sftl *sftl)
-{
-	atomic_set(&sftl->gc_wake, 1);
-	wake_up(&sftl->gc_wait);
-}
-
 static bool sftl_gc_allowed(struct apple_sftl *sftl)
 {
 	return sftl->pool->maps_complete && !sftl->tolerated &&
@@ -5959,6 +5972,8 @@ static void sftl_gc_prepare_landing(struct apple_sftl *sftl)
 		sftl_gc_wake(sftl);
 		return;
 	}
+	/* This writer has consumed the four-block margin above the floor. */
+	sftl_request_prune(sftl);
 	if (!pool->gc_site) {
 		site = space.context;
 		if (!site)
@@ -6010,9 +6025,11 @@ static int sftl_gc_thread(void *arg)
 		if (sftl->reuse_scan_pending) {
 			sftl_scan_reuse(sftl);
 			sftl_gc_wake(sftl);
-		} else if (pool->nr_fallback_sites && sftl->append_block == U32_MAX &&
-		    !pool->gc_count) {
-			ret = sftl_prune_fallbacks(sftl);
+		} else if (sftl->prune_requested && sftl->append_block == U32_MAX &&
+			   !pool->gc_count) {
+			sftl->prune_requested = false;
+			if (pool->nr_fallback_sites)
+				ret = sftl_prune_fallbacks(sftl);
 		} else if (pool->gc_count >= SFTL_GC_BATCH) {
 			ret = sftl_gc_save(sftl);
 		} else if (pool->gc_landing && pool->gc_landing == sftl->append_block) {
@@ -6065,6 +6082,8 @@ again:
 		} else if (ret != -ENOSPC) {
 			return ret;
 		}
+		/* Normal admission could not preserve the seven-block floor. */
+		sftl_request_prune(sftl);
 	}
 	pressure = sftl_gc_allowed(sftl) &&
 		   (sftl->gc_task || !sftl_gc_has_space(sftl, 4 + 17 * nominal, deadline));
