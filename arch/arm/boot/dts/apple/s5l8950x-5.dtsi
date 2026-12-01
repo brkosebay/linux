@@ -8,6 +8,8 @@
  * iPhone5,2 10.3.4 (14G61) ADT and kernelcache.  N41 is untested.
  */
 
+#include <dt-bindings/interrupt-controller/irq.h>
+
 #include "s5l8950x.dtsi"
 
 / {
@@ -113,6 +115,10 @@
 	status = "okay";
 };
 
+&i2c2_ps {
+	status = "okay";
+};
+
 &spi1_ps {
 	status = "okay";
 };
@@ -199,8 +205,9 @@
 	};
 
 	/*
-	 * I2C0: Dialog D1972 PMU (0x74), TI LM3534 backlight (0x63), plus
-	 * audio/gyro/tristar (deferred).  Confirmed from live 12H321 ADT.
+	 * I2C0: Dialog D1972 PMU (0x74), TI LM3534 backlight (0x63), the
+	 * AP3GDL gyro (0x6a).  Audio and Tristar are deferred.  Confirmed from
+	 * the live 12H321 ADT.
 	 */
 	i2c0: i2c@3200000 {
 		compatible = "apple,s5l8940x-i2c";
@@ -281,6 +288,24 @@
 			reg = <0x63>;
 			apple,dwi = <&dwi>;
 		};
+
+		/*
+		 * The ADT's gyro,ap3gdl: GPIOs 225 and 67, both active high and
+		 * level triggered; Apple's two-interrupt path takes the INT2
+		 * timestamp from the second, which the ST binding lists first.
+		 * The mount matrix is the ADT node's.
+		 */
+		gyroscope@6a {
+			compatible = "apple,ap3gdl-d5";
+			reg = <0x6a>;
+			interrupt-parent = <&gpio>;
+			interrupts = <67 IRQ_TYPE_LEVEL_HIGH>,
+				     <225 IRQ_TYPE_LEVEL_HIGH>;
+			st,drdy-int-pin = <2>;
+			mount-matrix = "-1", "0", "0",
+				       "0", "1", "0",
+				       "0", "0", "-1";
+		};
 	};
 
 	/*
@@ -305,6 +330,28 @@
 		compass@c {
 			compatible = "asahi-kasei,ak8963";
 			reg = <0x0c>;
+		};
+	};
+
+	/*
+	 * I2C2: the TSL2581 light sensor.  The live ADT lists als,tsl2581 at
+	 * 0x29 on both I2C1 and I2C2 with one AppleTSL2581 instance; only
+	 * I2C2's has interrupt statistics.  The driver polls it.
+	 */
+	i2c2: i2c@3400000 {
+		compatible = "apple,s5l8940x-i2c";
+		reg = <0x3400000 0x1000>;
+		clock-frequency = <100000>;
+		interrupts = <20>;
+		clocks = <&i2c2_ps>;
+		clock-names = "i2c";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		light-sensor@29 {
+			compatible = "amstaos,tsl2581";
+			reg = <0x29>;
 		};
 	};
 
