@@ -345,6 +345,12 @@ config SENSORS_FAM15H_POWER
 	  This driver can also be built as a module. If so, the module
 	  will be called fam15h_power.
 
+config SENSORS_APPLE_D1972
+	tristate "Apple Dialog D1972 temperature sensors"
+	depends on MFD_APPLE_PMU_I2C && OF
+	help
+	  Report the external thermistors and internal PMU temperatures.
+
 config SENSORS_APPLESMC
 	tristate "Apple SMC (Motion sensor, light sensor, keyboard backlight)"
 	depends on INPUT && X86

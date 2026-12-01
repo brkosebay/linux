@@ -159,6 +159,8 @@ static int apple_pmu_power_off_prepare(struct sys_off_data *data)
     struct regmap *map = pmu->regmap;
     unsigned int i, v;
 
+    if (pmu->event_irq > 0)
+        disable_irq(pmu->event_irq);
     if (off->pre_zero_reg)
         regmap_write(map, off->pre_zero_reg, 0);
     for (i = 0; i < off->nevents; i++)
@@ -583,6 +585,29 @@ static int apple_pmu_gpio_register(struct apple_pmu_i2c *pmu, unsigned int cfg_b
     return devm_gpiochip_add_data(pmu->dev, gc, g);
 }
 
+/* The N42 PMU reports nine read-to-clear bytes. A single threaded
+ * regmap IRQ handler snapshots them before dispatching nested consumers.
+ * 12H321 0x80d0ff72 registers the ADC callback with specifier 0x120.
+ */
+static const struct regmap_irq d1972_irqs[] = {
+    REGMAP_IRQ_REG_LINE(13, 8),
+};
+
+static const struct regmap_irq_chip d1972_irq_chip = {
+    .name = "d1972",
+    .status_base = 0x01,
+    .mask_base = 0x12,
+    .num_regs = 9,
+    .irqs = d1972_irqs,
+    .num_irqs = ARRAY_SIZE(d1972_irqs),
+    .init_ack_masked = true,
+};
+
+static bool d1972_precious_register(struct device *dev, unsigned int reg)
+{
+    return reg >= 0x01 && reg <= 0x09;
+}
+
 static const struct of_device_id apple_pmu_i2c_of_match[] = {
     { .compatible = "apple,pmu-d1974", .data = &apple_pmu_i2c_d1974_info },
     { .compatible = "apple,pmu-d1972", .data = &apple_pmu_i2c_d1972_info },
@@ -615,6 +640,9 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
     pmu->info = info;
     i2c_set_clientdata(i2c, pmu);
 
+    if (info == &apple_pmu_i2c_d1972_info)
+        pmu->config.precious_reg = d1972_precious_register;
+
     pmu->config.reg_bits = info->reg_bits;
     pmu->config.val_bits = info->val_bits;
     pmu->config.max_register = (1u << pmu->config.reg_bits) - 1u;
@@ -645,7 +673,8 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
         unsigned b, r, c;
         char line[80];
 
-        for (b = 0; b < ARRAY_SIZE(banks); b++)
+        /* Debug reads must not acknowledge pending PMU events. */
+        for (b = 0; info != &apple_pmu_i2c_d1972_info && b < ARRAY_SIZE(banks); b++)
             for (r = banks[b].first; r <= banks[b].last; r += 16) {
                 int n = 0;
                 for (c = 0; c < 16 && r + c <= banks[b].last; c++) {
@@ -656,6 +685,17 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
                 }
                 dev_info(&i2c->dev, "PMU %03x: %s\n", r, line);
             }
+    }
+
+    if (info == &apple_pmu_i2c_d1972_info && i2c->irq > 0) {
+        struct regmap_irq_chip_data *irq_data;
+
+        ret = devm_regmap_add_irq_chip(&i2c->dev, pmu->regmap, i2c->irq,
+                                       IRQF_ONESHOT, 0, &d1972_irq_chip, &irq_data);
+        if (ret)
+            dev_warn(&i2c->dev, "PMU event IRQ unavailable: %d\n", ret);
+        else
+            pmu->event_irq = i2c->irq;
     }
 
     if (info->off && of_device_is_system_power_controller(node)) {
@@ -677,6 +717,10 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
         if (ret)
             dev_warn(&i2c->dev, "no GPIOs: %d\n", ret);
     }
+
+    /* Unregister D1972 children before releasing their interrupt domain. */
+    if (info == &apple_pmu_i2c_d1972_info)
+        return devm_of_platform_populate(&i2c->dev);
 
     for_each_child_of_node(node, child)
         of_platform_device_create(child, NULL, &i2c->dev);
