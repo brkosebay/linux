@@ -67,6 +67,7 @@ struct apple_sftl_info {
 	u64 journal_sequence;
 };
 
+int apple_sftl_load_disk(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_start_gc(struct apple_sftl *sftl, struct mutex *disk_io_lock);
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_free(struct apple_sftl *sftl);

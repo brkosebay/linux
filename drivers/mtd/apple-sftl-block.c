@@ -825,7 +825,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto free_state;
 	}
-	ret = apple_sftl_load(provider, &sftl->ftl);
+	ret = apple_sftl_load_disk(provider, &sftl->ftl);
 	if (ret)
 		goto free_buffer;
 	apple_sftl_get_info(sftl->ftl, &info);

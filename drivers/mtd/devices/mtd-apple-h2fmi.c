@@ -2324,6 +2324,14 @@ static int h2fmi_ppn_read_scan_pages(void *priv, struct apple_ppn_read *pages, u
 	for (i = 0; i < n; i++) {
 		struct apple_ppn_read *p = &pages[i];
 
+		/* Status belongs to this row of a transport-complete command.
+		 * These three VFL results carry the uncorrectable bit. A general
+		 * error (0x51) has already taken the controller recovery path.
+		 */
+		if (p->status == 0x43 || p->status == PPN_ST_RETIRED || p->status == 0xc1) {
+			p->ret = -EBADMSG;
+			continue;
+		}
 		if (!p->ret && (p->status == PPN_ST_GOOD || p->status == PPN_ST_REFRESH ||
 		    (p->status == PPN_ST_ERASED && !memchr_inv(p->data, 0xff, H2FMI_PAGE_DATA) &&
 		     !memchr_inv(p->oob, 0xff, H2FMI_PAGE_OOB))))
