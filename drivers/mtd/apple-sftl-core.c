@@ -3209,8 +3209,21 @@ static void sftl_mark_mapped(struct apple_sftl *sftl, unsigned long *blocks)
 
 static void sftl_scan_reuse(struct apple_sftl *sftl);
 
+/* Revisit every possible root, changed or unread head, and block whose
+ * exclusive journal end could reach the selected generation's base. Open
+ * blocks have an unbounded end in the iOS four-stream merge.
+ */
+static bool sftl_prune_needs_head(const struct apple_sftl *prior, u32 block)
+{
+	return prior->pool->media_kind[block] == SFTL_MEDIA_OPEN ||
+	       test_bit(block, prior->reserved) || test_bit(block, prior->head_unread) ||
+	       test_bit(block, prior->pool->media_changed) ||
+	       prior->pool->media_high[block] + 1 >=
+		       (prior->context.items[0].stamp & SFTL_SEQUENCE);
+}
+
 static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsigned long deadline,
-		     const struct apple_sftl *prior, bool defer_reclaim)
+		     const struct apple_sftl *prior, bool defer_reclaim, u8 **prune_heads)
 {
 	struct apple_sftl *sftl;
 	const struct sftl_geometry *geo = NULL;
@@ -3263,7 +3276,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 	/* For the pre-erase prune comparison the last complete load supplies
 	 * sequence bounds. Re-read all possible roots, changed blocks and
 	 * anything that could participate in replay. This temporary map is
-	 * never adopted. After erase, recovery discovers all owners afresh.
+	 * never adopted. A full reopen discovers all owners afresh.
 	 */
 	vfl = ktime_get();
 	if (geo->unmeasured) {
@@ -3282,11 +3295,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 			continue;
 		if (!prior && block >= next && sftl_can_prefetch(sftl))
 			next = sftl_prefetch_blocks(sftl, block, NULL);
-		if (prior && !test_bit(block, prior->reserved) &&
-		    !test_bit(block, prior->head_unread) &&
-		    !test_bit(block, prior->pool->media_changed) &&
-		    prior->pool->media_high[block] + 1 <
-				(prior->context.items[0].stamp & SFTL_SEQUENCE))
+		if (prior && !sftl_prune_needs_head(prior, block))
 			continue;
 		ret = sftl_read_open(sftl, block * sftl_stride(sftl), &chunk);
 		if (ret && ret != -EBADMSG) {
@@ -3358,6 +3367,17 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		kvfree(sftl->pool);
 		sftl->pool = NULL;
 	}
+	/* Pruning needs an independent selection and the complete list of
+	 * exclusive fallback sites. The GC decoder checks the live map and
+	 * journal separately before the first erase.
+	 */
+	if (prune_heads) {
+		kvfree(journal.items);
+		*prune_heads = heads;
+		sftl_free_windows(sftl);
+		*out = sftl;
+		return 0;
+	}
 	if (sftl->pool) {
 		struct rb_node *node;
 
@@ -3415,13 +3435,13 @@ failed:
 
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 {
-	return sftl_load(provider, out, 0, NULL, false);
+	return sftl_load(provider, out, 0, NULL, false, NULL);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_load);
 
 int apple_sftl_load_disk(struct apple_ppn *provider, struct apple_sftl **out)
 {
-	return sftl_load(provider, out, 0, NULL, true);
+	return sftl_load(provider, out, 0, NULL, true, NULL);
 }
 
 void apple_sftl_free(struct apple_sftl *sftl)
@@ -5510,9 +5530,8 @@ static int sftl_check_move(struct apple_sftl *sftl, u32 address, const u8 *page,
 		    memcmp(oob, sftl->oob, APPLE_PPN_OOB_SIZE))
 			goto failed;
 	}
-	/* The same lock spans source lookup, program, readback and map
-	 * publication. A foreground overwrite can only precede or follow
-	 * this group, never slip between the recheck and publication.
+	/* verify=0 trusts program status for the destination. Both modes
+	 * recheck the source mapping under the lock before publication.
 	 */
 	for (i = 0; i < 4; i++) {
 		u32 key = get_unaligned_le32(oob + i * SFTL_META + 8);
@@ -6821,6 +6840,13 @@ static int sftl_gc_check_journal(struct apple_sftl *live, struct apple_sftl *col
 	return ret;
 }
 
+static bool sftl_vfl_matches(const struct apple_sftl *live, const struct apple_sftl *cold)
+{
+	return !cold->vfl_degraded && !memcmp(cold->lanes, live->lanes, sizeof(live->lanes)) &&
+	       bitmap_equal(cold->vfl_reserved, live->vfl_reserved, SFTL_MAX_BLOCKS) &&
+	       bitmap_equal(cold->unknown_lane_flags, live->unknown_lane_flags, SFTL_MAX_BLOCKS);
+}
+
 static int sftl_gc_check_vfl(struct apple_sftl *live, struct apple_sftl *cold)
 {
 	int ret;
@@ -6831,21 +6857,66 @@ static int sftl_gc_check_vfl(struct apple_sftl *live, struct apple_sftl *cold)
 	ret = sftl_vfl(cold);
 	if (ret)
 		return ret;
-	if (cold->vfl_degraded || memcmp(cold->lanes, live->lanes, sizeof(live->lanes)) ||
-	    !bitmap_equal(cold->vfl_reserved, live->vfl_reserved, SFTL_MAX_BLOCKS) ||
-	    !bitmap_equal(cold->unknown_lane_flags, live->unknown_lane_flags, SFTL_MAX_BLOCKS))
-		return -ESTALE;
-	return 0;
+	return sftl_vfl_matches(live, cold) ? 0 : -ESTALE;
 }
 
-/* Prepare the post-retirement state privately. native_sites proved the old
- * site holds exactly its named generation and the new site had an empty
- * tail. Older fallbacks, if present, remain pinned by their decoded maps.
- * This state can only be adopted after the old site reads completely blank.
+struct sftl_prune_scan {
+	struct apple_sftl *roots;
+	u8 *heads;
+};
+
+/* The root scan also read every block that could replay. Restore the cold
+ * scan's evidence for untouched blocks below the base, then replay the
+ * rest normally. Removing older roots changes the cutoff for old_closed.
+ */
+static int sftl_prune_replay(struct apple_sftl *live, struct apple_sftl *cold,
+			     const struct sftl_prune_scan *scan)
+{
+	struct sftl_reclaim_pool *pool = cold->pool;
+	u32 block;
+
+	if (!bitmap_equal(cold->reserved, scan->roots->reserved, SFTL_MAX_BLOCKS))
+		return -ESTALE;
+	bitmap_copy(cold->head_unread, scan->roots->head_unread, SFTL_MAX_BLOCKS);
+	for (block = 1; block < cold->geo->subblocks; block++) {
+		u8 kind;
+
+		if (sftl_prune_needs_head(live, block)) {
+			__assign_bit(block, cold->candidates, test_bit(block, scan->roots->candidates));
+			continue;
+		}
+		pool->media_high[block] = live->pool->media_high[block];
+		kind = pool->media_kind[block] = live->pool->media_kind[block];
+		if (kind == SFTL_MEDIA_DATA_FOOTER) {
+			unsigned int chunk;
+			int ret;
+
+			/* Only a type-1 head earns this bit in cold recovery. */
+			if (test_bit(block, live->old_closed)) {
+				__set_bit(block, cold->old_closed);
+			} else {
+				ret = sftl_read_address(cold, block * sftl_stride(cold), &chunk);
+				if (ret)
+					return ret;
+				if (cold->oob[0] != 1 && cold->oob[0] != 2)
+					return -ESTALE;
+				__assign_bit(block, cold->old_closed, cold->oob[0] == 1);
+			}
+		}
+		if (kind != SFTL_MEDIA_NONE &&
+		    (kind != SFTL_MEDIA_OPEN || cold->roles[block] != SFTL_OPEN_DATA))
+			__set_bit(block, pool->boot_retired);
+	}
+	return sftl_journal_ios(cold, scan->heads);
+}
+
+/* Prepare the post-retirement state privately. GC keeps older fallbacks
+ * pinned. Pruning verified every exclusive fallback and will erase them all.
+ * Publish this state only after the erases and post-erase checks succeed.
  */
 static int sftl_gc_load_new(struct apple_sftl *live, const struct apple_sftl_checkpoint *image,
 			    u32 old_site, u32 new_site, unsigned long deadline,
-			    struct apple_sftl **out)
+			    const struct sftl_prune_scan *prune, struct apple_sftl **out)
 {
 	DECLARE_BITMAP(named, SFTL_MAX_SUBBLOCKS) = {};
 	struct sftl_records records = {};
@@ -6894,8 +6965,10 @@ static int sftl_gc_load_new(struct apple_sftl *live, const struct apple_sftl_che
 		sftl_count_range(cold, run->provider, run->end - run->start, true);
 	}
 	bitmap_copy(cold->candidates, live->candidates, SFTL_MAX_BLOCKS);
-	bitmap_copy(cold->fallback_live, live->fallback_live, SFTL_MAX_SUBBLOCKS);
-	bitmap_copy(cold->fallback_occupied, live->fallback_occupied, SFTL_MAX_SUBBLOCKS);
+	if (!prune) {
+		bitmap_copy(cold->fallback_live, live->fallback_live, SFTL_MAX_SUBBLOCKS);
+		bitmap_copy(cold->fallback_occupied, live->fallback_occupied, SFTL_MAX_SUBBLOCKS);
+	}
 	for (i = 0; i < cold->geo->subblocks; i++) {
 		if (cold->roles[i] == SFTL_CONTEXT) {
 			if ((i != new_site && !test_bit(i, live->reserved)) ||
@@ -6905,15 +6978,18 @@ static int sftl_gc_load_new(struct apple_sftl *live, const struct apple_sftl_che
 				goto out;
 			}
 			__set_bit(i, cold->reserved);
-		} else if (test_bit(i, live->reserved) && test_bit(i, live->fallback_live)) {
+		} else if (!prune && test_bit(i, live->reserved) && test_bit(i, live->fallback_live)) {
 			__set_bit(i, cold->reserved);
 		}
 	}
 	cold->sequence = cold->journal_sequence = cold->checkpoint_sequence = image->sequence;
-	cold->checkpoint_start = live->checkpoint_start ? image->first_sequence : 0;
+	cold->checkpoint_start = (prune || live->checkpoint_start) ? image->first_sequence : 0;
 	cold->pool->maps_complete = true;
 	cold->pool->oldest_base = cold->checkpoint_start ?: live->pool->oldest_base;
-	ret = sftl_gc_check_journal(live, cold, old_site, new_site, image->first_sequence);
+	if (prune)
+		ret = sftl_prune_replay(live, cold, prune);
+	else
+		ret = sftl_gc_check_journal(live, cold, old_site, new_site, image->first_sequence);
 	sftl_free_windows(cold);
 	if (!ret) {
 		*out = cold;
@@ -6966,27 +7042,15 @@ static bool sftl_gc_map_matches(const struct apple_sftl *cold,
 static int sftl_snapshot_raw(struct apple_sftl *sftl, size_t max_bytes,
 			     struct apple_sftl_snapshot **out);
 
-/* Independently select the same newer generation, recover the same live map
- * and compare its opaque records before and after retiring historical sites.
- * A full reopen here rebuilds the union of fallback references from media.
- */
-static int sftl_prune_reopen(struct apple_sftl *live, const struct apple_sftl_snapshot *snap,
-			     unsigned long deadline, bool targeted, struct apple_sftl **out)
+static int sftl_prune_compare(struct apple_sftl *live, struct apple_sftl *cold,
+			      const struct apple_sftl_snapshot *snap)
 {
-	struct apple_sftl *cold;
 	u32 i, page = U32_MAX;
 	unsigned int chunk;
 	int ret;
 
-	ret = sftl_load(live->ppn, out, deadline ?: 1, targeted ? live : NULL, false);
-	if (ret)
-		return ret;
-	cold = *out;
 	if (!cold->pool || !cold->pool->maps_complete || cold->tolerated ||
-	    cold->vfl_degraded || cold->context_degraded ||
-	    memcmp(cold->lanes, live->lanes, sizeof(live->lanes)) ||
-	    !bitmap_equal(cold->vfl_reserved, live->vfl_reserved, SFTL_MAX_BLOCKS) ||
-	    !bitmap_equal(cold->unknown_lane_flags, live->unknown_lane_flags, SFTL_MAX_BLOCKS) ||
+	    cold->context_degraded || !sftl_vfl_matches(live, cold) ||
 	    cold->checkpoint_sequence != snap->checkpoint_sequence ||
 	    cold->sequence != snap->sequence || cold->journal_sequence != snap->journal_sequence ||
 	    cold->context.count != snap->nr_opaque || !sftl_gc_map_matches(cold, snap))
@@ -7006,6 +7070,15 @@ static int sftl_prune_reopen(struct apple_sftl *live, const struct apple_sftl_sn
 	return 0;
 }
 
+static int sftl_prune_reopen(struct apple_sftl *live, const struct apple_sftl_snapshot *snap,
+			     unsigned long deadline, bool before_erase, struct apple_sftl **out)
+{
+	int ret = sftl_load(live->ppn, out, deadline ?: 1, before_erase ? live : NULL,
+			    false, NULL);
+
+	return ret ?: sftl_prune_compare(live, *out, snap);
+}
+
 /* 0x80dd10e0: retire obsolete context sites only after a newer verified
  * generation exists. Never clear a fallback bit to manufacture free space.
  * A fresh load or ordinary checkpoint adoption supplies this one-shot list.
@@ -7021,7 +7094,8 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 	u16 sites[SFTL_MAX_CONTEXTS], nr = pool->nr_fallback_sites;
 	unsigned long deadline = jiffies + SFTL_CLAIM_TIMEOUT;
 	u32 i, block;
-	bool blank, pinned = false;
+	struct sftl_prune_scan scan = {};
+	bool blank, pinned = false, targeted = true;
 	int ret = 0;
 
 	memcpy(sites, pool->fallback_sites, nr * sizeof(*sites));
@@ -7049,13 +7123,21 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 	ret = sftl_snapshot_raw(sftl, SFTL_GC_MAP_BYTES, &snap);
 	if (ret)
 		goto out;
-	ret = sftl_prune_reopen(sftl, snap, deadline, true, &cold);
+retry_before:
+	if (targeted)
+		ret = sftl_load(sftl->ppn, &cold, deadline ?: 1, sftl, false, &scan.heads);
+	else
+		ret = sftl_prune_reopen(sftl, snap, deadline, true, &cold);
 	if (ret)
-		goto out;
-	if (cold->pool->nr_fallback_sites != nr ||
+		goto before_error;
+	if (!cold->pool || !cold->pool->maps_complete || cold->context_degraded ||
+	    !sftl_vfl_matches(sftl, cold) || !cold->native_context || !cold->context.count ||
+	    cold->context.items[0].stamp != sftl->context.items[0].stamp ||
+	    cold->checkpoint_sequence != snap->checkpoint_sequence ||
+	    cold->pool->nr_fallback_sites != nr ||
 	    memcmp(sites, cold->pool->fallback_sites, nr * sizeof(*sites))) {
 		ret = -ESTALE;
-		goto out;
+		goto before_error;
 	}
 	/* The independently selected one-site generation is contiguous.
 	 * Preserve the actual encoded map, including its batching/padding, for
@@ -7067,23 +7149,41 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 	if (image.sequence < image.first_sequence ||
 	    image.sequence - image.first_sequence >= sftl_slots(cold, cold->lanes[active])) {
 		ret = -ESTALE;
-		goto out;
+		goto before_error;
 	}
 	image.count = image.sequence - image.first_sequence + 1;
 	image.records = kvmalloc_array(image.count, sizeof(*image.records), GFP_NOIO);
 	if (!image.records) {
 		ret = -ENOMEM;
-		goto out;
+		goto before_error;
 	}
 	for (i = 0; i < image.count; i++) {
 		ret = sftl_read_record(cold, active * sftl_stride(cold) + i, &cached, &chunk);
 		if (ret)
-			goto out;
+			goto before_error;
 		memcpy(image.records[i].data, cold->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
 		memcpy(image.records[i].meta, cold->oob + chunk * SFTL_META, SFTL_META);
 	}
-	apple_sftl_free(cold);
-	cold = NULL;
+	if (targeted) {
+		/* All obsolete sites are still intact. Build the private state
+		 * for their removal, then compare it with the original snapshot.
+		 */
+		/* Keep the head classification, release the duplicate map. */
+		sftl_clear_runs(cold);
+		scan.roots = cold;
+		cold = NULL;
+		ret = sftl_gc_load_new(sftl, &image, 0, active, deadline, &scan, &cold);
+		apple_sftl_free(scan.roots);
+		kfree(scan.heads);
+		scan.heads = NULL;
+		if (!ret)
+			ret = sftl_prune_compare(sftl, cold, snap);
+		if (ret)
+			goto before_error;
+	} else {
+		apple_sftl_free(cold);
+		cold = NULL;
+	}
 	for (i = nr; i; i--) {
 		block = sites[i - 1];
 		ret = sftl_erase_verified(sftl, block, sftl->lanes[block], deadline);
@@ -7094,9 +7194,22 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 			goto fail_stop;
 		}
 	}
-	ret = sftl_prune_reopen(sftl, snap, deadline, false, &cold);
-	if (!ret)
-		ret = sftl_gc_check_image(cold, &image, active);
+	if (targeted) {
+		ret = sftl_gc_check_vfl(sftl, cold);
+		if (!ret)
+			ret = sftl_gc_check_image(cold, &image, active);
+		if (ret) {
+			pr_warn("apple-sftl: prune targeted check failed after erase (%d), reopening\n", ret);
+			apple_sftl_free(cold);
+			cold = NULL;
+			targeted = false;
+		}
+	}
+	if (!targeted) {
+		ret = sftl_prune_reopen(sftl, snap, deadline, false, &cold);
+		if (!ret)
+			ret = sftl_gc_check_image(cold, &image, active);
+	}
 	if (ret || cold->checkpoint_start != (cold->context.items[0].stamp & SFTL_SEQUENCE)) {
 		ret = ret ?: -ESTALE;
 		goto fail_stop;
@@ -7111,6 +7224,21 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 		__set_bit(block, sftl->linux_erased);
 	}
 	gc_fallback_retired += nr;
+	pr_info("apple-sftl: prune verify=%s retired=%u\n", targeted ? "targeted" : "full", nr);
+	goto out;
+before_error:
+	if (targeted) {
+		pr_warn("apple-sftl: prune targeted check failed before erase (%d), reopening\n", ret);
+		apple_sftl_free(cold);
+		cold = NULL;
+		kvfree(image.records);
+		image.records = NULL;
+		cached = U32_MAX;
+		kfree(scan.heads);
+		scan.heads = NULL;
+		targeted = false;
+		goto retry_before;
+	}
 	goto out;
 fail_stop:
 	sftl->failed = true;
@@ -7256,9 +7384,11 @@ retry_verify:
 			if (!ret)
 				break;
 		} else if (targeted) {
-			ret = sftl_gc_load_new(sftl, image, old_site, new_ctx, move.deadline, &cold);
+			ret = sftl_gc_load_new(sftl, image, old_site, new_ctx, move.deadline,
+					       NULL, &cold);
 		} else {
-			ret = sftl_load(sftl->ppn, &cold, gc ? (move.deadline ?: 1) : 0, NULL, false);
+			ret = sftl_load(sftl->ppn, &cold, gc ? (move.deadline ?: 1) : 0, NULL,
+					false, NULL);
 			if (!ret && gc)
 				ret = sftl_gc_check_image(cold, image, new_ctx);
 		}
@@ -7320,7 +7450,10 @@ verify_error:
 	if (gc) {
 		bool blank;
 
-		/* A status-only erase must not hide a still-recoverable fallback. */
+		/* sftl_erase_verified checked every lane's erase status before
+		 * the second verification pass. Probe both ends of the old site
+		 * before publishing the replacement checkpoint.
+		 */
 		ret = sftl_blank_ends(sftl, old_site, &blank);
 		if (ret)
 			goto failed;
