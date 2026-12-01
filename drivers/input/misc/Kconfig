@@ -13,6 +13,12 @@ menuconfig INPUT_MISC
 
 if INPUT_MISC
 
+config INPUT_APPLE_MESA_SPI
+	tristate "Apple iPhone 7 Mesa SPI sensor"
+	depends on SPI && OF
+	help
+	  Read the status record and serial reply from the Mesa sensor.
+
 config INPUT_APPLE_AOP_BUTTON
 	tristate "Apple iPhone 7 Home button (AOP)"
 	depends on APPLE_AOP_T8010
