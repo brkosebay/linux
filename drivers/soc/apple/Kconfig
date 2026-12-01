@@ -135,6 +135,7 @@ config APPLE_SEP_A9
 	# dcache_clean_inval_poc(), which arm64 does not export to modules.
 	bool "Apple A9 Secure Enclave mailbox"
 	depends on ARCH_APPLE || (ARM64 && COMPILE_TEST)
+	depends on BLOCK
 	help
 	  Mailbox and debug transport for the Secure Enclave on Apple A9
 	  (S8000/S8003). The driver is inert unless sep_a9.enable=1 is
