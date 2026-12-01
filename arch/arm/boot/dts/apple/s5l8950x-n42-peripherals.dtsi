@@ -39,6 +39,19 @@
 		startup-delay-us = <2000>;
 	};
 
+	/*
+	 * The camera sensors' supply (docs/a6/n42-camera.md): the live ADT
+	 * isp function-cam0_ldo is SoC GPIO 0x0406 = 38, an external LDO's
+	 * enable, active high; AppleH4CamIn switches it for sensor-type 9.
+	 */
+	camera_vdd: regulator-camera {
+		compatible = "regulator-fixed";
+		regulator-name = "camera-cam0-ldo";
+		gpio = <&gpio 38 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+	};
+
 	vibrator {
 		compatible = "pwm-vibrator";
 		pwms = <&pwm 1 31250 0>;
@@ -102,6 +115,21 @@
 	uart3_pins: uart3-pins {
 		pins = "gpio32", "gpio33", "gpio34", "gpio35";
 		function = "periph";
+	};
+
+	/*
+	 * The camera sensors' clocks: ADT isp function-sensor_extclk 0x0903
+	 * (pin 75) and function-sensor_extclk2 0x0905 (pin 77), the
+	 * peripheral function while the ISP runs, GPIO (low) otherwise.
+	 */
+	camera_clk_pins: camera-clk-pins {
+		pins = "gpio75", "gpio77";
+		function = "periph";
+	};
+
+	camera_clk_idle: camera-clk-idle {
+		pins = "gpio75", "gpio77";
+		function = "gpio";
 	};
 };
 
@@ -302,6 +330,20 @@
 			charger@3f {
 				compatible = "apple,pmu-d1972-charger";
 				reg = <0x3f>;
+			};
+
+			/*
+			 * The rear camera's lens actuator: ADT isp
+			 * function-focus_ldo = PMU 0x0303 (LDO 3).  12H321's
+			 * AppleD1972PMU LDO table (0x80d17ec8, 12 bytes an
+			 * entry) gives LDO 3: 1.8 V base, 50 mV steps,
+			 * voltage register 0x30, enable register 0x21 bit 0x02.
+			 */
+			focus_ldo: focus_ldo@21 {
+				compatible = "apple,pmu-pwrsw";
+				reg = <0x21>;
+				mask = <0x02>;
+				enable = <0x02>;
 			};
 		};
 
@@ -522,5 +564,50 @@
 			reg = <0>;
 			status = "disabled";
 		};
+	};
+
+	/*
+	 * HPERF-ISP, the ISP's and dart-rt's power state: the ADT pmgr
+	 * device-clocks give ISP (0x65) and DART-RT (0x64) no state of their
+	 * own, only the parent HPERF-ISP (0x0a), state 0x14 -> 0xf101050.
+	 * Its parent HPERF-RT (0x104c/0x1060) is the display's too, on.
+	 */
+	isp_ps: isp-ps@f101050 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf101050 0x4>;
+		clocks = <&refclk24mhz>;
+		clock-output-names = "isp_ps";
+	};
+
+	/*
+	 * The cameras (docs/a6/n42-camera.md, drivers/media/platform/apple/
+	 * apple-h4isp.c): the H4 ISP (ADT isp, "isp,s5l8940x", IRQ 7) behind
+	 * dart-rt (IRQ 117), sensor-type 9.  "ps" is the register whose bit
+	 * 31 resets the ISP: HPERF-ISP's own, as on the A5.  The ADT's
+	 * function-device_reset (ARST 0x12) would be 0xf101048 if iOS passes
+	 * it to the PMGR's reset (0x80daf094) unchanged; open, see the doc.
+	 * Sensor enables: function-sensor_shutdown 0x0902 (74) and _2 0x0904
+	 * (76), active high (the ADT flags' polarity byte is 0, as on the
+	 * active-high cam0_ldo; the active-low resets and chip selects have
+	 * 1).  function-strobe_pwr_en 0x0b06 (94): iOS raises it with them.
+	 */
+	isp: isp@a000000 {
+		compatible = "apple,s5l8950x-isp";
+		reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
+		      <0xf101050 0x4>;
+		reg-names = "isp", "dart", "ps";
+		interrupts = <7>, <117>;
+		interrupt-names = "isp", "dart";
+		clocks = <&isp_ps>;
+		vdd-supply = <&camera_vdd>;
+		focus-supply = <&focus_ldo>;
+		pinctrl-names = "active", "idle";
+		pinctrl-0 = <&camera_clk_pins>;
+		pinctrl-1 = <&camera_clk_idle>;
+		rear-enable-gpios = <&gpio 74 GPIO_ACTIVE_HIGH>;
+		front-enable-gpios = <&gpio 76 GPIO_ACTIVE_HIGH>;
+		strobe-power-gpios = <&gpio 94 GPIO_ACTIVE_HIGH>;
+		apple,sensor-type = <9>;
 	};
 };
