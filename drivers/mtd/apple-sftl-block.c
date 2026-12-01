@@ -9,8 +9,10 @@
 #include <linux/mtd/apple-ppn-access.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/sched/debug.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
+#include <linux/timer.h>
 #include <linux/vmalloc.h>
 
 #include "apple-sftl.h"
@@ -24,6 +26,7 @@
 #define SFTL_DISK_MINORS 16
 #define SFTL_LOGICAL_BYTES 4096U
 #define SFTL_LAYOUT_RUNS 64U
+#define SFTL_IO_TIMEOUT (600U * HZ)
 
 struct sftl_piece;
 
@@ -38,7 +41,8 @@ struct sftl_disk {
 	unsigned int id;
 	bool dead;
 	bool writable;
-	bool n42_install;	/* header writes checked as Orchard's receiver makes them */
+	bool n42_writable;
+	unsigned long last_dispatch;
 	struct sftl_piece *pieces[APPLE_SFTL_LWVM_MAX_PARTS];
 };
 
@@ -373,7 +377,7 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 	int ret;
 
 #if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
-	if (sftl->n42_install && (first == 0 || (first <= 4095 && first + count > 4095))) {
+	if (sftl->n42_writable && (first == 0 || (first <= 4095 && first + count > 4095))) {
 		if (count != 1)
 			return -EPERM;
 		if (pages[0])
@@ -489,17 +493,53 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	return request->cmd_flags & REQ_FUA ? apple_sftl_flush(sftl->ftl) : 0;
 }
 
+/* blk-mq waits for blocking dispatchers to leave SRCU before calling their
+ * timeout handler. A timer outside that path also covers waiting for GC to
+ * release io_lock. Give each new lock holder its full service interval.
+ */
+struct sftl_io_watch {
+	struct timer_list timer;
+	struct request *rq;
+	struct task_struct *task;
+};
+
+static void sftl_io_timeout(struct timer_list *timer)
+{
+	struct sftl_io_watch *watch = from_timer(watch, timer, timer);
+	struct request *rq = watch->rq;
+	struct sftl_disk *sftl = rq->q->queuedata;
+	unsigned long deadline = READ_ONCE(sftl->last_dispatch) + SFTL_IO_TIMEOUT;
+
+	if (time_before(jiffies, deadline)) {
+		mod_timer(timer, deadline);
+		return;
+	}
+	sched_show_task(watch->task);
+	panic("%s: stalled %s at sector %llu (%u sectors), no dispatch progress for %u s",
+	      sftl->disk->disk_name, blk_op_str(req_op(rq)), (u64)blk_rq_pos(rq),
+	      blk_rq_sectors(rq), SFTL_IO_TIMEOUT / HZ);
+}
+
 static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 				  const struct blk_mq_queue_data *data)
 {
 	struct request *request = data->rq;
 	struct sftl_disk *sftl = request->q->queuedata;
 	sector_t capacity = get_capacity(sftl->disk);
+	struct sftl_io_watch watch;
 	unsigned int noio_flags;
 	blk_status_t status;
 	int ret = 0;
 
+	if (sftl->n42_writable) {
+		watch.rq = request;
+		watch.task = current;
+		timer_setup_on_stack(&watch.timer, sftl_io_timeout, 0);
+		mod_timer(&watch.timer, jiffies + SFTL_IO_TIMEOUT);
+	}
 	mutex_lock(&sftl->io_lock);
+	if (sftl->n42_writable)
+		WRITE_ONCE(sftl->last_dispatch, jiffies);
 	/* Map and provider buffers may allocate while the root disk is busy. */
 	noio_flags = memalloc_noio_save();
 	blk_mq_start_request(request);
@@ -529,6 +569,10 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 		ret = -EOPNOTSUPP;
 	}
 	memalloc_noio_restore(noio_flags);
+	if (sftl->n42_writable) {
+		timer_shutdown_sync(&watch.timer);
+		destroy_timer_on_stack(&watch.timer);
+	}
 	mutex_unlock(&sftl->io_lock);
 	status = errno_to_blk_status(ret);
 	blk_mq_end_request(request, status);
@@ -796,10 +840,6 @@ static bool sftl_n42_fs_writable(struct platform_device *pdev, struct sftl_disk 
 	dev_info(&pdev->dev, "N42 fs-test: dirty-free reuse %s (%d)\n", ret ? "off" : "on", ret);
 #endif
 out:
-#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_RECLAIM_TEST)
-	/* Header writes from the installer are checked, with or without an entry yet. */
-	sftl->n42_install = ok;
-#endif
 	kfree(header);
 	kvfree(lw);
 	kvfree(insp);
@@ -889,9 +929,11 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	 * the bounded 500-second scan and synchronous data/footer programs.
 	 */
 	if (sftl->writable)
-		sftl->tags.timeout = 600U * HZ;
-	sftl_set_limits(&limits, sftl->writable && info.unmeasured &&
-				 IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST));
+		sftl->tags.timeout = SFTL_IO_TIMEOUT;
+	sftl->n42_writable = sftl->writable && info.unmeasured &&
+			     IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST);
+	sftl->last_dispatch = jiffies;
+	sftl_set_limits(&limits, sftl->n42_writable);
 	disk = blk_mq_alloc_disk(&sftl->tags, &limits, sftl);
 	if (IS_ERR(disk)) {
 		ret = PTR_ERR(disk);
