@@ -52,6 +52,8 @@ properties:
       - description: Silan Accelerometers
         enum:
           - silan,sc7a20
+      - description: Apple AP3GDL gyroscope answering WHO_AM_I 0xd5
+        const: apple,ap3gdl-d5
       - description: STMicroelectronics Gyroscopes
         enum:
           - st,l3g4200d-gyro
