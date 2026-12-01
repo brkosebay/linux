@@ -50,7 +50,7 @@ static inline bool mesa_a9_status_valid(const u8 *rx, size_t len)
 		return false;
 
 	return rx[MESA_A9_STATUS_ECHO_LEN + 0] == MESA_A9_STATUS_HDR0 &&
-	       rx[MESA_A9_STATUS_ECHO_LEN + 1] == MESA_A9_STATUS_HDR1 &&
+	       (rx[MESA_A9_STATUS_ECHO_LEN + 1] & 0x3f) == MESA_A9_STATUS_HDR1 &&
 	       rx[MESA_A9_STATUS_ECHO_LEN + 3] == MESA_A9_STATUS_HDR3;
 }
 
@@ -97,14 +97,15 @@ struct mesa_spi {
 	unsigned long edges[MESA_IRQ_LIMIT];
 	unsigned int next_edge;
 	u64 irq_count;
+	bool id_logged;
 };
 
 static int mesa_a9_spi_locked(struct mesa_spi *mesa, const u8 *tx,
-			      size_t len, bool trace)
+			      size_t len, bool rx, bool trace)
 {
 	struct spi_transfer xfer = {
 		.tx_buf = mesa->tx,
-		.rx_buf = mesa->rx,
+		.rx_buf = rx ? mesa->rx : NULL,
 		.len = len,
 		.speed_hz = mesa->spi->max_speed_hz,
 		.bits_per_word = 8,
@@ -120,29 +121,55 @@ static int mesa_a9_spi_locked(struct mesa_spi *mesa, const u8 *tx,
 		if (ret)
 			dev_info(&mesa->spi->dev, "tx=%*ph err=%d\n",
 				 (int)len, tx, ret);
-		else
+		else if (rx)
 			dev_info(&mesa->spi->dev, "tx=%*ph rx=%*ph\n",
 				 (int)len, tx, (int)len, mesa->rx);
+		else
+			dev_info(&mesa->spi->dev, "tx=%*ph\n", (int)len, tx);
 	}
 	return ret;
 }
 
+enum mesa_status_source {
+	MESA_STATUS_IRQ,
+	MESA_STATUS_SYSFS,
+	MESA_STATUS_SERIAL,
+};
+
 static int mesa_read_status(struct mesa_spi *mesa, struct mesa_a9_status *st,
-			    bool serial)
+			    enum mesa_status_source source, bool *bad_record)
 {
+	bool serial = source == MESA_STATUS_SERIAL;
 	int ret;
 
+	if (bad_record)
+		*bad_record = false;
 	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx,
-				 MESA_A9_STATUS_XFER_LEN, serial);
+				 MESA_A9_STATUS_XFER_LEN, true, serial);
 	if (ret) {
 		if (!serial)
 			dev_info_ratelimited(&mesa->spi->dev, "status transfer failed %d\n", ret);
 		return ret;
 	}
 
+	if (source == MESA_STATUS_IRQ &&
+	    !memchr_inv(mesa->rx, 0, MESA_A9_STATUS_XFER_LEN))
+		return 0;
+
 	memcpy(mesa->status, mesa->rx, sizeof(mesa->status));
 	mesa->status_len = sizeof(mesa->status);
 	ret = mesa_a9_status_parse(mesa->status, mesa->status_len, st);
+	if (ret && bad_record)
+		*bad_record = true;
+	if (!ret) {
+		/* Reset-done is a clear-on-read event in flags11. */
+		if ((st->flags11 & 0x70) == 0x10 || (st->flags11 & 0x70) == 0x30)
+			mesa->id_logged = false;
+		if (!st->state && !mesa->id_logged) {
+			dev_info(&mesa->spi->dev, "id=%04x\n", st->context & 0xffff);
+			mesa->id_logged = true;
+		}
+	}
 	if (!serial)
 		dev_info_ratelimited(&mesa->spi->dev,
 				     "rx=%*ph parse=%d state=%02x byte8=%02x flags9=%02x flags11=%02x context=%08x\n",
@@ -169,7 +196,7 @@ static irqreturn_t mesa_irq_thread(int irq, void *data)
 	mesa->edges[mesa->next_edge] = now;
 	mesa->next_edge = (mesa->next_edge + 1) % MESA_IRQ_LIMIT;
 	mesa->irq_count++;
-	mesa_read_status(mesa, &st, false);
+	mesa_read_status(mesa, &st, MESA_STATUS_IRQ, NULL);
 	mutex_unlock(&mesa->lock);
 	return IRQ_HANDLED;
 }
@@ -184,7 +211,7 @@ static ssize_t status_store(struct device *dev, struct device_attribute *attr,
 	if (!sysfs_streq(buf, "1"))
 		return -EINVAL;
 	mutex_lock(&mesa->lock);
-	ret = mesa_read_status(mesa, &st, false);
+	ret = mesa_read_status(mesa, &st, MESA_STATUS_SYSFS, NULL);
 	mutex_unlock(&mesa->lock);
 	return ret ? ret : count;
 }
@@ -198,13 +225,19 @@ static int mesa_read_serial(struct mesa_spi *mesa)
 	static const u8 zeros[MESA_SERIAL_REPLY_LEN];
 	struct mesa_a9_status st;
 	unsigned int poll;
+	bool bad_record;
 	int ret;
 
-	ret = mesa_a9_spi_locked(mesa, command, sizeof(command), true);
+	ret = mesa_a9_spi_locked(mesa, command, sizeof(command), false, true);
 	if (ret)
 		return ret;
 	for (poll = 0; poll < DIV_ROUND_UP(MESA_WAIT_MS, MESA_POLL_MS); poll++) {
-		ret = mesa_read_status(mesa, &st, true);
+		ret = mesa_read_status(mesa, &st, MESA_STATUS_SERIAL, &bad_record);
+		if (bad_record) {
+			dev_info(&mesa->spi->dev, "serial status parse failed %d\n", ret);
+			msleep(MESA_POLL_MS);
+			continue;
+		}
 		if (ret)
 			return ret;
 		if (st.state == 7) {
@@ -217,15 +250,15 @@ static int mesa_read_serial(struct mesa_spi *mesa)
 	if (poll == DIV_ROUND_UP(MESA_WAIT_MS, MESA_POLL_MS))
 		return -ETIMEDOUT;
 
-	ret = mesa_a9_spi_locked(mesa, read_cmd, sizeof(read_cmd), true);
+	ret = mesa_a9_spi_locked(mesa, read_cmd, sizeof(read_cmd), false, true);
 	if (ret)
 		return ret;
-	ret = mesa_a9_spi_locked(mesa, zeros, sizeof(zeros), true);
+	ret = mesa_a9_spi_locked(mesa, zeros, sizeof(zeros), true, true);
 	if (ret)
 		return ret;
 	memcpy(mesa->serial, mesa->rx, sizeof(mesa->serial));
 	mesa->serial_len = sizeof(mesa->serial);
-	return mesa_read_status(mesa, &st, true);
+	return mesa_read_status(mesa, &st, MESA_STATUS_SERIAL, NULL);
 }
 
 static ssize_t serial_store(struct device *dev, struct device_attribute *attr,
