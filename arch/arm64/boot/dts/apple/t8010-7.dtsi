@@ -337,6 +337,8 @@
 };
 
 &spi3 {
+	/* Apple clock phase 3: CFG[20] needs WORD_DELAY >= 2 (AppleSamsungSPI) */
+	apple,t8010-word-delay = <2>;
 	status = "okay";
 
 	fingerprint@0 {
