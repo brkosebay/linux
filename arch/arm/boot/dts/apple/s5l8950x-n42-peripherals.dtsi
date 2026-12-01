@@ -226,7 +226,7 @@
 	 * AP3GDL gyro (0x6a). Audio and Tristar are deferred.
 	 */
 	i2c0: i2c@3200000 {
-		compatible = "apple,s5l8940x-i2c";
+		compatible = "apple,s5l8950x-i2c", "apple,s5l8940x-i2c";
 		reg = <0x3200000 0x1000>;
 		clock-frequency = <100000>;
 		interrupts = <18>;
@@ -346,7 +346,7 @@
 	 * I2C1: motion sensors (LIS3DSH accelerometer @ 0x1d, AK8963 compass @ 0x0c).
 	 */
 	i2c1: i2c@3300000 {
-		compatible = "apple,s5l8940x-i2c";
+		compatible = "apple,s5l8950x-i2c", "apple,s5l8940x-i2c";
 		reg = <0x3300000 0x1000>;
 		clock-frequency = <100000>;
 		interrupts = <19>;
@@ -369,7 +369,7 @@
 
 	/* The live ADT's als@29 has interrupt statistics on I2C2. */
 	i2c2: i2c@3400000 {
-		compatible = "apple,s5l8940x-i2c";
+		compatible = "apple,s5l8950x-i2c", "apple,s5l8940x-i2c";
 		reg = <0x3400000 0x1000>;
 		clock-frequency = <100000>;
 		interrupts = <20>;
@@ -396,7 +396,7 @@
 	 *   ATTN interrupt     = 0xc9   -> SoC GPIO 201 (active-low)
 	 */
 	spi1: spi@2100000 {
-		compatible = "apple,s5l8940x-spi";
+		compatible = "apple,s5l8950x-spi", "apple,s5l8940x-spi";
 		reg = <0x2100000 0x1000>;
 		interrupts = <29>;
 		clocks = <&spi1_ps>;

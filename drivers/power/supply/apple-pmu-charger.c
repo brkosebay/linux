@@ -337,6 +337,19 @@ static u8 pmu_chg_target(struct pmu_chg *c)
 	return code;
 }
 
+static void pmu_chg_schedule(struct pmu_chg *c)
+{
+	unsigned long delay = msecs_to_jiffies(POLL_MS);
+
+	if (c->chip == &pmu_chg_d1972) {
+		if (!c->online)
+			delay = round_jiffies_relative(30 * HZ);
+		queue_delayed_work(system_power_efficient_wq, &c->work, delay);
+	} else {
+		schedule_delayed_work(&c->work, delay);
+	}
+}
+
 static void pmu_chg_work(struct work_struct *w)
 {
 	struct pmu_chg *c = container_of(to_delayed_work(w), struct pmu_chg, work);
@@ -395,7 +408,7 @@ out:
 	mutex_unlock(&c->lock);
 	if (changed)
 		power_supply_changed(c->psy);
-	schedule_delayed_work(&c->work, msecs_to_jiffies(POLL_MS));
+	pmu_chg_schedule(c);
 }
 
 static int pmu_chg_get(struct power_supply *psy, enum power_supply_property psp,
@@ -494,7 +507,7 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	ret = devm_delayed_work_autocancel(&pdev->dev, &c->work, pmu_chg_work);
 	if (ret)
 		return ret;
-	schedule_delayed_work(&c->work, msecs_to_jiffies(POLL_MS));
+	pmu_chg_schedule(c);
 	dev_info(&pdev->dev, "%s: 0x%02x = 0x%02x (%u mA) at probe, VBUS %s, %s\n",
 		 chip->name, chip->ilim_reg, c->probe_code,
 		 chip->code_to_ma(c->probe_code),
