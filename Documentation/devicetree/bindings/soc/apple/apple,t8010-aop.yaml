@@ -190,6 +190,64 @@ properties:
       - "#clock-cells"
     additionalProperties: false
 
+  aop-button:
+    type: object
+    description:
+      The iPhone 7's Home button service. The firmware reads the button's
+      force and touch sensor, decides the click and reports it.
+    properties:
+      compatible:
+        const: apple,t8010-aop-button
+
+    required:
+      - compatible
+    additionalProperties: false
+
+  turtle:
+    type: object
+    description:
+      The iPhone 7's AD7149 service, which samples the Home button's
+      capacitance sensor for the button service.
+    properties:
+      compatible:
+        const: apple,t8010-aop-turtle
+
+    patternProperties:
+      "^apple,(bt-pico-cal|orb-offset-cal|bt-inverse-filter-cal|turtle-temperature-cal|turtle-hot-probe-cal)$":
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        maxItems: 64
+        description:
+          The unit's factory calibration of the sensor, copied by the
+          bootloader from the property of the same name (without the
+          prefix) in the Apple device tree.
+
+    required:
+      - compatible
+    additionalProperties: false
+
+  mesa:
+    type: object
+    description:
+      The AOP's side of the iPhone 7's Touch ID sensor. The button service
+      samples nothing until this service has seen the sensor come out of a
+      power-on reset that the application processor announced to it, so its
+      driver also switches the sensor's supplies.
+    properties:
+      compatible:
+        const: apple,t8010-aop-mesa
+
+      vdd18-supply:
+        description: The Touch ID sensor's 1.8 V supply.
+
+      vdd30-supply:
+        description: The Touch ID sensor's 3.0 V supply.
+
+    required:
+      - compatible
+      - vdd18-supply
+      - vdd30-supply
+    additionalProperties: false
+
 patternProperties:
   "^(accel|gyro|compass|pressure)$":
     type: object
