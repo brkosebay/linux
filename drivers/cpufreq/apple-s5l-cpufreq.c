@@ -6,6 +6,7 @@
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -30,6 +31,7 @@
 #define NOMINAL_SLOT		4
 /* Software polling bound. The transition latency has not been measured. */
 #define IDLE_RETRIES		1000
+#define TIMING_SAMPLES		100
 
 static unsigned int max_slot = NOMINAL_SLOT;
 module_param(max_slot, uint, 0444);
@@ -43,6 +45,8 @@ struct s5l_cpufreq {
 	u32 boot_fields;
 	unsigned int last_slot;
 	bool uncertain;
+	unsigned int timed_switches;
+	u64 switch_ns;
 	struct delayed_work readback;
 	struct mutex lock;
 	cpumask_t cpus;
@@ -137,20 +141,20 @@ static void s5l_readback(struct work_struct *work)
 	schedule_delayed_work(&s->readback, HZ);
 }
 
-static int s5l_target_index(struct cpufreq_policy *policy, unsigned int index)
+/* PMGR is a fast-I/O MMIO syscon. The caller serializes the whole
+ * transaction, including recovery of the previous selector.
+ */
+static int s5l_switch_slot(struct s5l_cpufreq *s, unsigned int slot)
 {
-	struct s5l_cpufreq *s = policy->driver_data;
-	unsigned int slot = s->table[index].driver_data;
 	unsigned int fields = s5l_fields(slot), ctl;
 	int ret;
 
-	mutex_lock(&s->lock);
 	if (s->uncertain) {
 		unsigned int actual;
 
 		ret = s5l_read_slot(s, &actual);
 		if (ret)
-			goto unlock;
+			return ret;
 	}
 
 	s5l_set_amc(s, slot);
@@ -172,15 +176,37 @@ static int s5l_target_index(struct cpufreq_policy *policy, unsigned int index)
 		goto fault;
 
 	s->last_slot = slot;
-	goto unlock;
+	return 0;
 
 fault:
 	/* A timed-out command can still land. Do not write a rollback. */
 	s->uncertain = true;
-	schedule_delayed_work(&s->readback, 1);
-	pr_err_ratelimited("apple-s5l-cpufreq: request for slot %u failed (%d), awaiting idle selector\n",
-			   slot, ret);
-unlock:
+	return ret;
+}
+
+static int s5l_target_index(struct cpufreq_policy *policy, unsigned int index)
+{
+	struct s5l_cpufreq *s = policy->driver_data;
+	unsigned int slot = s->table[index].driver_data;
+	bool sample;
+	u64 start = 0;
+	int ret;
+
+	mutex_lock(&s->lock);
+	sample = s->timed_switches < TIMING_SAMPLES && slot != s->last_slot;
+	if (sample)
+		start = ktime_get_ns();
+	ret = s5l_switch_slot(s, slot);
+	if (ret) {
+		schedule_delayed_work(&s->readback, 1);
+		pr_err_ratelimited("apple-s5l-cpufreq: request for slot %u failed (%d), awaiting idle selector\n",
+				   slot, ret);
+	} else if (sample) {
+		s->switch_ns += ktime_get_ns() - start;
+		if (++s->timed_switches == TIMING_SAMPLES)
+			pr_info("apple-s5l-cpufreq: %u switches averaged %llu ns\n",
+				TIMING_SAMPLES, div_u64(s->switch_ns, TIMING_SAMPLES));
+	}
 	mutex_unlock(&s->lock);
 	return ret;
 }
