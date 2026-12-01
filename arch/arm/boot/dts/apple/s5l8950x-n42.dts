@@ -36,7 +36,69 @@
 			opp-level = <4>;
 		};
 
-		/* Slot 5 requires SoC boost and a thermal time budget. */
+		opp-1296000000 {
+			opp-hz = /bits/ 64 <1296000000>;
+			opp-level = <5>;
+			turbo-mode;
+		};
+	};
+
+	thermal-zones {
+		tg0b-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&battery>;
+		};
+
+		tp1a-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 2>;
+		};
+
+		tp3r-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 4>;
+		};
+
+		tp4h-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 5>;
+		};
+
+		pmu-junction-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 6>;
+		};
+
+		die-average-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <5000>;
+			thermal-sensors = <&die_temp 1>;
+
+			trips {
+				die_target: passive {
+					temperature = <75000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				die-load {
+					temperature = <100000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+
+				die-sleep {
+					temperature = <115000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+			};
+		};
 	};
 
 	aliases {
@@ -72,6 +134,10 @@
 
 &cpu1 {
 	operating-points-v2 = <&cpu_opp_table>;
+};
+
+&die_temp {
+	status = "okay";
 };
 
 &cpufreq {

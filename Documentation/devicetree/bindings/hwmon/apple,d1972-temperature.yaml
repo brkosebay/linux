@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/hwmon/apple,d1972-temperature.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Dialog D1972 PMU ADC temperature sensors
+
+maintainers:
+  - Berkay Kösebay <berkaykosebay@gmail.com>
+
+description: The ADC is a child of the D1972 I2C PMU and shares its regmap.
+
+properties:
+  compatible:
+    const: apple,d1972-temperature
+
+  interrupts:
+    maxItems: 1
+    description: ADC completion, logical event 13 in the PMU IRQ domain
+
+  "#thermal-sensor-cells":
+    const: 1
+    description: |
+      In order from zero the sensors are TP0B, TP0Z, TP1A, TP2C, TP3R,
+      TP4H, PMU junction, LDO5, LDO16, Vcenter, charger, buck0, buck2,
+      buck3 and buck4.
+
+required:
+  - compatible
+  - interrupts
+  - "#thermal-sensor-cells"
+
+additionalProperties: false

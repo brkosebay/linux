@@ -1485,6 +1485,7 @@ config MFD_APPLE_PMU_I2C
 	tristate "Apple I2C PMU (Dialog D2333 / Chestnut)"
 	depends on I2C && OF
 	select REGMAP_I2C
+	select REGMAP_IRQ
 	default y
 endmenu
 
@@ -2288,6 +2289,7 @@ config MFD_APPLE_PMU_I2C
 	tristate "Apple I2C PMU (Dialog D2333 / Chestnut)"
 	depends on I2C && OF
 	select REGMAP_I2C
+	select REGMAP_IRQ
 	default y
 endmenu
 
@@ -2416,6 +2418,7 @@ config MFD_APPLE_PMU_I2C
 	tristate "Apple I2C PMU (Dialog D2333 / Chestnut)"
 	depends on I2C && OF
 	select REGMAP_I2C
+	select REGMAP_IRQ
 	default y
 endmenu
 endif
