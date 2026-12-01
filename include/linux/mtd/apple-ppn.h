@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct device;
+struct page;
 struct apple_ppn_access;
 
 #define APPLE_PPN_PAGE_SIZE 16384
@@ -16,6 +17,7 @@ struct apple_ppn_access;
 struct apple_ppn_read {
 	unsigned int bus, cau, block, page;
 	u8 *data, *oob;
+	struct page *target[4]; /* optional direct 4 KiB destinations */
 	u8 status;	/* raw PPN status, including refresh, retirement and clean */
 	int ret;
 };
@@ -47,6 +49,13 @@ struct apple_ppn_ops {
 	/* Optional live capability check for providers with a runtime switch. */
 	bool (*read_pages_enabled)(void *priv);
 	int (*read_pages)(void *priv, struct apple_ppn_read *pages, unsigned int n);
+	/* N42 direct read. After submit, the issuing thread can scatter a
+	 * previous, completed command while this command owns its DMA pages.
+	 */
+	int (*read_pages_overlap)(void *priv, struct apple_ppn_read *pages, unsigned int n,
+				  void (*scatter)(void *), void *ctx);
+	/* Normal-view scan with canonical single-page status/error semantics. */
+	int (*read_scan_pages)(void *priv, struct apple_ppn_read *pages, unsigned int n);
 	/* Optional. Caller owns the complete physical erase extent in all views.
 	 * Success means one normal-view CAU/block was erased and every byte
 	 * of data and OOB read back blank. On failure the extent may have
@@ -54,6 +63,8 @@ struct apple_ppn_ops {
 	 */
 	int (*erase_block)(void *priv, unsigned int bus, unsigned int cau,
 			   unsigned int block);
+	/* Optional N42 normal-view erase, serial per bus and parallel across buses. */
+	int (*erase_lanes)(void *priv, unsigned int block, u16 lanes, unsigned long deadline);
 	/* Optional, read at every use. True: program and erase are judged by
 	 * the package's status alone, with no read-back (the provider's
 	 * verify switch is off). The caller then also skips its own blank
@@ -66,6 +77,11 @@ struct apple_ppn_ops {
 	 * failure on a bus its later pages are not attempted (-ECANCELED).
 	 * Returns 0, or the error of the first failed page in array order.
 	 */
+	/* As program_pages, with an optional CPU-only preparation callback
+	 * between hardware submit and wait. It can be omitted on fallback.
+	 */
+	int (*program_pages_prepare)(void *priv, struct apple_ppn_program *pages,
+				     unsigned int n, void (*prepare)(void *), void *ctx);
 	int (*program_pages)(void *priv, struct apple_ppn_program *pages,
 			     unsigned int n);
 };

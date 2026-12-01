@@ -15,6 +15,8 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/kthread.h>
+#include <linux/sched/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
@@ -183,7 +185,7 @@ struct sftl_records {
 	u32 count, capacity;
 };
 
-#define SFTL_STRIPE_MAX (APPLE_SFTL_WRITE_MAX / 4)
+#define SFTL_STRIPE_MAX 64	/* up to 32 program rows on each N42 bus */
 
 #define SFTL_GC_BATCH 32U
 #define SFTL_GC_TIMEOUT (15U * HZ)
@@ -307,7 +309,29 @@ static DEFINE_MUTEX(sftl_save_lock);
 static unsigned int gc_saves, n42_saves;
 #endif
 
+#define SFTL_SCAN_DEPTH 32
+struct sftl_scan_window {
+	unsigned int count;
+	struct apple_ppn_read rows[2 * SFTL_SCAN_DEPTH];
+	u8 meta[2 * SFTL_SCAN_DEPTH][APPLE_PPN_OOB_SIZE];
+};
+
+struct sftl_next_stripe {
+	u64 base;
+	u32 first, count, rows;
+	bool ready;
+	u8 oob[SFTL_STRIPE_MAX][APPLE_PPN_OOB_SIZE];
+};
+
 struct apple_sftl {
+	struct sftl_next_stripe *next_stripe;
+	/* Separate windows for sparse block heads/tails and walks inside a block. */
+	struct sftl_scan_window *window[2];
+	struct task_struct *gc_task;
+	struct mutex *disk_io_lock; /* excludes compound block/debugfs operations */
+	wait_queue_head_t gc_wait;
+	atomic_t gc_wake;
+	unsigned long last_io;
 	unsigned long load_deadline; /* bounded GC verification reload only */
 	struct apple_ppn *ppn;
 	const struct sftl_geometry *geo;
@@ -336,7 +360,7 @@ struct apple_sftl {
 	u32 footer_runs;
 	u64 append_base;
 	u8 *footer;
-	bool writer_prepared;
+	bool writer_prepared, reuse_scan_pending;
 	bool tolerated;
 	u8 *page;
 	u8 oob[APPLE_PPN_OOB_SIZE];
@@ -360,7 +384,7 @@ struct apple_sftl {
 	 */
 	u8 *rcache;
 	/* DMA-mappable row buffers, grown on demand under lock. */
-	u8 *read_data[2 * APPLE_PPN_READ_MAX_PER_BUS];
+	u8 *read_data[4 * APPLE_PPN_READ_MAX_PER_BUS];
 	u8 rcache_oob[APPLE_PPN_OOB_SIZE];
 	u32 rcache_addr;
 	struct apple_ppn_program stripe_prog[SFTL_STRIPE_MAX];
@@ -473,6 +497,35 @@ static bool sftl_erased(const void *data, size_t size)
 	return !memchr_inv(data, 0xff, size);
 }
 
+static int sftl_scan_read(struct apple_sftl *sftl, unsigned int bus, unsigned int cau,
+			  unsigned int block, unsigned int page, bool context, bool replay,
+			  u8 *data, u8 *oob, u8 *status)
+{
+	unsigned int w, i;
+
+	for (w = 0; !context && w < ARRAY_SIZE(sftl->window); w++) {
+		struct sftl_scan_window *win = sftl->window[w];
+
+		for (i = 0; win && i < win->count; i++) {
+			struct apple_ppn_read *p = &win->rows[i];
+
+			if (p->block != block || p->bus != bus || p->cau != cau || p->page != page)
+				continue;
+			p->block = U32_MAX; /* a retry must go back to media */
+			if (!replay && p->ret == -EBADMSG &&
+			    (p->status == 0x43 || p->status == 0x45 || p->status == 0xc1))
+				goto single; /* preserve the strict reader's refusal policy */
+			memcpy(data, p->data, APPLE_PPN_PAGE_SIZE);
+			memcpy(oob, p->oob, APPLE_PPN_OOB_SIZE);
+			*status = p->status;
+			return p->ret;
+		}
+	}
+single:
+	return sftl->ppn->ops->read_page(sftl->ppn->priv, bus, cau, block, page,
+					 context, data, oob, status);
+}
+
 static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 			  unsigned int cau, unsigned int block,
 			  unsigned int page, bool context, u8 *data, u8 *oob)
@@ -483,8 +536,7 @@ static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 	if (sftl->load_deadline && time_after_eq(jiffies, sftl->load_deadline))
 		return -ETIMEDOUT;
 	status = 0;
-	ret = sftl->ppn->ops->read_page(sftl->ppn->priv, bus, cau, block,
-					 page, context, data, oob, &status);
+	ret = sftl_scan_read(sftl, bus, cau, block, page, context, false, data, oob, &status);
 	if (ret)
 		return SFTL_BAD(sftl, ret, "read lane %u (bus %u cau %u) block %u page %u %s: provider error, status %02x",
 				cau * 2 + bus, bus, cau, block, page, context ? "SLC" : "MLC", status);
@@ -531,6 +583,120 @@ static int sftl_translate(struct apple_sftl *sftl, u32 address,
 	*bus = lane & 1;
 	*cau = lane >> 1;
 	return 0;
+}
+
+static bool sftl_can_prefetch(struct apple_sftl *sftl)
+{
+	return sftl->geo == &sftl_16gb_n42 && sftl->ppn->ops->read_scan_pages &&
+	       apple_sftl_provider_can_batch(sftl->ppn);
+}
+
+/* Caller owns a read-only recovery pass. A missing buffer or transport
+ * failure leaves the original checked single-page path in control.
+ */
+static void sftl_prefetch(struct apple_sftl *sftl, unsigned int w, const u32 *addresses,
+			  unsigned int n)
+{
+	struct sftl_scan_window *win = sftl->window[w];
+	unsigned int bus, i, count = 0;
+
+	if (!n || !sftl_can_prefetch(sftl))
+		return;
+	if (!win) {
+		win = kvzalloc(sizeof(*win), GFP_NOIO);
+		if (!win)
+			return;
+		sftl->window[w] = win;
+	}
+	win->count = 0;
+	for (bus = 0; bus < 2; bus++) {
+		unsigned int rows = 0;
+
+		for (i = 0; i < n && rows < SFTL_SCAN_DEPTH; i++) {
+			unsigned int b, cau, block, page, chunk;
+			struct apple_ppn_read *p = &win->rows[count];
+
+			if (sftl_translate(sftl, addresses[i], &b, &cau, &block, &page, &chunk) ||
+			    b != bus)
+				continue;
+			if (!p->data) {
+				p->data = kzalloc(APPLE_PPN_PAGE_SIZE, GFP_NOIO);
+				if (!p->data)
+					return;
+			}
+			p->bus = b;
+			p->cau = cau;
+			p->block = block;
+			p->page = page;
+			p->oob = win->meta[count++];
+			rows++;
+		}
+	}
+	if (count && !sftl->ppn->ops->read_scan_pages(sftl->ppn->priv, win->rows, count))
+		win->count = count;
+}
+
+static void sftl_prefetch_linear(struct apple_sftl *sftl, u32 start, unsigned int pages)
+{
+	u32 addresses[2 * SFTL_SCAN_DEPTH];
+	unsigned int i;
+
+	if (!sftl_can_prefetch(sftl))
+		return;
+	pages = min_t(unsigned int, pages, ARRAY_SIZE(addresses));
+	for (i = 0; i < pages; i++)
+		addresses[i] = start + i * 4;
+	sftl_prefetch(sftl, 1, addresses, pages);
+}
+
+/* Queue heads or tails in block order. Preserve the two independent
+ * 32-row bus limits when sparse lane tables put most heads on one bus.
+ */
+static u32 sftl_prefetch_blocks(struct apple_sftl *sftl, u32 block, const u8 *heads)
+{
+	u32 addresses[2 * SFTL_SCAN_DEPTH], n = 0;
+	unsigned int used[2] = {};
+
+	for (; block < sftl->geo->subblocks && n < ARRAY_SIZE(addresses); block++) {
+		u16 lanes = sftl->lanes[block];
+		u32 addr = block * sftl_stride(sftl);
+		unsigned int bus;
+
+		if (!lanes)
+			continue;
+		if (heads) {
+			u8 kind = heads[block * SFTL_META];
+
+			if (kind != 1 && kind != 2 && !test_bit(block, sftl->head_unread))
+				continue;
+			addr += (hweight16(lanes) * sftl->geo->pages - 1) * 4;
+			bus = (fls(lanes) - 1) & 1;
+		} else {
+			bus = __ffs(lanes) & 1;
+		}
+		if (used[bus] == SFTL_SCAN_DEPTH)
+			break;
+		used[bus]++;
+		addresses[n++] = addr;
+	}
+	sftl_prefetch(sftl, 0, addresses, n);
+	return block;
+}
+
+static void sftl_free_windows(struct apple_sftl *sftl)
+{
+	unsigned int w, i;
+
+	for (w = 0; w < ARRAY_SIZE(sftl->window); w++) {
+		struct sftl_scan_window *win = sftl->window[w];
+
+		if (!win)
+			continue;
+		for (i = 0; i < ARRAY_SIZE(win->rows); i++)
+			kfree(win->rows[i].data);
+		kvfree(win);
+		sftl->window[w] = NULL;
+	}
 }
 
 static int sftl_read_address(struct apple_sftl *sftl, u32 address,
@@ -1420,6 +1586,15 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 		    order < previous_order || (record->address & 3) != (index & 3))
 			return SFTL_BAD(sftl, -EBADMSG, "generation record %u at %#x: stamp %#llx, first sequence %llu, order %u after %u", index, record->address, record->stamp, first_sequence, order, previous_order);
 		previous_order = order;
+		if (!(index % (4 * 2 * SFTL_SCAN_DEPTH)) && !(record->address & 3) &&
+		    sftl_can_prefetch(sftl)) {
+			u32 k = 1;
+
+			while (k < 2 * SFTL_SCAN_DEPTH && k * 4 < end - i &&
+			       records->items[i + 4 * k].address == record->address + 4 * k)
+				k++;
+			sftl_prefetch_linear(sftl, record->address, k);
+		}
 		ret = sftl_read_record(sftl, record->address, &page, &chunk);
 		if (ret)
 			return ret;
@@ -1622,6 +1797,8 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			u16 lane = BIT(position % lanes);
 			bool empty = false;
 
+			if (!(position % (2 * SFTL_SCAN_DEPTH)))
+				sftl_prefetch_linear(sftl, block * stride + position * 4, pages - position);
 			ret = sftl_read_address(sftl, block * stride + position * 4, &chunk);
 			if (ret)
 				goto out;
@@ -1790,11 +1967,12 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	 */
 	if (sftl->pool && sftl->native_context && !sftl->context_degraded &&
 	    !oldest && end == records.count) {
-		DECLARE_BITMAP(refs, SFTL_MAX_SUBBLOCKS) = {};
+		unsigned long *refs = gapped; /* gap checks are complete */
 		struct sftl_reclaim_pool *pool = sftl->pool;
 		bool exclusive = sftl_one_site(sftl, &records, first, end, named);
 		u32 stop = first;
 
+		bitmap_zero(refs, SFTL_MAX_SUBBLOCKS);
 		while (stop) {
 			u32 base = stop - 1;
 
@@ -2071,6 +2249,8 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	 * The iOS scan also accepts refresh status; reread those tails with
 	 * the original strict footer policy before consuming their contents.
 	 */
+	sftl_prefetch_linear(sftl, block * sftl_stride(sftl) + (pages - chunks / 4) * 4,
+			     chunks / 4 - tail_checked);
 	for (index = chunks / 4; index-- > 0;) {
 		if (!tail_checked || index != chunks / 4 - 1) {
 			ret = sftl_read_address(sftl, block * sftl_stride(sftl) +
@@ -2351,8 +2531,7 @@ static int sftl_ios_read(struct apple_sftl *sftl, u32 address, enum sftl_ios_pag
 		if (sftl->load_deadline && time_after_eq(jiffies, sftl->load_deadline))
 			return -ETIMEDOUT;
 		status = 0;
-		ret = sftl->ppn->ops->read_page(sftl->ppn->priv, bus, cau, block, page, false,
-						sftl->page, sftl->oob, &status);
+		ret = sftl_scan_read(sftl, bus, cau, block, page, false, true, sftl->page, sftl->oob, &status);
 		if (status == 0x49) {
 			*state = SFTL_IOS_BLANK;
 			return 0;
@@ -2418,6 +2597,8 @@ static int sftl_ios_open(struct apple_sftl *sftl, struct sftl_ios_scan *ios, con
 		bool split;
 
 		if (!(index % 4)) {
+			if (!(index % (4 * 2 * SFTL_SCAN_DEPTH)))
+				sftl_prefetch_linear(sftl, block * stride + index, (slots - index) / 4);
 			ret = sftl_ios_read(sftl, block * stride + index, &state, &chunk, NULL);
 			if (ret)
 				return ret;
@@ -2734,7 +2915,7 @@ static int sftl_journal_ios(struct apple_sftl *sftl, const u8 *heads)
 {
 	struct sftl_ios_scan ios = {};
 	u64 floor = sftl->checkpoint_sequence;
-	u32 block, dumps = 0;
+	u32 block, dumps = 0, next = 1;
 	int ret;
 
 	ios.threshold = sftl->context.count ?
@@ -2743,6 +2924,8 @@ static int sftl_journal_ios(struct apple_sftl *sftl, const u8 *heads)
 	if (!ios.blocks)
 		return -ENOMEM;
 	for (block = 1; block < sftl->geo->subblocks; block++) {
+		if (block >= next && sftl_can_prefetch(sftl))
+			next = sftl_prefetch_blocks(sftl, block, heads);
 		ret = sftl_ios_scan_block(sftl, &ios, heads + block * SFTL_META, block,
 					  &floor, &dumps);
 		if (ret)
@@ -3012,14 +3195,15 @@ static void sftl_mark_mapped(struct apple_sftl *sftl, unsigned long *blocks)
 
 static void sftl_scan_reuse(struct apple_sftl *sftl);
 
-static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsigned long deadline)
+static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsigned long deadline,
+		     const struct apple_sftl *prior, bool defer_reclaim)
 {
 	struct apple_sftl *sftl;
 	const struct sftl_geometry *geo = NULL;
 	struct sftl_records journal = {};
 	ktime_t start = ktime_get(), vfl, heads_done, context, replay, end;
 	u8 *heads;
-	u32 block;
+	u32 block, next = 1;
 	unsigned int chunk;
 	int ret;
 
@@ -3049,6 +3233,7 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 	sftl->spare = U32_MAX;
 	sftl->rcache_addr = U32_MAX;
 	mutex_init(&sftl->lock);
+	init_waitqueue_head(&sftl->gc_wait);
 	sftl->page = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	heads = kcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
 	if (!sftl->page || !heads) {
@@ -3061,6 +3246,11 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		sftl_trace(sftl, "step 1 VFL failed (%d)", ret);
 		goto failed;
 	}
+	/* For the pre-erase prune comparison the last complete load supplies
+	 * sequence bounds. Re-read all possible roots, changed blocks and
+	 * anything that could participate in replay. This temporary map is
+	 * never adopted. After erase, recovery discovers all owners afresh.
+	 */
 	vfl = ktime_get();
 	if (geo->unmeasured) {
 		u32 listed = 0, partial = 0;
@@ -3075,6 +3265,14 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 	}
 	for (block = 1; block < geo->subblocks; block++) {
 		if (!sftl->lanes[block])
+			continue;
+		if (!prior && block >= next && sftl_can_prefetch(sftl))
+			next = sftl_prefetch_blocks(sftl, block, NULL);
+		if (prior && !test_bit(block, prior->reserved) &&
+		    !test_bit(block, prior->head_unread) &&
+		    !test_bit(block, prior->pool->media_changed) &&
+		    prior->pool->media_high[block] + 1 <
+				(prior->context.items[0].stamp & SFTL_SEQUENCE))
 			continue;
 		ret = sftl_read_open(sftl, block * sftl_stride(sftl), &chunk);
 		if (ret && ret != -EBADMSG) {
@@ -3177,13 +3375,16 @@ static int sftl_load(struct apple_ppn *provider, struct apple_sftl **out, unsign
 		sftl->nr_write_fence_more = 0;
 	}
 	replay = ktime_get();
-	if (!deadline && sftl->pool) {
+	if (defer_reclaim && sftl->pool) {
+		sftl->reuse_scan_pending = true;
+	} else if (!deadline && sftl->pool) {
 		mutex_lock(&sftl->lock);
 		sftl_scan_reuse(sftl);
 		mutex_unlock(&sftl->lock);
 	}
 	kvfree(journal.items);
 	kfree(heads);
+	sftl_free_windows(sftl);
 	end = ktime_get();
 	pr_info("apple-sftl: load ms vfl=%lld heads=%lld context=%lld replay=%lld reclaim=%lld total=%lld\n",
 		ktime_ms_delta(vfl, start), ktime_ms_delta(heads_done, vfl),
@@ -3200,9 +3401,14 @@ failed:
 
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 {
-	return sftl_load(provider, out, 0);
+	return sftl_load(provider, out, 0, NULL, false);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_load);
+
+int apple_sftl_load_disk(struct apple_ppn *provider, struct apple_sftl **out)
+{
+	return sftl_load(provider, out, 0, NULL, true);
+}
 
 void apple_sftl_free(struct apple_sftl *sftl)
 {
@@ -3210,8 +3416,12 @@ void apple_sftl_free(struct apple_sftl *sftl)
 
 	if (!sftl)
 		return;
+	if (sftl->gc_task)
+		kthread_stop(sftl->gc_task);
+	sftl_free_windows(sftl);
 	sftl_clear_runs(sftl);
 	kvfree(sftl->footer);
+	kfree(sftl->next_stripe);
 	kvfree(sftl->stage);
 	kvfree(sftl->rcache);
 	for (i = 0; i < ARRAY_SIZE(sftl->read_data); i++)
@@ -3279,6 +3489,7 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 	if (!sftl || !data || logical_page >= sftl->geo->lpages)
 		return -EINVAL;
 	mutex_lock(&sftl->lock);
+	sftl->last_io = jiffies;
 	if (sftl->failed) {
 		ret = -EIO;
 		goto out;
@@ -3316,8 +3527,8 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_sftl_read);
 
-/* Adjacent logical destinations in a single mapped row. The physical key sorts by bus, then by packed
- * row (CAU, block, page). N42 has one CE per bus and no host plane field.
+/* Adjacent logical destinations in a single mapped row. The physical key sorts by bus, then by
+ * block and page, alternating CAUs for the same page index. N42 has one CE per bus and no host plane field.
  */
 struct sftl_read_ref {
 	u16 bus, cau, block, page;
@@ -3331,11 +3542,11 @@ static int sftl_cmp_read_ref(const void *a, const void *b)
 
 	if (x->bus != y->bus)
 		return (int)x->bus - y->bus;
-	if (x->cau != y->cau)
-		return (int)x->cau - y->cau;
 	if (x->block != y->block)
 		return (int)x->block - y->block;
-	return (int)x->page - y->page;
+	if (x->page != y->page)
+		return (int)x->page - y->page;
+	return (int)x->cau - y->cau;
 }
 
 struct sftl_read_slot {
@@ -3351,7 +3562,8 @@ struct sftl_read_range {
  * its data and OOB, including chunks far apart in the original request.
  */
 static int sftl_collect_rows(struct sftl_read_range *range, const struct sftl_read_ref *refs,
-			     struct apple_ppn_read *pages, struct sftl_read_slot *slots, u8 **buffers)
+			     struct apple_ppn_read *pages, struct sftl_read_slot *slots, u8 **buffers,
+			     apple_sftl_read_target target, void *priv)
 {
 	unsigned int n = 0;
 
@@ -3369,7 +3581,21 @@ static int sftl_collect_rows(struct sftl_read_range *range, const struct sftl_re
 		p->block = r->block;
 		p->page = r->page;
 		p->oob = slot->oob;
-		if (!buffers[n]) {
+		memset(p->target, 0, sizeof(p->target));
+		if (target) {
+			unsigned int seen = 0, k, c;
+
+			for (k = slot->first; k < slot->end; k++)
+				for (c = 0; c < refs[k].chunks; c++) {
+					unsigned int piece = refs[k].chunk + c;
+
+					p->target[piece] = seen & BIT(piece) ? NULL :
+							   target(priv, refs[k].index + c);
+					seen |= BIT(piece);
+				}
+		}
+		if ((!p->target[0] || !p->target[1] || !p->target[2] || !p->target[3]) &&
+		    !buffers[n]) {
 			buffers[n] = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_NOIO);
 			if (!buffers[n])
 				return -ENOMEM;
@@ -3409,16 +3635,42 @@ static int sftl_scatter_rows(struct apple_sftl *sftl, const struct sftl_read_ref
 					return SFTL_BAD(sftl, -EBADMSG,
 							"read: logical page %u has meta %16ph",
 							logical[index], meta);
-				copy(priv, index, p->data + chunk * SFTL_CHUNK);
+				if (!p->target[chunk])
+					copy(priv, index, p->data + chunk * SFTL_CHUNK);
 			}
 		}
 	}
 	return 0;
 }
 
-int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
-			  apple_sftl_copy_chunk copy, void *priv)
+struct sftl_completed_read {
+	struct apple_sftl *sftl;
+	struct sftl_read_ref *refs;
+	struct apple_ppn_read *pages;
+	struct sftl_read_slot *slots;
+	const u32 *logical;
+	apple_sftl_copy_chunk copy;
+	void *priv;
+	unsigned int n;
+	int ret;
+};
+
+static void sftl_scatter_completed(void *priv)
 {
+	struct sftl_completed_read *done = priv;
+
+	if (!done->n)
+		return;
+	done->ret = sftl_scatter_rows(done->sftl, done->refs, done->pages, done->slots,
+				      done->n, done->logical, done->copy, done->priv);
+	done->n = 0;
+}
+
+int apple_sftl_read_targets(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
+			    apple_sftl_copy_chunk copy, apple_sftl_read_target target, void *priv)
+{
+	struct sftl_completed_read done = { .sftl = sftl, .logical = logical, .copy = copy, .priv = priv };
+	unsigned int banks, bank = 0;
 	struct sftl_read_range bus[2] = {};
 	struct apple_ppn_read *pages = NULL;
 	struct sftl_read_slot *slots = NULL;
@@ -3435,6 +3687,7 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 	if (!refs)
 		return -ENOMEM;
 	mutex_lock(&sftl->lock);
+	sftl->last_io = jiffies;
 	if (sftl->failed) {
 		ret = -EIO;
 		goto out;
@@ -3484,33 +3737,54 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 	bus[1].next = bus[0].end;
 	bus[1].end = used;
 	cap = min(used, 2U * APPLE_PPN_READ_MAX_PER_BUS);
-	pages = kvcalloc(cap, sizeof(*pages), GFP_NOIO);
-	slots = kvmalloc_array(cap, sizeof(*slots), GFP_NOIO);
+	banks = sftl->ppn->ops->read_pages_overlap &&
+		max(bus[0].end, bus[1].end - bus[1].next) > APPLE_PPN_READ_MAX_PER_BUS ? 2 : 1;
+	if (!sftl->ppn->ops->read_pages_overlap)
+		target = NULL;
+	done.refs = refs;
+	pages = kvcalloc(cap * banks, sizeof(*pages), GFP_NOIO);
+	slots = kvmalloc_array(cap * banks, sizeof(*slots), GFP_NOIO);
 	if (!pages || !slots) {
 		ret = -ENOMEM;
 		goto out;
 	}
 	while (bus[0].next < bus[0].end || bus[1].next < bus[1].end) {
+		unsigned int off = bank * cap;
 		int n0, n1;
 
-		n0 = sftl_collect_rows(&bus[0], refs, pages, slots, sftl->read_data);
+		n0 = sftl_collect_rows(&bus[0], refs, pages + off, slots + off,
+				       sftl->read_data + off, target, priv);
 		if (n0 < 0) {
 			ret = n0;
 			break;
 		}
-		n1 = sftl_collect_rows(&bus[1], refs, pages + n0, slots + n0,
-				       sftl->read_data + n0);
+		n1 = sftl_collect_rows(&bus[1], refs, pages + off + n0, slots + off + n0,
+				       sftl->read_data + off + n0, target, priv);
 		if (n1 < 0) {
 			ret = n1;
 			break;
 		}
-		ret = apple_sftl_provider_read_pages(sftl->ppn, pages, n0 + n1);
-		if (ret)
+		if (sftl->ppn->ops->read_pages_overlap)
+			ret = sftl->ppn->ops->read_pages_overlap(sftl->ppn->priv, pages + off, n0 + n1,
+								 done.n ? sftl_scatter_completed : NULL, &done);
+		else
+			ret = apple_sftl_provider_read_pages(sftl->ppn, pages + off, n0 + n1);
+		sftl_scatter_completed(&done); /* early provider failure can skip the callback */
+		if (ret || done.ret)
 			break;
-		ret = sftl_scatter_rows(sftl, refs, pages, slots, n0 + n1, logical, copy, priv);
-		if (ret)
-			break;
+		done.pages = pages + off;
+		done.slots = slots + off;
+		done.n = n0 + n1;
+		if (banks == 1) {
+			sftl_scatter_completed(&done);
+			if (done.ret)
+				break;
+		} else {
+			bank ^= 1;
+		}
 	}
+	sftl_scatter_completed(&done);
+	ret = done.ret ?: ret;
 out:
 	mutex_unlock(&sftl->lock);
 	kvfree(slots);
@@ -3518,14 +3792,19 @@ out:
 	kvfree(refs);
 	return ret;
 }
+int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
+			  apple_sftl_copy_chunk copy, void *priv)
+{
+	return apple_sftl_read_targets(sftl, logical, count, copy, NULL, priv);
+}
 EXPORT_SYMBOL_GPL(apple_sftl_read_multi);
 
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
 static int sftl_hold_context(struct apple_sftl *sftl, bool certify);
 
-static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked);
+static int sftl_prune_fallbacks(struct apple_sftl *sftl);
 
-static int sftl_writer_prepare(struct apple_sftl *sftl, bool save_locked)
+static int sftl_writer_prepare(struct apple_sftl *sftl)
 {
 	u32 block;
 
@@ -3534,12 +3813,8 @@ static int sftl_writer_prepare(struct apple_sftl *sftl, bool save_locked)
 		return -EROFS;
 	if (!sftl->writer_prepared && sftl->journal_sequence != sftl->sequence)
 		return -EOPNOTSUPP;
-	if (sftl->pool && sftl->pool->nr_fallback_sites) {
-		int ret = sftl_prune_fallbacks(sftl, save_locked);
-
-		if (ret)
-			return ret;
-	}
+	if (sftl->reuse_scan_pending)
+		sftl_scan_reuse(sftl);
 	if (sftl->pool && sftl_hold_context(sftl, true))
 		return -ENOSPC;
 	if (sftl->writer_prepared)
@@ -3798,15 +4073,22 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, u16 lanes,
 		__clear_bit(block, sftl->pool->gc_unsupported);
 		__set_bit(block, sftl->pool->media_changed);
 	}
-	for (lane = 0; lane < sftl->geo->lanes; lane++) {
-		if (!(lanes & BIT(lane)))
-			continue;
-		if (time_after_eq(jiffies, deadline))
-			return -ETIMEDOUT;
+	if (sftl->ppn->ops->erase_lanes) {
 		sftl->rcache_addr = U32_MAX;
-		ret = sftl->ppn->ops->erase_block(sftl->ppn->priv, lane & 1, lane >> 1, block);
+		ret = sftl->ppn->ops->erase_lanes(sftl->ppn->priv, block, lanes, deadline);
 		if (ret)
 			return ret;
+	} else {
+		for (lane = 0; lane < sftl->geo->lanes; lane++) {
+			if (!(lanes & BIT(lane)))
+				continue;
+			if (time_after_eq(jiffies, deadline))
+				return -ETIMEDOUT;
+			sftl->rcache_addr = U32_MAX;
+			ret = sftl->ppn->ops->erase_block(sftl->ppn->priv, lane & 1, lane >> 1, block);
+			if (ret)
+				return ret;
+		}
 	}
 	/* A provider that judges erases by status alone (verify=0) makes the
 	 * read-back iOS's PPNVFL does not do either: the status decides. The
@@ -4129,6 +4411,7 @@ static void sftl_scan_reuse(struct apple_sftl *sftl)
 	struct sftl_reclaim_pool *pool = sftl->pool;
 	u32 block, candidates = 0;
 
+	sftl->reuse_scan_pending = false;
 	for (block = 1; block < sftl_data_limit(sftl); block++) {
 		if (!sftl_reuse_available(sftl, block) || pool->valid[block])
 			continue;
@@ -4979,12 +5262,40 @@ static int sftl_close_block(struct apple_sftl *sftl)
 	put_unaligned_le16(0xffff, meta + 14);
 	for (chunk = 0; chunk < 4; chunk++)
 		memcpy(sftl->stage_oob + chunk * SFTL_META, meta, SFTL_META);
+	/* The last physical page publishes the BTOC at boot. Finish the
+	 * prefix before allowing that page onto either bus.
+	 */
 	for (index = 0; index < footer_chunks / 4; index++) {
 		u32 address = sftl->append_block * sftl_stride(sftl) +
 			      sftl->append_position + index * 4;
 		const u8 *data = sftl->footer + index * APPLE_PPN_PAGE_SIZE;
 
-		ret = sftl_program_address(sftl, address, data, sftl->stage_oob);
+		if (sftl->geo == &sftl_16gb_n42 && sftl->ppn->ops->program_pages) {
+			struct apple_ppn_program footer[4];
+			unsigned int k, n = max_t(int, 1, footer_chunks / 4 - index - 1);
+
+			if (n > ARRAY_SIZE(footer))
+				return -EINVAL;
+			for (k = 0; k < n; k++) {
+				ret = sftl_program_target(sftl, address + 4 * k, &footer[k]);
+				if (ret)
+					return ret;
+				footer[k].data = data + k * APPLE_PPN_PAGE_SIZE;
+				footer[k].oob = sftl->stage_oob;
+			}
+			ret = sftl->ppn->ops->program_pages(sftl->ppn->priv, footer, n);
+			if (ret) {
+				for (k = 0; k < n && !footer[k].ret; k++)
+					;
+				if (k < n) {
+					address += 4 * k;
+					data = footer[k].data;
+				}
+			}
+			index += n - 1;
+		} else {
+			ret = sftl_program_address(sftl, address, data, sftl->stage_oob);
+		}
 		/* A summary consumes no sequence. A given-up block moves its data. */
 		if (ret)
 			return sftl_give_up(sftl, address, data, sftl->stage_oob, ret) == SFTL_RETRY ?
@@ -5102,6 +5413,36 @@ static int sftl_publish_page(struct apple_sftl *sftl, u32 address, const u8 *oob
 	return ret;
 }
 
+static int sftl_check_move(struct apple_sftl *sftl, u32 address, const u8 *page,
+			   const u8 *oob, u32 victim)
+{
+	unsigned int i, chunk;
+	int ret = 0;
+
+	if (!sftl_status_only(sftl)) {
+		ret = sftl_read_address(sftl, address, &chunk);
+		if (ret || memcmp(page, sftl->page, APPLE_PPN_PAGE_SIZE) ||
+		    memcmp(oob, sftl->oob, APPLE_PPN_OOB_SIZE))
+			goto failed;
+	}
+	/* The same lock spans source lookup, program, readback and map
+	 * publication. A foreground overwrite can only precede or follow
+	 * this group, never slip between the recheck and publication.
+	 */
+	for (i = 0; i < 4; i++) {
+		u32 key = get_unaligned_le32(oob + i * SFTL_META + 8);
+		struct sftl_run *r = sftl_find(sftl, key);
+
+		if (!r || r->provider == SFTL_UNMAPPED ||
+		    (r->provider + key - r->start) / sftl_stride(sftl) != victim)
+			goto failed;
+	}
+	return 0;
+failed:
+	sftl->failed = true;
+	return ret ?: -EBADMSG;
+}
+
 /*
  * Program one page at the append point and publish it. SFTL_RETRY means the
  * block was given up and the page must be offered again after evacuation.
@@ -5133,33 +5474,27 @@ static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob,
 		return -EOVERFLOW;
 	sftl_stamp_page_at(sftl, oob, relocated, victim != 0, sftl->sequence);
 	address = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
-	ret = sftl_program_address(sftl, address, page, oob);
+	if (!relocated && sftl->geo == &sftl_16gb_n42 && sftl->ppn->ops->program_pages &&
+	    READ_ONCE(program_batch) > 1) {
+		struct apple_ppn_program row;
+
+		ret = sftl_program_target(sftl, address, &row);
+		if (!ret) {
+			row.data = page;
+			row.oob = oob;
+			ret = sftl->ppn->ops->program_pages(sftl->ppn->priv, &row, 1);
+		}
+	} else {
+		ret = sftl_program_address(sftl, address, page, oob);
+	}
 	if (ret)
 		return sftl_give_up(sftl, address, page, oob, ret);
 	if (victim) {
-		unsigned int i, chunk;
-
-		ret = sftl_read_address(sftl, address, &chunk);
-		if (ret || memcmp(page, sftl->page, APPLE_PPN_PAGE_SIZE) ||
-		    memcmp(oob, sftl->oob, APPLE_PPN_OOB_SIZE))
-			goto failed;
-		/* The same lock spans source lookup, program, readback and map
-		 * publication. A foreground overwrite can only precede or follow
-		 * this group, never slip between the recheck and publication.
-		 */
-		for (i = 0; i < 4; i++) {
-			u32 key = get_unaligned_le32(oob + i * SFTL_META + 8);
-			struct sftl_run *r = sftl_find(sftl, key);
-
-			if (!r || r->provider == SFTL_UNMAPPED ||
-			    (r->provider + key - r->start) / sftl_stride(sftl) != victim)
-				goto failed;
-		}
+		ret = sftl_check_move(sftl, address, page, oob, victim);
+		if (ret)
+			return ret;
 	}
 	return sftl_publish_page(sftl, address, oob);
-failed:
-	sftl->failed = true;
-	return ret ?: -EBADMSG;
 }
 
 /* Gather live LBAs of a single GC victim or all given-up blocks, in logical order. */
@@ -5362,6 +5697,11 @@ static u32 sftl_gc_pick(struct apple_sftl *sftl, u32 room)
 	return best;
 }
 
+static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want);
+static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u8 *data,
+			      unsigned int count, unsigned int m, unsigned int *written,
+			      u32 victim);
+
 static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long deadline)
 {
 	struct sftl_reclaim_pool *pool = sftl->pool;
@@ -5370,7 +5710,7 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 	};
 	unsigned long started = jiffies;
 	u32 before = pool->valid[block], moved = 0, count, *keys = NULL;
-	u8 *footer, flags = sftl->block_flags[block];
+	u8 *batch = NULL, *footer, flags = sftl->block_flags[block];
 	int ret = 0;
 
 	gc_victims++;
@@ -5398,15 +5738,41 @@ static int sftl_gc_move_victim(struct apple_sftl *sftl, u32 block, unsigned long
 	 */
 	__set_bit(block, pool->gc_pending);
 	while (moved < count) {
+		unsigned int m = sftl_stripe_room(sftl, min(DIV_ROUND_UP(count - moved, 4U),
+							  READ_ONCE(program_batch)));
+		unsigned int k, written = 0;
+
 		if (time_after_eq(jiffies, deadline)) {
 			ret = -ETIMEDOUT;
 			break;
+		}
+		if (m && !batch)
+			batch = kvmalloc_array(min_t(u32, SFTL_STRIPE_MAX, DIV_ROUND_UP(count, 4U)),
+					       APPLE_PPN_PAGE_SIZE, GFP_NOIO);
+		if (m && batch) {
+			for (k = 0; k < m; k++) {
+				ret = sftl_load_move(sftl, keys, count, moved + 4 * k, block);
+				if (ret)
+					break;
+				memcpy(batch + k * APPLE_PPN_PAGE_SIZE, sftl->move, APPLE_PPN_PAGE_SIZE);
+				memcpy(sftl->stripe_oob[k], sftl->move_oob, APPLE_PPN_OOB_SIZE);
+			}
+			if (ret)
+				break;
+			ret = sftl_append_stripe(sftl, 0, batch, count - moved, m, &written, block);
+			if (ret)
+				goto landing_error;
+			if (written) {
+				moved += written;
+				continue;
+			}
 		}
 		ret = sftl_load_move(sftl, keys, count, moved, block);
 		if (ret)
 			break;
 		ret = sftl_append_once(sftl, sftl->move, sftl->move_oob, true, block);
 		if (ret) {
+landing_error:
 			if (ret == -EBADMSG || ret == -ERANGE || ret == -EOPNOTSUPP)
 				gc_refuse_landing(block, ret);
 			goto unpin;
@@ -5431,6 +5797,7 @@ check_donor:
 unpin:
 	__clear_bit(block, pool->gc_pending);
 out:
+	kvfree(batch);
 	kvfree(keys);
 	gc_pages_moved += moved;
 	if (!(gc_victims % 64))
@@ -5532,6 +5899,117 @@ static bool sftl_gc_has_space(struct apple_sftl *sftl, u32 need, unsigned long d
 	}
 }
 
+static void sftl_gc_wake(struct apple_sftl *sftl)
+{
+	atomic_set(&sftl->gc_wake, 1);
+	wake_up(&sftl->gc_wait);
+}
+
+static bool sftl_gc_allowed(struct apple_sftl *sftl)
+{
+	return sftl->pool->maps_complete && !sftl->tolerated &&
+	       READ_ONCE(gc_saves) < SFTL_GC_SAVES &&
+	       READ_ONCE(n42_saves) < SFTL_N42_SAVES - 1;
+}
+
+/* Only the seven-block floor is certified in a host claim. Work toward
+ * the four-block margin one candidate per lock hold, then reserve a save
+ * site and use the open Linux landing for relocation under pressure.
+ */
+static void sftl_gc_prepare_landing(struct apple_sftl *sftl)
+{
+	struct sftl_reclaim_pool *pool = sftl->pool;
+	unsigned long deadline = jiffies + SFTL_CLAIM_TIMEOUT;
+	struct sftl_gc_space space;
+	u32 block = sftl->append_block, nominal = sftl_stride(sftl), site;
+
+	if (!sftl->writer_prepared || block == U32_MAX || !sftl_gc_allowed(sftl) ||
+	    test_bit(block, pool->gc_landings) || !test_bit(block, sftl->linux_erased))
+		return;
+	space = sftl_gc_space(sftl);
+	if (space.certified >= 11 * nominal)
+		return;
+	if (space.proposed >= 11 * nominal && space.next) {
+		sftl_certify_reuse(sftl, space.next, deadline);
+		sftl_gc_wake(sftl);
+		return;
+	}
+	if (!pool->gc_site) {
+		site = space.context;
+		if (!site)
+			return;
+		if (space.proposed >= 7 * nominal + sftl_slots(sftl, pool->lanes[site]) &&
+		    space.certified < 7 * nominal + sftl_slots(sftl, pool->lanes[site]) && space.next) {
+			sftl_certify_reuse(sftl, space.next, deadline);
+			sftl_gc_wake(sftl);
+			return;
+		}
+		if (!sftl_certify_reuse(sftl, site, deadline)) {
+			sftl_gc_wake(sftl);
+			return;
+		}
+		pool->gc_site = site;
+		if (sftl_gc_space(sftl).certified < 7 * nominal) {
+			pool->gc_site = 0;
+			return;
+		}
+	}
+	pool->gc_landing = block;
+	__set_bit(block, pool->gc_landings);
+	sftl_gc_wake(sftl);
+}
+
+static int sftl_gc_thread(void *arg)
+{
+	struct apple_sftl *sftl = arg;
+	unsigned int noio = memalloc_noio_save();
+
+	while (!kthread_should_stop()) {
+		struct sftl_reclaim_pool *pool;
+		bool wake;
+		int ret = 0;
+
+		wait_event_interruptible_timeout(sftl->gc_wait,
+			kthread_should_stop() || atomic_read(&sftl->gc_wake), 2 * HZ);
+		if (kthread_should_stop())
+			break;
+		mutex_lock(sftl->disk_io_lock);
+		mutex_lock(&sftl->lock);
+		wake = atomic_xchg(&sftl->gc_wake, 0);
+		pool = sftl->pool;
+		if (sftl->failed || sftl->evacuate ||
+		    (sftl->write_fenced && !sftl->nr_write_fence_more &&
+		     sftl->write_fence_start >= sftl->write_fence_end) ||
+		    (!wake && time_before(jiffies, sftl->last_io + 2 * HZ)))
+			goto unlock;
+		if (sftl->reuse_scan_pending) {
+			sftl_scan_reuse(sftl);
+			sftl_gc_wake(sftl);
+		} else if (pool->nr_fallback_sites && sftl->append_block == U32_MAX &&
+		    !pool->gc_count) {
+			ret = sftl_prune_fallbacks(sftl);
+		} else if (pool->gc_count >= SFTL_GC_BATCH) {
+			ret = sftl_gc_save(sftl);
+		} else if (pool->gc_landing && pool->gc_landing == sftl->append_block) {
+			u32 before = pool->gc_count;
+
+			ret = sftl_gc_service(sftl, jiffies + SFTL_GC_TIMEOUT);
+			if (!ret && pool->gc_count != before)
+				sftl_gc_wake(sftl);
+		} else {
+			sftl_gc_prepare_landing(sftl);
+		}
+		if (ret)
+			pr_warn_ratelimited("apple-sftl: background maintenance failed (%d)\n", ret);
+unlock:
+		mutex_unlock(&sftl->lock);
+		mutex_unlock(sftl->disk_io_lock);
+		cond_resched();
+	}
+	memalloc_noio_restore(noio);
+	return 0;
+}
+
 static int sftl_gc_claim(struct apple_sftl *sftl, unsigned long deadline)
 {
 	struct sftl_reclaim_pool *pool = sftl->pool;
@@ -5544,10 +6022,27 @@ static int sftl_gc_claim(struct apple_sftl *sftl, unsigned long deadline)
 again:
 	if (time_after_eq(jiffies, deadline))
 		return -ETIMEDOUT;
-	pressure = pool->maps_complete && !sftl->tolerated &&
-		   READ_ONCE(gc_saves) < SFTL_GC_SAVES &&
-		   READ_ONCE(n42_saves) < SFTL_N42_SAVES - 1 &&
-		   !sftl_gc_has_space(sftl, 4 + 17 * nominal, deadline);
+	if (sftl->gc_task) {
+		ret = sftl_reuse_pick(sftl, 0, &landing);
+		if (!ret) {
+			slots = sftl_slots(sftl, sftl->lanes[landing]);
+			if (!sftl_certify_reuse(sftl, landing, deadline))
+				goto again;
+			if (sftl_gc_has_space(sftl, slots + floor, deadline)) {
+				ret = sftl_reuse_blank_dirty(sftl, &landing, deadline, SFTL_CLAIM_LANDING);
+				if (!ret) {
+					sftl_open_block(sftl, landing);
+					if (sftl_gc_space(sftl).certified < 11 * nominal)
+						sftl_gc_wake(sftl);
+				}
+				return ret;
+			}
+		} else if (ret != -ENOSPC) {
+			return ret;
+		}
+	}
+	pressure = sftl_gc_allowed(sftl) &&
+		   (sftl->gc_task || !sftl_gc_has_space(sftl, 4 + 17 * nominal, deadline));
 	site = pressure && !pool->gc_site ? sftl_gc_space(sftl).context : 0;
 	if (site) {
 		if (!sftl_certify_reuse(sftl, site, deadline))
@@ -5573,7 +6068,7 @@ again:
 		goto again;
 	}
 	mandatory = !sftl_gc_has_space(sftl, slots + floor, deadline);
-	if (pool->gc_count && (ret == -ENOSPC || mandatory || pool->gc_count >= SFTL_GC_BATCH)) {
+	if (pool->gc_count && (ret == -ENOSPC || mandatory || (!sftl->gc_task && pool->gc_count >= SFTL_GC_BATCH))) {
 		ret = sftl_gc_save(sftl);
 		if (ret)
 			return ret;
@@ -5596,8 +6091,12 @@ again:
 	pool->gc_landing = landing;
 	__set_bit(landing, pool->gc_landings);
 	copy_deadline = jiffies + SFTL_GC_TIMEOUT;
-	if (!mandatory)
-		return sftl_gc_service(sftl, copy_deadline);
+	if (!mandatory) {
+		if (!sftl->gc_task)
+			return sftl_gc_service(sftl, copy_deadline);
+		sftl_gc_wake(sftl);
+		return 0;
+	}
 
 	/* A cold start can already be below the floor. Copy into a distinct
 	 * landing while the host waits. Only verified, released capacity can
@@ -5636,7 +6135,7 @@ park:
 	return ret;
 }
 #else
-static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked)
+static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 {
 	return 0;
 }
@@ -5656,6 +6155,25 @@ static int sftl_gc_claim(struct apple_sftl *sftl, unsigned long deadline)
 	return ret;
 }
 #endif
+
+void apple_sftl_start_gc(struct apple_sftl *sftl, struct mutex *disk_io_lock)
+{
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_CHECKPOINT_TEST) || IS_ENABLED(CONFIG_KUNIT) || defined(APPLE_SFTL_HOST_TEST)
+	struct task_struct *task;
+
+	mutex_lock(&sftl->lock);
+	if (sftl->pool) {
+		sftl->disk_io_lock = disk_io_lock;
+		atomic_set(&sftl->gc_wake, 1);
+		task = kthread_run(sftl_gc_thread, sftl, "apple-sftl-gc");
+		if (!IS_ERR(task))
+			sftl->gc_task = task;
+		else
+			pr_warn("apple-sftl: GC thread unavailable (%ld)\n", PTR_ERR(task));
+	}
+	mutex_unlock(&sftl->lock);
+#endif
+}
 
 static bool sftl_fence_range_allows(u32 start, u32 end, u32 logical_page, unsigned int count)
 {
@@ -5688,7 +6206,7 @@ static int sftl_write_page(struct apple_sftl *sftl, u32 logical_page,
 		return -EIO;
 	if (sftl->sequence > SFTL_SEQUENCE - 4)
 		return -EOVERFLOW;
-	ret = sftl_writer_prepare(sftl, false);
+	ret = sftl_writer_prepare(sftl);
 	if (ret)
 		return ret;
 	for (chunk = 0; chunk < 4; chunk++) {
@@ -5734,6 +6252,22 @@ static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want)
 	return m >= 2 ? m : 0;
 }
 
+static void sftl_pack_next_stripe(void *priv)
+{
+	struct sftl_next_stripe *next = priv;
+	unsigned int i, c;
+
+	for (i = 0; i < next->rows; i++) {
+		for (c = 0; c < 4; c++) {
+			u64 seq = next->base + 4 * i + c + 1;
+			u32 key = next->first + min(4 * i + c, next->count - 1);
+
+			sftl_data_meta(next->oob[i] + c * SFTL_META, seq, key);
+		}
+	}
+	next->ready = true;
+}
+
 /*
  * Program @m pages of user data at the append point at once. On success
  * they are published in order, exactly as m single appends would be.
@@ -5745,11 +6279,15 @@ static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want)
  * new copies carry higher sequences.
  */
 static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u8 *data,
-			      unsigned int count, unsigned int m, unsigned int *written)
+			      unsigned int count, unsigned int m, unsigned int *written,
+			      u32 victim)
 {
 	struct apple_ppn_program *prog = sftl->stripe_prog;
 	u32 first = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
 	u64 base = sftl->sequence;
+	struct sftl_next_stripe *next = sftl->next_stripe;
+	bool packed = !victim && next && next->ready && next->first == logical_page &&
+		      next->base == base && next->count == count && next->rows >= m;
 	unsigned int k, chunk, failed;
 	int ret, rr;
 
@@ -5764,31 +6302,60 @@ static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u
 			m = k;
 			break;
 		}
-		if (n < 4) {
+		if (!victim && n < 4) {
 			/* The last page of a short write repeats its last logical page. */
 			for (chunk = 0; chunk < 4; chunk++)
 				memcpy(sftl->stage + chunk * SFTL_CHUNK,
 				       page + min(chunk, n - 1) * SFTL_CHUNK, SFTL_CHUNK);
 			page = sftl->stage;
 		}
-		for (chunk = 0; chunk < 4; chunk++)
-			sftl_data_meta(oob + chunk * SFTL_META, 0,
-				       logical_page + 4 * k + min(chunk, n - 1));
-		sftl_stamp_page_at(sftl, oob, false, false, base + 4 * k);
+		if (packed) {
+			memcpy(oob, next->oob[k], APPLE_PPN_OOB_SIZE);
+		} else {
+			for (chunk = 0; !victim && chunk < 4; chunk++)
+				sftl_data_meta(oob + chunk * SFTL_META, 0,
+					       logical_page + 4 * k + min(chunk, n - 1));
+			sftl_stamp_page_at(sftl, oob, !!victim, !!victim, base + 4 * k);
+		}
 		prog[k].data = page;
 		prog[k].oob = oob;
 		prog[k].ret = 0;
 	}
 	if (m < 2)
 		return 0;	/* page by page from here */
+	if (!victim && count > 4 * m && sftl->ppn->ops->program_pages_prepare) {
+		if (!next)
+			next = sftl->next_stripe = kzalloc(sizeof(*next), GFP_NOIO);
+		if (next) {
+			next->base = base + 4 * m;
+			next->first = logical_page + 4 * m;
+			next->count = count - 4 * m;
+			next->rows = min_t(unsigned int, SFTL_STRIPE_MAX, DIV_ROUND_UP(next->count, 4));
+			/* The callback is optional when hardware selects singles. */
+			next->ready = false;
+			ret = sftl->ppn->ops->program_pages_prepare(sftl->ppn->priv, prog, m,
+								    sftl_pack_next_stripe, next);
+			goto completed;
+		}
+	}
 	ret = sftl->ppn->ops->program_pages(sftl->ppn->priv, prog, m);
+completed:
 	if (!ret) {
 		stripes++;
 		stripe_pages += m;
+		for (k = 0; victim && k < m; k++) {
+			ret = sftl_check_move(sftl, first + 4 * k, prog[k].data, prog[k].oob, victim);
+			if (ret) {
+				sftl->sequence = sftl->journal_sequence = base + 4ULL * m;
+				return ret;
+			}
+		}
 		for (k = 0; k < m; k++) {
 			ret = sftl_publish_page(sftl, first + 4 * k, sftl->stripe_oob[k]);
-			if (ret)
+			if (ret) {
+				sftl->sequence = sftl->journal_sequence = base + 4ULL * m;
 				return ret;
+			}
 		}
 		*written = min(count, 4 * m);
 		return 0;
@@ -5804,7 +6371,7 @@ static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u
 		sftl->sequence = base + 4ULL * m;
 		sftl->journal_sequence = sftl->sequence;
 	}
-	return rr == SFTL_RETRY ? 0 : rr;
+	return !victim && rr == SFTL_RETRY ? 0 : rr;
 }
 
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
@@ -5816,10 +6383,11 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
 	mutex_lock(&sftl->lock);
+	sftl->last_io = jiffies;
 	if (sftl->write_fenced && !sftl_fence_allows(sftl, logical_page, count))
 		ret = -EPERM;
 	else {
-		ret = sftl_gc_service(sftl, jiffies + SFTL_GC_TIMEOUT);
+		ret = sftl->gc_task ? 0 : sftl_gc_service(sftl, jiffies + SFTL_GC_TIMEOUT);
 		if (!ret)
 			ret = sftl_write_page(sftl, logical_page, data, count);
 	}
@@ -5844,11 +6412,12 @@ int apple_sftl_write_multi(struct apple_sftl *sftl, u32 logical_page,
 	    count > sftl->geo->disk_pages - logical_page)
 		return -EINVAL;
 	mutex_lock(&sftl->lock);
+	sftl->last_io = jiffies;
 	if (sftl->write_fenced && !sftl_fence_allows(sftl, logical_page, count)) {
 		ret = -EPERM;
 		goto out;
 	}
-	ret = sftl_gc_service(sftl, jiffies + SFTL_GC_TIMEOUT);
+	ret = sftl->gc_task ? 0 : sftl_gc_service(sftl, jiffies + SFTL_GC_TIMEOUT);
 	while (!ret && done < count) {
 		n = min(count - done, 4U);
 		m = sftl_stripe_room(sftl, min(DIV_ROUND_UP(count - done, 4U),
@@ -5857,7 +6426,7 @@ int apple_sftl_write_multi(struct apple_sftl *sftl, u32 logical_page,
 		if (m)
 			ret = sftl_append_stripe(sftl, logical_page + done,
 						 data + done * SFTL_CHUNK, count - done, m,
-						 &written);
+						 &written, 0);
 		if (!ret && !written) {
 			ret = sftl_write_page(sftl, logical_page + done,
 					      data + done * SFTL_CHUNK, n);
@@ -6066,7 +6635,7 @@ static int sftl_gc_check_journal(struct apple_sftl *live, struct apple_sftl *col
 	struct sftl_ios_scan scan = { .threshold = base, .blocks = &entry };
 	struct sftl_reclaim_pool *pool = cold->pool;
 	u64 floor = cold->checkpoint_sequence;
-	u32 block, dumps = 0;
+	u32 block, dumps = 0, next = 0;
 	int ret = 0;
 
 	for (block = 1; block < cold->geo->subblocks; block++) {
@@ -6076,6 +6645,15 @@ static int sftl_gc_check_journal(struct apple_sftl *live, struct apple_sftl *col
 		if (block == old_site || block == new_site)
 			continue;
 		if (test_bit(block, live->pool->media_changed)) {
+			if (block >= next && sftl_can_prefetch(cold)) {
+				u32 heads[2 * SFTL_SCAN_DEPTH], n = 0;
+
+				for (next = block; next < cold->geo->subblocks && n < ARRAY_SIZE(heads); next++)
+					if (next != old_site && next != new_site &&
+					    test_bit(next, live->pool->media_changed))
+						heads[n++] = next * sftl_stride(cold);
+				sftl_prefetch(cold, 0, heads, n);
+			}
 			ret = sftl_read_open(cold, block * sftl_stride(cold), &chunk);
 			if (ret)
 				break;
@@ -6204,6 +6782,7 @@ static int sftl_gc_load_new(struct apple_sftl *live, const struct apple_sftl_che
 	cold->pool->maps_complete = true;
 	cold->pool->oldest_base = cold->checkpoint_start ?: live->pool->oldest_base;
 	ret = sftl_gc_check_journal(live, cold, old_site, new_site, image->first_sequence);
+	sftl_free_windows(cold);
 	if (!ret) {
 		*out = cold;
 		cold = NULL;
@@ -6260,14 +6839,14 @@ static int sftl_snapshot_raw(struct apple_sftl *sftl, size_t max_bytes,
  * A full reopen here rebuilds the union of fallback references from media.
  */
 static int sftl_prune_reopen(struct apple_sftl *live, const struct apple_sftl_snapshot *snap,
-			     unsigned long deadline, struct apple_sftl **out)
+			     unsigned long deadline, bool targeted, struct apple_sftl **out)
 {
 	struct apple_sftl *cold;
 	u32 i, page = U32_MAX;
 	unsigned int chunk;
 	int ret;
 
-	ret = sftl_load(live->ppn, out, deadline ?: 1);
+	ret = sftl_load(live->ppn, out, deadline ?: 1, targeted ? live : NULL, false);
 	if (ret)
 		return ret;
 	cold = *out;
@@ -6299,11 +6878,14 @@ static int sftl_prune_reopen(struct apple_sftl *live, const struct apple_sftl_sn
  * generation exists. Never clear a fallback bit to manufacture free space.
  * A fresh load or ordinary checkpoint adoption supplies this one-shot list.
  */
-static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked)
+static int sftl_prune_fallbacks(struct apple_sftl *sftl)
 {
 	struct sftl_reclaim_pool *pool = sftl->pool;
 	struct apple_sftl_snapshot *snap = NULL;
 	struct apple_sftl *cold = NULL;
+	struct apple_sftl_checkpoint image = {};
+	u32 active, cached = U32_MAX;
+	unsigned int chunk;
 	u16 sites[SFTL_MAX_CONTEXTS], nr = pool->nr_fallback_sites;
 	unsigned long deadline = jiffies + SFTL_CLAIM_TIMEOUT;
 	u32 i, block;
@@ -6331,18 +6913,42 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked)
 		    test_bit(block, pool->saved_live))
 			return 0;
 	}
-	if (!save_locked)
-		mutex_lock(&sftl_save_lock);
+	mutex_lock(&sftl_save_lock);
 	ret = sftl_snapshot_raw(sftl, SFTL_GC_MAP_BYTES, &snap);
 	if (ret)
 		goto out;
-	ret = sftl_prune_reopen(sftl, snap, deadline, &cold);
+	ret = sftl_prune_reopen(sftl, snap, deadline, true, &cold);
 	if (ret)
 		goto out;
 	if (cold->pool->nr_fallback_sites != nr ||
 	    memcmp(sites, cold->pool->fallback_sites, nr * sizeof(*sites))) {
 		ret = -ESTALE;
 		goto out;
+	}
+	/* The independently selected one-site generation is contiguous.
+	 * Preserve the actual encoded map, including its batching/padding, for
+	 * the same exact post-erase comparison as a newly staged GC image.
+	 */
+	active = cold->context.items[0].address / sftl_stride(cold);
+	image.first_sequence = cold->context.items[0].stamp & SFTL_SEQUENCE;
+	image.sequence = cold->checkpoint_sequence;
+	if (image.sequence < image.first_sequence ||
+	    image.sequence - image.first_sequence >= sftl_slots(cold, cold->lanes[active])) {
+		ret = -ESTALE;
+		goto out;
+	}
+	image.count = image.sequence - image.first_sequence + 1;
+	image.records = kvmalloc_array(image.count, sizeof(*image.records), GFP_NOIO);
+	if (!image.records) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < image.count; i++) {
+		ret = sftl_read_record(cold, active * sftl_stride(cold) + i, &cached, &chunk);
+		if (ret)
+			goto out;
+		memcpy(image.records[i].data, cold->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
+		memcpy(image.records[i].meta, cold->oob + chunk * SFTL_META, SFTL_META);
 	}
 	apple_sftl_free(cold);
 	cold = NULL;
@@ -6356,7 +6962,9 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked)
 			goto fail_stop;
 		}
 	}
-	ret = sftl_prune_reopen(sftl, snap, deadline, &cold);
+	ret = sftl_prune_reopen(sftl, snap, deadline, false, &cold);
+	if (!ret)
+		ret = sftl_gc_check_image(cold, &image, active);
 	if (ret || cold->checkpoint_start != (cold->context.items[0].stamp & SFTL_SEQUENCE)) {
 		ret = ret ?: -ESTALE;
 		goto fail_stop;
@@ -6375,8 +6983,8 @@ static int sftl_prune_fallbacks(struct apple_sftl *sftl, bool save_locked)
 fail_stop:
 	sftl->failed = true;
 out:
-	if (!save_locked)
-		mutex_unlock(&sftl_save_lock);
+	mutex_unlock(&sftl_save_lock);
+	kvfree(image.records);
 	apple_sftl_free(cold);
 	apple_sftl_snapshot_free(snap);
 	return ret;
@@ -6419,7 +7027,7 @@ static int sftl_write_checkpoint_locked(struct apple_sftl *sftl,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	ret = sftl_writer_prepare(sftl, true);
+	ret = sftl_writer_prepare(sftl);
 	if (ret)
 		goto out;
 	final_site = sftl->pool ? sftl->pool->context_site : 0;
@@ -6518,7 +7126,7 @@ retry_verify:
 		} else if (targeted) {
 			ret = sftl_gc_load_new(sftl, image, old_site, new_ctx, move.deadline, &cold);
 		} else {
-			ret = sftl_load(sftl->ppn, &cold, gc ? (move.deadline ?: 1) : 0);
+			ret = sftl_load(sftl->ppn, &cold, gc ? (move.deadline ?: 1) : 0, NULL, false);
 			if (!ret && gc)
 				ret = sftl_gc_check_image(cold, image, new_ctx);
 		}
@@ -6581,7 +7189,7 @@ verify_error:
 		bool blank;
 
 		/* A status-only erase must not hide a still-recoverable fallback. */
-		ret = sftl_block_blank(sftl, old_site, move.deadline, &blank);
+		ret = sftl_blank_ends(sftl, old_site, &blank);
 		if (ret)
 			goto failed;
 		if (!blank)

@@ -29,8 +29,14 @@ properties:
     maxItems: 7
 
   interrupts:
-    minItems: 2
-    maxItems: 2
+    description:
+      Two FMI interrupts, optionally followed by CDMA data and metadata
+      interrupts for bus 0 and then bus 1.
+    oneOf:
+      - minItems: 2
+        maxItems: 2
+      - minItems: 6
+        maxItems: 6
 
   clocks:
     description:

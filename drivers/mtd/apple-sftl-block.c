@@ -152,9 +152,49 @@ static int sftl_read_single_request(struct sftl_disk *sftl, struct request *requ
  */
 struct sftl_read_target {
 	struct bio *bio;
+	struct page *direct;
 	struct bvec_iter iter;
 	unsigned int offset, length;
 };
+
+static struct page *sftl_direct_page(void *priv, unsigned int index)
+{
+	struct sftl_read_target *targets = priv;
+
+	return targets[index].direct;
+}
+
+/* A bio can refer to the same physical page more than once. Keep all
+ * aliases on the bounce path, including aliases of a partial segment.
+ */
+static void sftl_read_destinations(struct request *rq, struct sftl_read_target *targets,
+				   unsigned int n)
+{
+	DEFINE_XARRAY(seen);
+	struct req_iterator ri;
+	struct bio_vec bv;
+	unsigned int i;
+
+	rq_for_each_segment(bv, rq, ri) {
+		unsigned long pfn = page_to_pfn(bv.bv_page);
+		void *entry = xa_mk_value(xa_load(&seen, pfn) ? 2 : 1);
+
+		if (xa_is_err(xa_store(&seen, pfn, entry, GFP_NOIO)))
+			goto out;
+	}
+	for (i = 0; i < n; i++) {
+		struct sftl_read_target *t = &targets[i];
+
+		if (t->offset || t->length != 4096 || PAGE_SIZE != 4096)
+			continue;
+		bv = bio_iter_iovec(t->bio, t->iter);
+		if (!bv.bv_offset && bv.bv_len == 4096 &&
+		    xa_load(&seen, page_to_pfn(bv.bv_page)) == xa_mk_value(1))
+			t->direct = bv.bv_page;
+	}
+out:
+	xa_destroy(&seen);
+}
 
 static void sftl_copy_read_chunk(void *priv, unsigned int index, const u8 *data)
 {
@@ -238,7 +278,10 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 		left -= length;
 		offset = 0;
 	}
-	ret = apple_sftl_read_multi(sftl->ftl, logical, n, sftl_copy_read_chunk, targets);
+	if (sftl->provider->ops->read_pages_overlap)
+		sftl_read_destinations(request, targets, n);
+	ret = apple_sftl_read_targets(sftl->ftl, logical, n, sftl_copy_read_chunk,
+				      sftl_direct_page, targets);
 out:
 	kvfree(logical);
 	kvfree(targets);
@@ -310,6 +353,11 @@ out:
 }
 #endif
 
+static struct page *sftl_buffer_page(void *addr)
+{
+	return is_vmalloc_addr(addr) ? vmalloc_to_page(addr) : virt_to_page(addr);
+}
+
 static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int count)
 {
 	struct page **pages = sftl->write_source;
@@ -332,8 +380,14 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 	 * block bounce buffer before it is packed into the two bus DMAs.
 	 */
 	if (count >= APPLE_PPN_PAGE_SIZE / SFTL_LOGICAL_BYTES) {
-		for (i = 0; i < count && pages[i]; i++)
-			;
+		for (i = 0; i < count; i++) {
+			if (pages[i])
+				continue;
+			if (PAGE_SIZE != SFTL_LOGICAL_BYTES || !PAGE_ALIGNED(sftl->buffer))
+				break;
+			/* RMW and split chunks already live in the bounce buffer. */
+			pages[i] = sftl_buffer_page(sftl->buffer + i * SFTL_LOGICAL_BYTES);
+		}
 		if (i == count)
 			mapped = vm_map_ram(pages, count, NUMA_NO_NODE);
 	}
@@ -341,7 +395,7 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 		data = mapped;
 	} else {
 		for (i = 0; i < count; i++)
-			if (pages[i])
+			if (pages[i] && pages[i] != sftl_buffer_page(sftl->buffer + i * SFTL_LOGICAL_BYTES))
 				memcpy_from_page(sftl->buffer + i * SFTL_LOGICAL_BYTES,
 						 pages[i], 0, SFTL_LOGICAL_BYTES);
 	}
@@ -352,7 +406,7 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 }
 
 /* Preserve untouched sectors at both ends and collect up to one
- * 1 MiB batch (64 physical programs) per call. Request segments can
+ * 4 MiB request (256 physical programs) per call. Request segments can
  * split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
@@ -771,7 +825,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto free_state;
 	}
-	ret = apple_sftl_load(provider, &sftl->ftl);
+	ret = apple_sftl_load_disk(provider, &sftl->ftl);
 	if (ret)
 		goto free_buffer;
 	apple_sftl_get_info(sftl->ftl, &info);
@@ -841,6 +895,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence);
+	if (sftl->writable)
+		apple_sftl_start_gc(sftl->ftl, &sftl->io_lock);
 	sftl_add_pieces(pdev, sftl, &info);
 	return 0;
 
