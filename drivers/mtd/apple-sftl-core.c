@@ -185,7 +185,7 @@ struct sftl_records {
 	u32 count, capacity;
 };
 
-#define SFTL_STRIPE_MAX (APPLE_SFTL_WRITE_MAX / 4)
+#define SFTL_STRIPE_MAX 64	/* up to 32 program rows on each N42 bus */
 
 #define SFTL_GC_BATCH 32U
 #define SFTL_GC_TIMEOUT (15U * HZ)
@@ -316,7 +316,15 @@ struct sftl_scan_window {
 	u8 meta[2 * SFTL_SCAN_DEPTH][APPLE_PPN_OOB_SIZE];
 };
 
+struct sftl_next_stripe {
+	u64 base;
+	u32 first, count, rows;
+	bool ready;
+	u8 oob[SFTL_STRIPE_MAX][APPLE_PPN_OOB_SIZE];
+};
+
 struct apple_sftl {
+	struct sftl_next_stripe *next_stripe;
 	/* Separate windows for sparse block heads/tails and walks inside a block. */
 	struct sftl_scan_window *window[2];
 	struct task_struct *gc_task;
@@ -3352,6 +3360,7 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	sftl_free_windows(sftl);
 	sftl_clear_runs(sftl);
 	kvfree(sftl->footer);
+	kfree(sftl->next_stripe);
 	kvfree(sftl->stage);
 	kvfree(sftl->rcache);
 	for (i = 0; i < ARRAY_SIZE(sftl->read_data); i++)
@@ -3934,15 +3943,22 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, u16 lanes,
 		__clear_bit(block, sftl->pool->gc_unsupported);
 		__set_bit(block, sftl->pool->media_changed);
 	}
-	for (lane = 0; lane < sftl->geo->lanes; lane++) {
-		if (!(lanes & BIT(lane)))
-			continue;
-		if (time_after_eq(jiffies, deadline))
-			return -ETIMEDOUT;
+	if (sftl->ppn->ops->erase_lanes) {
 		sftl->rcache_addr = U32_MAX;
-		ret = sftl->ppn->ops->erase_block(sftl->ppn->priv, lane & 1, lane >> 1, block);
+		ret = sftl->ppn->ops->erase_lanes(sftl->ppn->priv, block, lanes, deadline);
 		if (ret)
 			return ret;
+	} else {
+		for (lane = 0; lane < sftl->geo->lanes; lane++) {
+			if (!(lanes & BIT(lane)))
+				continue;
+			if (time_after_eq(jiffies, deadline))
+				return -ETIMEDOUT;
+			sftl->rcache_addr = U32_MAX;
+			ret = sftl->ppn->ops->erase_block(sftl->ppn->priv, lane & 1, lane >> 1, block);
+			if (ret)
+				return ret;
+		}
 	}
 	/* A provider that judges erases by status alone (verify=0) makes the
 	 * read-back iOS's PPNVFL does not do either: the status decides. The
@@ -5115,12 +5131,40 @@ static int sftl_close_block(struct apple_sftl *sftl)
 	put_unaligned_le16(0xffff, meta + 14);
 	for (chunk = 0; chunk < 4; chunk++)
 		memcpy(sftl->stage_oob + chunk * SFTL_META, meta, SFTL_META);
+	/* The last physical page publishes the BTOC at boot. Finish the
+	 * prefix before allowing that page onto either bus.
+	 */
 	for (index = 0; index < footer_chunks / 4; index++) {
 		u32 address = sftl->append_block * sftl_stride(sftl) +
 			      sftl->append_position + index * 4;
 		const u8 *data = sftl->footer + index * APPLE_PPN_PAGE_SIZE;
 
-		ret = sftl_program_address(sftl, address, data, sftl->stage_oob);
+		if (sftl->geo == &sftl_16gb_n42 && sftl->ppn->ops->program_pages) {
+			struct apple_ppn_program footer[4];
+			unsigned int k, n = max_t(int, 1, footer_chunks / 4 - index - 1);
+
+			if (n > ARRAY_SIZE(footer))
+				return -EINVAL;
+			for (k = 0; k < n; k++) {
+				ret = sftl_program_target(sftl, address + 4 * k, &footer[k]);
+				if (ret)
+					return ret;
+				footer[k].data = data + k * APPLE_PPN_PAGE_SIZE;
+				footer[k].oob = sftl->stage_oob;
+			}
+			ret = sftl->ppn->ops->program_pages(sftl->ppn->priv, footer, n);
+			if (ret) {
+				for (k = 0; k < n && !footer[k].ret; k++)
+					;
+				if (k < n) {
+					address += 4 * k;
+					data = footer[k].data;
+				}
+			}
+			index += n - 1;
+		} else {
+			ret = sftl_program_address(sftl, address, data, sftl->stage_oob);
+		}
 		/* A summary consumes no sequence. A given-up block moves its data. */
 		if (ret)
 			return sftl_give_up(sftl, address, data, sftl->stage_oob, ret) == SFTL_RETRY ?
@@ -5299,7 +5343,19 @@ static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob,
 		return -EOVERFLOW;
 	sftl_stamp_page_at(sftl, oob, relocated, victim != 0, sftl->sequence);
 	address = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
-	ret = sftl_program_address(sftl, address, page, oob);
+	if (!relocated && sftl->geo == &sftl_16gb_n42 && sftl->ppn->ops->program_pages &&
+	    READ_ONCE(program_batch) > 1) {
+		struct apple_ppn_program row;
+
+		ret = sftl_program_target(sftl, address, &row);
+		if (!ret) {
+			row.data = page;
+			row.oob = oob;
+			ret = sftl->ppn->ops->program_pages(sftl->ppn->priv, &row, 1);
+		}
+	} else {
+		ret = sftl_program_address(sftl, address, page, oob);
+	}
 	if (ret)
 		return sftl_give_up(sftl, address, page, oob, ret);
 	if (victim) {
@@ -6062,6 +6118,22 @@ static unsigned int sftl_stripe_room(struct apple_sftl *sftl, unsigned int want)
 	return m >= 2 ? m : 0;
 }
 
+static void sftl_pack_next_stripe(void *priv)
+{
+	struct sftl_next_stripe *next = priv;
+	unsigned int i, c;
+
+	for (i = 0; i < next->rows; i++) {
+		for (c = 0; c < 4; c++) {
+			u64 seq = next->base + 4 * i + c + 1;
+			u32 key = next->first + min(4 * i + c, next->count - 1);
+
+			sftl_data_meta(next->oob[i] + c * SFTL_META, seq, key);
+		}
+	}
+	next->ready = true;
+}
+
 /*
  * Program @m pages of user data at the append point at once. On success
  * they are published in order, exactly as m single appends would be.
@@ -6079,6 +6151,9 @@ static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u
 	struct apple_ppn_program *prog = sftl->stripe_prog;
 	u32 first = sftl->append_block * sftl_stride(sftl) + sftl->append_position;
 	u64 base = sftl->sequence;
+	struct sftl_next_stripe *next = sftl->next_stripe;
+	bool packed = !victim && next && next->ready && next->first == logical_page &&
+		      next->base == base && next->count == count && next->rows >= m;
 	unsigned int k, chunk, failed;
 	int ret, rr;
 
@@ -6100,17 +6175,37 @@ static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u
 				       page + min(chunk, n - 1) * SFTL_CHUNK, SFTL_CHUNK);
 			page = sftl->stage;
 		}
-		for (chunk = 0; !victim && chunk < 4; chunk++)
-			sftl_data_meta(oob + chunk * SFTL_META, 0,
-				       logical_page + 4 * k + min(chunk, n - 1));
-		sftl_stamp_page_at(sftl, oob, !!victim, !!victim, base + 4 * k);
+		if (packed) {
+			memcpy(oob, next->oob[k], APPLE_PPN_OOB_SIZE);
+		} else {
+			for (chunk = 0; !victim && chunk < 4; chunk++)
+				sftl_data_meta(oob + chunk * SFTL_META, 0,
+					       logical_page + 4 * k + min(chunk, n - 1));
+			sftl_stamp_page_at(sftl, oob, !!victim, !!victim, base + 4 * k);
+		}
 		prog[k].data = page;
 		prog[k].oob = oob;
 		prog[k].ret = 0;
 	}
 	if (m < 2)
 		return 0;	/* page by page from here */
+	if (!victim && count > 4 * m && sftl->ppn->ops->program_pages_prepare) {
+		if (!next)
+			next = sftl->next_stripe = kzalloc(sizeof(*next), GFP_NOIO);
+		if (next) {
+			next->base = base + 4 * m;
+			next->first = logical_page + 4 * m;
+			next->count = count - 4 * m;
+			next->rows = min_t(unsigned int, SFTL_STRIPE_MAX, DIV_ROUND_UP(next->count, 4));
+			/* The callback is optional when hardware selects singles. */
+			next->ready = false;
+			ret = sftl->ppn->ops->program_pages_prepare(sftl->ppn->priv, prog, m,
+								    sftl_pack_next_stripe, next);
+			goto completed;
+		}
+	}
 	ret = sftl->ppn->ops->program_pages(sftl->ppn->priv, prog, m);
+completed:
 	if (!ret) {
 		stripes++;
 		stripe_pages += m;
@@ -6123,8 +6218,10 @@ static int sftl_append_stripe(struct apple_sftl *sftl, u32 logical_page, const u
 		}
 		for (k = 0; k < m; k++) {
 			ret = sftl_publish_page(sftl, first + 4 * k, sftl->stripe_oob[k]);
-			if (ret)
+			if (ret) {
+				sftl->sequence = sftl->journal_sequence = base + 4ULL * m;
 				return ret;
+			}
 		}
 		*written = min(count, 4 * m);
 		return 0;

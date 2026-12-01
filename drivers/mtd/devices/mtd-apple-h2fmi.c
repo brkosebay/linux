@@ -47,6 +47,7 @@
 #include <linux/module.h>
 #include <linux/panic.h>
 #include <linux/workqueue.h>
+#include <linux/vmalloc.h>
 #include <linux/mtd/apple-ppn-access.h>
 #include <linux/mtd/apple-ppn.h>
 #include <linux/ktime.h>
@@ -373,8 +374,12 @@ struct h2fmi_bus {
 	u32 seq_clock, delay100, delay60;
 	bool seq_loaded;
 	struct h2fmi_queue_dma *queue;
-	dma_addr_t queue_bus, data_bus;
-	u8 *queue_data;
+	dma_addr_t queue_bus, tx_desc_bus;
+	__le32 *tx_desc;
+	struct {
+		dma_addr_t addr;
+		u32 len;
+	} tx_segments[H2FMI_QUEUE_MAX * (DIV_ROUND_UP(H2FMI_PAGE_DATA, PAGE_SIZE) + 1)];
 	struct h2fmi_geometry geometry;
 	u32 if_ctrl;		/* SDR timing restored by every software reset */
 	bool sdr;		/* this driver reset the package to SDR */
@@ -2424,11 +2429,72 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	return ret;
 }
 
+struct h2fmi_erase_work {
+	struct work_struct work;
+	struct h2fmi *fmi;
+	unsigned long deadline;
+	unsigned int block, bus;
+	u16 lanes;
+	int ret;
+};
+
+static void h2fmi_erase_bus(struct h2fmi_erase_work *job)
+{
+	unsigned int lane;
+
+	for (lane = job->bus; lane < 4; lane += 2) {
+		if (!(job->lanes & BIT(lane)))
+			continue;
+		if (time_after_eq(jiffies, job->deadline)) {
+			job->ret = -ETIMEDOUT;
+			return;
+		}
+		job->ret = h2fmi_ppn_erase(job->fmi, job->bus, lane >> 1, job->block);
+		if (job->ret)
+			return;
+	}
+}
+
+static void h2fmi_erase_worker(struct work_struct *work)
+{
+	struct h2fmi_erase_work *job = container_of(work, struct h2fmi_erase_work, work);
+	unsigned int noio = memalloc_noio_save();
+
+	h2fmi_erase_bus(job);
+	memalloc_noio_restore(noio);
+}
+
+static int h2fmi_erase_lanes(void *priv, unsigned int block, u16 lanes, unsigned long deadline)
+{
+	struct h2fmi *fmi = priv;
+	struct h2fmi_erase_work a = { .fmi = fmi, .deadline = deadline, .block = block, .lanes = lanes };
+	struct h2fmi_erase_work b = a;
+
+	if (!lanes || (lanes & ~0xf))
+		return -EINVAL;
+	b.bus = 1;
+	if (fmi->wq && READ_ONCE(parallel_buses) && (lanes & 5) && (lanes & 10)) {
+		INIT_WORK_ONSTACK(&b.work, h2fmi_erase_worker);
+		queue_work(fmi->wq, &b.work);
+		h2fmi_erase_bus(&a);
+		flush_work(&b.work);
+		destroy_work_on_stack(&b.work);
+	} else {
+		h2fmi_erase_bus(&a);
+		if (!a.ret)
+			h2fmi_erase_bus(&b);
+	}
+	return a.ret ?: b.ret;
+}
+
 struct h2fmi_batch {
+	struct h2fmi *fmi;
+	struct h2fmi_batch *peer;
 	struct h2fmi_command_time time;
 	struct apple_ppn_program *page[H2FMI_QUEUE_MAX];
 	struct h2fmi_bus *b;
 	unsigned int n, done, cmd_level, arg_level;
+	unsigned int mapped, submitted;
 	int error;
 	struct h2fmi_ddr_state state;
 	ktime_t start;
@@ -2515,6 +2581,76 @@ static int h2fmi_seq_repair(struct h2fmi_batch *q)
 	return 0;
 }
 
+/* Keep one mapping per source page until both streams have stopped. The
+ * block frontend's vm_map_ram alias resolves to the original bio pages.
+ */
+static int h2fmi_map_payload(struct h2fmi *fmi, struct h2fmi_batch *q)
+{
+	struct h2fmi_bus *b = q->b;
+	unsigned int i;
+
+	for (i = 0; i < q->n; i++) {
+		const u8 *src = q->page[i]->data;
+		unsigned int left = APPLE_PPN_PAGE_SIZE;
+
+		memcpy(b->queue->meta[i], q->page[i]->oob, APPLE_PPN_OOB_SIZE);
+		while (left) {
+			unsigned int off = offset_in_page(src), len = min_t(unsigned int, left, PAGE_SIZE - off);
+			struct page *page = is_vmalloc_addr(src) ? vmalloc_to_page(src) : virt_to_page(src);
+			dma_addr_t addr = dma_map_page(fmi->dev, page, off, len, DMA_TO_DEVICE);
+
+			if (dma_mapping_error(fmi->dev, addr))
+				return -ENOMEM;
+			b->tx_segments[q->mapped].addr = addr;
+			b->tx_segments[q->mapped++].len = len;
+			src += len;
+			left -= len;
+		}
+	}
+	return 0;
+}
+
+static void h2fmi_tx_chain(struct h2fmi_batch *q)
+{
+	struct h2fmi_bus *b = q->b;
+	unsigned int n = min_t(unsigned int, CDMA_CHAIN_ROWS, q->mapped - q->submitted), i;
+	__le32 *d = b->tx_desc;
+
+	for (i = 0; i < n; i++, d += CDMA_CMD_SIZE / sizeof(*d)) {
+		unsigned int seg = q->submitted++;
+
+		d[0] = cpu_to_le32(b->tx_desc_bus + (i + 1) * CDMA_CMD_SIZE);
+		d[1] = cpu_to_le32((CDMA_ATTR_TX << 24) | CDMA_CMD_MEM |
+				  (i + 1 == n ? CDMA_CMD_LAST : 0));
+		d[2] = cpu_to_le32(b->tx_segments[seg].addr);
+		d[3] = cpu_to_le32(b->tx_segments[seg].len);
+	}
+	d[1] = 0;
+	dma_wmb();
+}
+
+/* The sequencer can block on data while the CPU waits for FIFO room. */
+static int h2fmi_tx_continue(struct h2fmi_batch *q)
+{
+	struct h2fmi_bus *b = q->b;
+	void __iomem *ch;
+	u32 csr;
+
+	if (!q->payload || q->submitted >= q->mapped)
+		return 0;
+	ch = q->fmi->cdma + CDMA_CH(b->dma_ch);
+	csr = readl(ch + CDMA_CSR);
+	if (csr & (CDMA_CSR_ERROR | CDMA_CSR_CMD_IRQ))
+		return -EIO;
+	if (csr & CDMA_CSR_HALTED) {
+		writel(CDMA_CSR_HALTED, ch + CDMA_CSR);
+		h2fmi_tx_chain(q);
+		writel(b->tx_desc_bus, ch + CDMA_CAR);
+		writel(CDMA_CSR_START, ch + CDMA_CSR);
+	}
+	return 0;
+}
+
 /* fmiss_seq_take_status_and_yield (0xbff0ad98). Results precede the
  * exception that stopped the FIFO. Without an event take at most one.
  */
@@ -2524,6 +2660,15 @@ static int h2fmi_seq_status(struct h2fmi_batch *q)
 	u32 flags = readl(b->seq + SEQ_EVENT), event = 0, count;
 	bool abort = flags & BIT(7);
 	u8 status;
+	int ret = h2fmi_tx_continue(q);
+
+	/* The other bus can halt at its descriptor boundary while this bus
+	 * is waiting for FIFO room or collecting the last program results.
+	 */
+	if (q->peer && !q->peer->error)
+		q->peer->error = h2fmi_tx_continue(q->peer);
+	if (ret)
+		return ret;
 
 	if (!abort && (flags & 1)) {
 		event = readl(b->seq + SEQ_EVENT_DATA) & 0xffffff;
@@ -2608,6 +2753,11 @@ static void h2fmi_multi_prep(struct h2fmi *fmi, struct h2fmi_batch *q)
 	h2fmi_seq_load(b);
 	writel(6, b->fmi + FMI_CONTROL);
 	h2fmi_seq_start(b, 0x100);
+	if (q->n == 1) {
+		/* iBEC branches past the address-list transfer for one row. */
+		q->time.submit = ktime_get();
+		return;
+	}
 
 	q->error = h2fmi_seq_dma_start(fmi, b, false, b->queue_bus, 4 * q->n, 32);
 	if (q->error)
@@ -2656,9 +2806,9 @@ static void h2fmi_multi_payload(struct h2fmi *fmi, struct h2fmi_batch *q)
 	writel(0x20840004, b->fmi + FMI_PIO_CONFIG);
 	writel(3, b->fmc + FMC_ADDRNUM);
 	writel(0x5104, b->fmi + FMI_CONTROL);
-	q->error = h2fmi_seq_dma_start(fmi, b, false, b->data_bus, q->n * APPLE_PPN_PAGE_SIZE, 8);
-	if (q->error)
-		return;
+	h2fmi_tx_chain(q);
+	h2fmi_cdma_start(fmi, b->dma_ch, (b->dma_req << 16) | 0x3a, b->fifo,
+			 q->n * APPLE_PPN_PAGE_SIZE, b->tx_desc_bus);
 	q->error = h2fmi_seq_dma_start(fmi, b, true,
 				       b->queue_bus + offsetof(struct h2fmi_queue_dma, meta),
 				       q->n * APPLE_PPN_OOB_SIZE, 4);
@@ -2800,7 +2950,7 @@ static int h2fmi_program_lists(struct h2fmi *fmi, struct h2fmi_batch *q,
 
 static bool h2fmi_multi_program_enabled(struct h2fmi_bus *b)
 {
-	return b->queue_data && !READ_ONCE(b->sdr) && READ_ONCE(multi_program) &&
+	return b->tx_desc && !READ_ONCE(b->sdr) && READ_ONCE(multi_program) &&
 	       !READ_ONCE(verify) && (READ_ONCE(dma) & H2FMI_DMA_PROGRAM) &&
 	       !IS_ENABLED(CONFIG_MTD_APPLE_H2FMI_FAULT_INJECT);
 }
@@ -2835,20 +2985,6 @@ static int h2fmi_multi_stage(struct h2fmi *fmi, struct h2fmi_batch *q)
 	return q->state.on == FMC_ON_DDR ? 0 : -EIO;
 }
 
-/* CPU stores finish before the payload descriptor is handed to CDMA. */
-static void h2fmi_pack_payload(struct h2fmi_batch *q)
-{
-	struct h2fmi_bus *b = q->b;
-	unsigned int i;
-
-	for (i = 0; i < q->n; i++) {
-		struct apple_ppn_program *p = q->page[i];
-
-		memcpy(b->queue->meta[i], p->oob, APPLE_PPN_OOB_SIZE);
-		memcpy(b->queue_data + i * APPLE_PPN_PAGE_SIZE, p->data, APPLE_PPN_PAGE_SIZE);
-	}
-}
-
 static void h2fmi_multi_finish(struct h2fmi *fmi, struct h2fmi_batch *q)
 {
 	struct h2fmi_bus *b = q->b;
@@ -2880,6 +3016,12 @@ static void h2fmi_multi_finish(struct h2fmi *fmi, struct h2fmi_batch *q)
 	xfer_multi_pages += q->n;
 	xfer_multi_us += ktime_us_delta(ktime_get(), q->start);
 	spin_unlock(&h2fmi_stats_lock);
+	while (q->mapped) {
+		unsigned int seg = --q->mapped;
+
+		dma_unmap_page(fmi->dev, b->tx_segments[seg].addr, b->tx_segments[seg].len,
+			       DMA_TO_DEVICE);
+	}
 	q->error = ret;
 }
 
@@ -2943,15 +3085,58 @@ static void h2fmi_singles(struct h2fmi *fmi, struct h2fmi_batch *q)
 	}
 }
 
+static void h2fmi_multi_submit(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned int buses)
+{
+	unsigned int i, row, rows = 0;
+
+	for (i = 0; i < buses; i++) {
+		q[i].start = ktime_get();
+		q[i].error = h2fmi_multi_stage(fmi, &q[i]);
+		if (!q[i].error) {
+			q[i].started = true;
+			h2fmi_multi_prep(fmi, &q[i]);
+		}
+	}
+	for (i = 0; i < buses; i++) {
+		if (q[i].error)
+			continue;
+		q[i].error = h2fmi_map_payload(fmi, &q[i]);
+		if (!q[i].error && q[i].n > 1)
+			q[i].error = h2fmi_multi_prep_done(fmi, &q[i]);
+		if (!q[i].error) {
+			h2fmi_multi_payload(fmi, &q[i]);
+			h2fmi_multi_row(&q[i], 0);
+			rows = max(rows, q[i].n);
+		}
+	}
+	for (row = 1; row < rows; row++)
+		for (i = 0; i < buses; i++)
+			if (row < q[i].n && !q[i].error)
+				h2fmi_multi_row(&q[i], row);
+	for (i = 0; i < buses; i++)
+		if (!q[i].error)
+			h2fmi_seq_push(&q[i], SEQ_CMD, SEQ_SELECT);
+}
+
+static void h2fmi_multi_wait(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned int buses)
+{
+	unsigned int i;
+
+	for (i = 0; i < buses; i++)
+		if (q[i].started)
+			h2fmi_multi_finish(fmi, &q[i]);
+}
+
 /* One or both CE0 queues. With two buses the caller owns the mutexes in
  * recovery order. Both prep lists go out before the first prep wait. Feed
  * the first row as soon as its payload is ready, so that one sequencer
  * can program while the CPU is packing the other bus's payload. Both
  * deselects precede collection.
  */
-static void h2fmi_run_queues(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned int buses)
+static void h2fmi_run_queues(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned int buses,
+			     void (*prepare)(void *), void *ctx)
 {
-	unsigned int i, row, rows = 0;
+	unsigned int i, row;
 	int ret;
 
 	for (;;) {
@@ -2977,35 +3162,14 @@ static void h2fmi_run_queues(struct h2fmi *fmi, struct h2fmi_batch *q, unsigned 
 			return;
 		}
 	}
-	for (i = 0; i < buses; i++) {
-		q[i].start = ktime_get();
-		q[i].error = h2fmi_multi_stage(fmi, &q[i]);
-		if (!q[i].error) {
-			q[i].started = true;
-			h2fmi_multi_prep(fmi, &q[i]);
-		}
+	if (buses == 2) {
+		q[0].peer = &q[1];
+		q[1].peer = &q[0];
 	}
-	for (i = 0; i < buses; i++) {
-		if (q[i].error)
-			continue;
-		h2fmi_pack_payload(&q[i]);
-		q[i].error = h2fmi_multi_prep_done(fmi, &q[i]);
-		if (!q[i].error) {
-			h2fmi_multi_payload(fmi, &q[i]);
-			h2fmi_multi_row(&q[i], 0);
-			rows = max(rows, q[i].n);
-		}
-	}
-	for (row = 1; row < rows; row++)
-		for (i = 0; i < buses; i++)
-			if (row < q[i].n && !q[i].error)
-				h2fmi_multi_row(&q[i], row);
-	for (i = 0; i < buses; i++)
-		if (!q[i].error)
-			h2fmi_seq_push(&q[i], SEQ_CMD, SEQ_SELECT);
-	for (i = 0; i < buses; i++)
-		if (q[i].started)
-			h2fmi_multi_finish(fmi, &q[i]);
+	h2fmi_multi_submit(fmi, q, buses);
+	if (prepare)
+		prepare(ctx);
+	h2fmi_multi_wait(fmi, q, buses);
 	if (buses == 2) {
 		h2fmi_count_overlap(&q[0].time, &q[1].time);
 		mutex_unlock(&q[1].b->lock);
@@ -3020,13 +3184,14 @@ failed:
 
 static void h2fmi_run_one(struct h2fmi *fmi, struct h2fmi_batch *q)
 {
-	if (q->n > 1)
-		h2fmi_run_queues(fmi, q, 1);
+	if (q->n && h2fmi_multi_program_enabled(q->b))
+		h2fmi_run_queues(fmi, q, 1, NULL, NULL);
 	else
 		h2fmi_singles(fmi, q);
 }
 
-static void h2fmi_program_round(struct h2fmi *fmi, struct h2fmi_batch *q)
+static void h2fmi_program_round(struct h2fmi *fmi, struct h2fmi_batch *q,
+				void (*prepare)(void *), void *ctx)
 {
 	unsigned int single;
 	struct h2fmi_bus_work w;
@@ -3036,8 +3201,9 @@ static void h2fmi_program_round(struct h2fmi *fmi, struct h2fmi_batch *q)
 		h2fmi_run_one(fmi, &q[1]);
 		return;
 	}
-	if (q[0].n > 1 && q[1].n > 1) {
-		h2fmi_run_queues(fmi, q, 2);
+	if ((q[0].n > 1 && q[1].n > 1) ||
+	    (h2fmi_multi_program_enabled(q[0].b) && h2fmi_multi_program_enabled(q[1].b))) {
+		h2fmi_run_queues(fmi, q, 2, prepare, ctx);
 		return;
 	}
 
@@ -3061,7 +3227,7 @@ static void h2fmi_program_round(struct h2fmi *fmi, struct h2fmi_batch *q)
 }
 
 static void h2fmi_queue_pages(struct h2fmi *fmi, struct apple_ppn_program *pages,
-			      unsigned int n)
+			      unsigned int n, void (*prepare)(void *), void *ctx)
 {
 	unsigned int cursor[H2FMI_BUSES] = { };
 	bool stopped[H2FMI_BUSES] = { };
@@ -3074,6 +3240,7 @@ static void h2fmi_queue_pages(struct h2fmi *fmi, struct apple_ppn_program *pages
 			struct h2fmi_bus *b = &fmi->bus[bus];
 			unsigned int depth = h2fmi_multi_program_enabled(b) ? b->queue_depth : 1;
 
+			q[bus].fmi = fmi;
 			q[bus].b = b;
 			while (cursor[bus] < n && q[bus].n < depth) {
 				struct apple_ppn_program *p = &pages[cursor[bus]++];
@@ -3086,7 +3253,8 @@ static void h2fmi_queue_pages(struct h2fmi *fmi, struct apple_ppn_program *pages
 					q[bus].page[q[bus].n++] = p;
 			}
 		}
-		h2fmi_program_round(fmi, q);
+		h2fmi_program_round(fmi, q, prepare, ctx);
+		prepare = NULL;
 		for (bus = 0; bus < H2FMI_BUSES; bus++)
 			for (i = 0; i < q[bus].n; i++)
 				if (q[bus].page[i]->ret)
@@ -3095,8 +3263,8 @@ static void h2fmi_queue_pages(struct h2fmi *fmi, struct apple_ppn_program *pages
 }
 
 /* K5b queues both buses. K5a remains the individual-program fallback. */
-static int h2fmi_ppn_program_pages(void *priv, struct apple_ppn_program *pages,
-				   unsigned int n)
+static int h2fmi_ppn_program_prepare(void *priv, struct apple_ppn_program *pages,
+				     unsigned int n, void (*prepare)(void *), void *ctx)
 {
 	struct h2fmi *fmi = priv;
 	ktime_t start = ktime_get();
@@ -3119,7 +3287,7 @@ static int h2fmi_ppn_program_pages(void *priv, struct apple_ppn_program *pages,
 		return ret;
 	}
 	if (h2fmi_multi_program_enabled(&fmi->bus[0]) || h2fmi_multi_program_enabled(&fmi->bus[1])) {
-		h2fmi_queue_pages(fmi, pages, n);
+		h2fmi_queue_pages(fmi, pages, n, prepare, ctx);
 	} else if (on == (BIT(0) | BIT(1)) && READ_ONCE(parallel_buses) && fmi->wq) {
 		struct h2fmi_bus_work w = { .fmi = fmi, .pages = pages, .n = n, .bus = 1 };
 
@@ -3150,6 +3318,11 @@ static int h2fmi_ppn_program_pages(void *priv, struct apple_ppn_program *pages,
 	xfer_stripe_us += us;
 	spin_unlock(&h2fmi_stats_lock);
 	return ret;
+}
+
+static int h2fmi_ppn_program_pages(void *priv, struct apple_ppn_program *pages, unsigned int n)
+{
+	return h2fmi_ppn_program_prepare(priv, pages, n, NULL, NULL);
 }
 
 static void h2fmi_destroy_wq(void *wq)
@@ -3227,13 +3400,16 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	fmi->ppn_ops.program_page = h2fmi_ppn_program;
 	fmi->ppn_ops.status_only = h2fmi_ppn_status_only;
 	fmi->ppn_ops.program_pages = h2fmi_ppn_program_pages;
+	fmi->ppn_ops.program_pages_prepare = h2fmi_ppn_program_prepare;
 	/*
 	 * Erase follows the discovered geometry. SFTL verifies every erased
 	 * block blank in both views and checks its accounting before reuse.
 	 */
-	if (!fmi->no_erase && h2fmi_erase_geometry_valid(g))
+	if (!fmi->no_erase && h2fmi_erase_geometry_valid(g)) {
 		fmi->ppn_ops.erase_block = h2fmi_ppn_erase;
-	else
+		if (g->blocks == H2FMI_N42_BLOCKS && g->caus == 2)
+			fmi->ppn_ops.erase_lanes = h2fmi_erase_lanes;
+	} else
 		dev_info(fmi->dev,
 			 "PPN geometry %u CAUs x %u blocks x %u pages: erase disabled; reclamation stays off\n",
 			 g->caus, g->blocks, g->pages);
@@ -3540,9 +3716,8 @@ static void h2fmi_seq_init(struct platform_device *pdev, struct h2fmi *fmi, unsi
 	b->queue = dmam_alloc_coherent(dev, sizeof(*b->queue), &b->queue_bus, GFP_KERNEL);
 	if (!b->queue)
 		goto fallback;
-	b->queue_data = dmam_alloc_attrs(dev, b->queue_depth * APPLE_PPN_PAGE_SIZE,
-					 &b->data_bus, GFP_KERNEL, DMA_ATTR_WRITE_COMBINE);
-	if (!b->queue_data)
+	b->tx_desc = dmam_alloc_coherent(dev, 0x400, &b->tx_desc_bus, GFP_KERNEL);
+	if (!b->tx_desc)
 		goto fallback;
 	dev_info(dev, "bus %u: PPN program queue %u rows, sequencer clock %u Hz\n",
 		 bus, b->queue_depth, b->seq_clock);

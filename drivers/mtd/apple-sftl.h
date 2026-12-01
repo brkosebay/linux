@@ -77,7 +77,7 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 			  apple_sftl_copy_chunk copy, void *priv);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
-#define APPLE_SFTL_WRITE_MAX 256	/* 4 KiB logical pages, 64 NAND pages */
+#define APPLE_SFTL_WRITE_MAX 1024	/* 4 MiB of 4 KiB logical pages */
 int apple_sftl_write_multi(struct apple_sftl *sftl, u32 logical_page,
 			   const u8 *data, unsigned int count);
 int apple_sftl_flush(struct apple_sftl *sftl);

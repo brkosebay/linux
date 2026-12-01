@@ -56,6 +56,8 @@ struct apple_ppn_ops {
 	 */
 	int (*erase_block)(void *priv, unsigned int bus, unsigned int cau,
 			   unsigned int block);
+	/* Optional N42 normal-view erase, serial per bus and parallel across buses. */
+	int (*erase_lanes)(void *priv, unsigned int block, u16 lanes, unsigned long deadline);
 	/* Optional, read at every use. True: program and erase are judged by
 	 * the package's status alone, with no read-back (the provider's
 	 * verify switch is off). The caller then also skips its own blank
@@ -68,6 +70,11 @@ struct apple_ppn_ops {
 	 * failure on a bus its later pages are not attempted (-ECANCELED).
 	 * Returns 0, or the error of the first failed page in array order.
 	 */
+	/* As program_pages, with an optional CPU-only preparation callback
+	 * between hardware submit and wait. It can be omitted on fallback.
+	 */
+	int (*program_pages_prepare)(void *priv, struct apple_ppn_program *pages,
+				     unsigned int n, void (*prepare)(void *), void *ctx);
 	int (*program_pages)(void *priv, struct apple_ppn_program *pages,
 			     unsigned int n);
 };

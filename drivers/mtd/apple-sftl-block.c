@@ -310,6 +310,11 @@ out:
 }
 #endif
 
+static struct page *sftl_buffer_page(void *addr)
+{
+	return is_vmalloc_addr(addr) ? vmalloc_to_page(addr) : virt_to_page(addr);
+}
+
 static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int count)
 {
 	struct page **pages = sftl->write_source;
@@ -332,8 +337,14 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 	 * block bounce buffer before it is packed into the two bus DMAs.
 	 */
 	if (count >= APPLE_PPN_PAGE_SIZE / SFTL_LOGICAL_BYTES) {
-		for (i = 0; i < count && pages[i]; i++)
-			;
+		for (i = 0; i < count; i++) {
+			if (pages[i])
+				continue;
+			if (PAGE_SIZE != SFTL_LOGICAL_BYTES || !PAGE_ALIGNED(sftl->buffer))
+				break;
+			/* RMW and split chunks already live in the bounce buffer. */
+			pages[i] = sftl_buffer_page(sftl->buffer + i * SFTL_LOGICAL_BYTES);
+		}
 		if (i == count)
 			mapped = vm_map_ram(pages, count, NUMA_NO_NODE);
 	}
@@ -341,7 +352,7 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 		data = mapped;
 	} else {
 		for (i = 0; i < count; i++)
-			if (pages[i])
+			if (pages[i] && pages[i] != sftl_buffer_page(sftl->buffer + i * SFTL_LOGICAL_BYTES))
 				memcpy_from_page(sftl->buffer + i * SFTL_LOGICAL_BYTES,
 						 pages[i], 0, SFTL_LOGICAL_BYTES);
 	}
@@ -352,7 +363,7 @@ static int sftl_write_pages(struct sftl_disk *sftl, u32 first, unsigned int coun
 }
 
 /* Preserve untouched sectors at both ends and collect up to one
- * 1 MiB batch (64 physical programs) per call. Request segments can
+ * 4 MiB request (256 physical programs) per call. Request segments can
  * split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
