@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/n42-boost.h>
 
 #define ADC_CTL			0x48
 #define ADC_START		BIT(5)
@@ -20,6 +21,8 @@ struct d1972_temp {
 	struct completion done;
 	u8 flags;
 	bool uncertain;
+	unsigned long last_junction_log;
+	bool logged_junction;
 };
 
 static const struct {
@@ -54,7 +57,6 @@ static int d1972_adc_read(struct d1972_temp *sensor, unsigned int ch, int *raw)
 	u8 result[2];
 	int ret, finish;
 
-	guard(mutex)(&sensor->lock);
 	/* A timed-out start may complete later. Its IRQ cannot be associated
 	 * with a subsequent request. Keep the ADC offline on an ambiguous I/O.
 	 */
@@ -103,19 +105,36 @@ static int d1972_temp_read(struct device *dev, enum hwmon_sensor_types type,
 	struct d1972_temp *sensor = dev_get_drvdata(dev);
 	unsigned int ch = d1972_channels[channel].channel, trim;
 	u8 buf[2];
+	ktime_t sampled;
 	int raw, ret;
 
+	guard(mutex)(&sensor->lock);
+	sampled = ktime_get_boottime();
 	ret = d1972_adc_read(sensor, ch, &raw);
-	if (ret)
+	if (ret) {
+		if (ch == 0x08 || sensor->uncertain)
+			n42_boost_sample(N42_PMU, 0, 0);
 		return ret;
+	}
 	if (ch == 0x08) {
 		ret = regmap_bulk_read(sensor->map, 0x5a, buf, sizeof(buf));
-		if (ret)
+		if (ret) {
+			n42_boost_sample(N42_PMU, 0, 0);
 			return ret;
+		}
 		trim = (buf[0] << 4) | (buf[1] & 15);
 		if (trim < 1000 || trim > 1100)
 			trim = 1048;
 		*val = 26000 - 330 * (raw - (int)trim);
+		if (!sensor->logged_junction ||
+		    time_after_eq(jiffies, sensor->last_junction_log + 60 * HZ)) {
+			dev_info(dev, "TP0p (TP0j) %ld mC, ADC %d\n", *val, raw);
+			sensor->last_junction_log = jiffies;
+			sensor->logged_junction = true;
+		}
+		/* A conversion pinned to either ADC rail has no usable junction reading. */
+		n42_boost_sample(N42_PMU, *val, raw && raw != 4095 ?
+				 ktime_add_ms(sampled, 5000) : 0);
 		return 0;
 	}
 	if (ch >= 0x12) {
@@ -162,6 +181,11 @@ static const struct hwmon_chip_info d1972_chip = {
 	.info = d1972_info,
 };
 
+static void d1972_invalidate(void *unused)
+{
+	n42_boost_sample(N42_PMU, 0, 0);
+}
+
 static int d1972_temp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev, *hwmon;
@@ -190,6 +214,9 @@ static int d1972_temp_probe(struct platform_device *pdev)
 					IRQF_ONESHOT, "d1972-adc", sensor);
 	if (ret)
 		return dev_err_probe(dev, ret, "ADC completion IRQ\n");
+	ret = devm_add_action_or_reset(dev, d1972_invalidate, NULL);
+	if (ret)
+		return ret;
 	hwmon = devm_hwmon_device_register_with_info(dev, "d1972_temp", sensor,
 						     &d1972_chip, NULL);
 	return PTR_ERR_OR_ZERO(hwmon);

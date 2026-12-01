@@ -10,6 +10,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
+#include <linux/soc/apple/n42-boost.h>
 #include <linux/workqueue.h>
 
 #define BANK_STRIDE	0x40
@@ -46,9 +47,24 @@ static const char * const labels[] = {
 	"TH0h", "TH1h", "TH2h", "TH3h", "TH4h", "TH5h", "TH6h", "TH7h",
 };
 
+static int apple_die_average(struct die_bank *b, long *val)
+{
+	s64 mc;
+
+	if (!b->sampled || !(b->control & STATS) || b->count <= 0)
+		return -ENODATA;
+	mc = div_s64((s64)(b->sum / b->count) * 1000, 64);
+	if (mc < INT_MIN || mc > INT_MAX)
+		return -ERANGE;
+	*val = mc;
+	return 0;
+}
+
 static void apple_die_sample(struct work_struct *work)
 {
 	struct apple_die *die = container_of(to_delayed_work(work), struct apple_die, work);
+	struct die_bank *avg = &die->banks[0];
+	long mc;
 	int i;
 
 	mutex_lock(&die->lock);
@@ -77,6 +93,10 @@ static void apple_die_sample(struct work_struct *work)
 		writel(b->control, base + CTL0);
 		b->sampled = ktime_get_boottime();
 	}
+	if (apple_die_average(avg, &mc))
+		n42_boost_sample(N42_DIE, 0, 0);
+	else
+		n42_boost_sample(N42_DIE, mc, ktime_add_ms(avg->sampled, WINDOW_MS));
 	schedule_delayed_work(&die->work, msecs_to_jiffies(WINDOW_MS));
 	mutex_unlock(&die->lock);
 }
@@ -129,8 +149,7 @@ static int apple_die_read(struct device *dev, enum hwmon_sensor_types type,
 		raw = b->bk & 0xffff;
 		break;
 	case 1:
-		raw = b->sum / b->count;
-		break;
+		return apple_die_average(b, val);
 	default:
 		raw = (s32)b->bk1 >> 16;
 		break;
@@ -233,6 +252,7 @@ static int apple_die_stop(struct device *dev)
 	if (!die->running)
 		return 0;
 	die->running = false;
+	n42_boost_sample(N42_DIE, 0, 0);
 	for (i = 0; i < ARRAY_SIZE(die->banks); i++) {
 		writel(die->banks[i].initial[0], die->base + i * BANK_STRIDE + CTL0);
 		die->banks[i].sampled = 0;
