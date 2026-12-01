@@ -19,6 +19,7 @@
 #include <linux/pinctrl/pinctrl.h>
 #include <linux/pinctrl/pinmux.h>
 #include <linux/platform_device.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
@@ -192,7 +193,16 @@ static int apple_s5l8940x_gpio_pinctrl_get_group_pins(struct pinctrl_dev *pctlde
     return 0;
 }
 
+static void apple_s5l8940x_gpio_pin_dbg_show(struct pinctrl_dev *pctldev,
+                                             struct seq_file *s, unsigned int pin)
+{
+    struct apple_s5l8940x_gpio_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
+
+    seq_printf(s, " cfg=%08x", apple_s5l8940x_gpio_get_reg(pctl, pin));
+}
+
 static const struct pinctrl_ops apple_s5l8940x_gpio_pinctrl_ops = {
+    .pin_dbg_show = apple_s5l8940x_gpio_pin_dbg_show,
     .get_groups_count = apple_s5l8940x_gpio_pinctrl_get_groups_count,
     .get_group_name = apple_s5l8940x_gpio_pinctrl_get_group_name,
     .get_group_pins = apple_s5l8940x_gpio_pinctrl_get_group_pins,
