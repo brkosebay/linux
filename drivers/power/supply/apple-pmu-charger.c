@@ -34,9 +34,12 @@
  * The rules this file keeps:
  *  - 0x3d is the only register it writes.  pmu_chg_write() refuses any
  *    other.  It never reads 0x01..0x09: those clear on read.
- *  - It writes nothing until armed (module parameter, default off); until
- *    then it logs what it would do.  Disarming puts back the value it found
- *    at probe.
+ *  - It writes nothing until armed; until then it logs what it would do.
+ *    The armed module parameter defaults to the chip's arm_default: on for
+ *    the D1972 (iPhone 5: on a Mac port it drained -476 mA at iBEC's 100 mA
+ *    until the battery died, and charged +440..+600 mA armed, 2026-12-01),
+ *    off for the D1946 until it is tested there.  Disarming puts back the
+ *    value it found at probe.
  *  - Above 45 C on the battery gauge it drops to 100 mA, and stays there
  *    until below 40 C. Missing/failed temperature also selects this fallback.
  *    iBEC's charge table ends at 45 C. This is derating, not charge inhibition.
@@ -91,6 +94,7 @@ struct pmu_chg_chip {
 	u8 (*ma_to_code)(unsigned int ma);
 	unsigned int (*code_to_ma)(u8 code);
 	bool temp_guard;
+	bool arm_default;	/* armed unless the armed parameter says otherwise */
 };
 
 /* D1946: iBEC's encoding, 0x9ff0c618..0x9ff0c662 (register 0x3d) */
@@ -161,11 +165,19 @@ static const struct pmu_chg_chip pmu_chg_d1972 = {
 	.ma_to_code = d1972_ma_to_code,
 	.code_to_ma = d1972_code_to_ma,
 	.temp_guard = true,
+	.arm_default = true,
 };
 
-static bool armed;
-module_param(armed, bool, 0644);
-MODULE_PARM_DESC(armed, "write PMU USB ILIM register (default off: log only)");
+static int armed = -1;
+module_param(armed, int, 0644);
+MODULE_PARM_DESC(armed, "write PMU USB ILIM register: 1 on, 0 log only, -1 the chip's default (D1972 on, D1946 off)");
+
+static bool pmu_chg_armed(const struct pmu_chg_chip *chip)
+{
+	int a = READ_ONCE(armed);
+
+	return a < 0 ? chip->arm_default : a != 0;
+}
 
 static int max_input_ma = ILIM_DEFAULT_MA;
 module_param(max_input_ma, int, 0644);
@@ -353,7 +365,7 @@ static void pmu_chg_schedule(struct pmu_chg *c)
 static void pmu_chg_work(struct work_struct *w)
 {
 	struct pmu_chg *c = container_of(to_delayed_work(w), struct pmu_chg, work);
-	bool is_armed = READ_ONCE(armed), online, changed = false;
+	bool is_armed = pmu_chg_armed(c->chip), online, changed = false;
 	u8 st, cur, target;
 
 	mutex_lock(&c->lock);
@@ -511,7 +523,7 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: 0x%02x = 0x%02x (%u mA) at probe, VBUS %s, %s\n",
 		 chip->name, chip->ilim_reg, c->probe_code,
 		 chip->code_to_ma(c->probe_code),
-		 c->online ? "on" : "off", armed ? "armed" : "disarmed (log only)");
+		 c->online ? "on" : "off", pmu_chg_armed(chip) ? "armed" : "disarmed (log only)");
 	return 0;
 }
 
