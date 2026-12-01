@@ -7451,7 +7451,10 @@ verify_error:
 	if (gc) {
 		bool blank;
 
-		/* A status-only erase must not hide a still-recoverable fallback. */
+		/* sftl_erase_verified checked every lane's erase status before
+		 * the second verification pass. Probe both ends of the old site
+		 * before publishing the replacement checkpoint.
+		 */
 		ret = sftl_blank_ends(sftl, old_site, &blank);
 		if (ret)
 			goto failed;
