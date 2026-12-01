@@ -5530,9 +5530,8 @@ static int sftl_check_move(struct apple_sftl *sftl, u32 address, const u8 *page,
 		    memcmp(oob, sftl->oob, APPLE_PPN_OOB_SIZE))
 			goto failed;
 	}
-	/* The same lock spans source lookup, program, readback and map
-	 * publication. A foreground overwrite can only precede or follow
-	 * this group, never slip between the recheck and publication.
+	/* verify=0 trusts program status for the destination. Both modes
+	 * recheck the source mapping under the lock before publication.
 	 */
 	for (i = 0; i < 4; i++) {
 		u32 key = get_unaligned_le32(oob + i * SFTL_META + 8);
