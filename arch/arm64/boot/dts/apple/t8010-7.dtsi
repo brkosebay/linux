@@ -336,6 +336,19 @@
 	};
 };
 
+&spi3 {
+	status = "okay";
+
+	fingerprint@0 {
+		compatible = "apple,d101-mesa-spi";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpha;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <85 IRQ_TYPE_EDGE_BOTH>;
+	};
+};
+
 &sio {
 	status = "okay";
 };
