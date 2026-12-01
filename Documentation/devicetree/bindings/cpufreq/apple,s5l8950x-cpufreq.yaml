@@ -20,8 +20,10 @@ properties:
     const: apple,s5l8950x-cpufreq
 
   reg:
-    description: AMC register window
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: AMC register window
+      - description: Read-only chip ID fuse window for validating turbo voltages
 
   clocks:
     description: 24 MHz PLL reference clock
