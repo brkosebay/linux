@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct device;
+struct page;
 struct apple_ppn_access;
 
 #define APPLE_PPN_PAGE_SIZE 16384
@@ -16,6 +17,7 @@ struct apple_ppn_access;
 struct apple_ppn_read {
 	unsigned int bus, cau, block, page;
 	u8 *data, *oob;
+	struct page *target[4]; /* optional direct 4 KiB destinations */
 	u8 status;	/* raw PPN status, including refresh, retirement and clean */
 	int ret;
 };
@@ -47,6 +49,11 @@ struct apple_ppn_ops {
 	/* Optional live capability check for providers with a runtime switch. */
 	bool (*read_pages_enabled)(void *priv);
 	int (*read_pages)(void *priv, struct apple_ppn_read *pages, unsigned int n);
+	/* N42 direct read. After submit, the issuing thread can scatter a
+	 * previous, completed command while this command owns its DMA pages.
+	 */
+	int (*read_pages_overlap)(void *priv, struct apple_ppn_read *pages, unsigned int n,
+				  void (*scatter)(void *), void *ctx);
 	/* Normal-view scan with canonical single-page status/error semantics. */
 	int (*read_scan_pages)(void *priv, struct apple_ppn_read *pages, unsigned int n);
 	/* Optional. Caller owns the complete physical erase extent in all views.

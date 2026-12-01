@@ -152,9 +152,49 @@ static int sftl_read_single_request(struct sftl_disk *sftl, struct request *requ
  */
 struct sftl_read_target {
 	struct bio *bio;
+	struct page *direct;
 	struct bvec_iter iter;
 	unsigned int offset, length;
 };
+
+static struct page *sftl_direct_page(void *priv, unsigned int index)
+{
+	struct sftl_read_target *targets = priv;
+
+	return targets[index].direct;
+}
+
+/* A bio can refer to the same physical page more than once. Keep all
+ * aliases on the bounce path, including aliases of a partial segment.
+ */
+static void sftl_read_destinations(struct request *rq, struct sftl_read_target *targets,
+				   unsigned int n)
+{
+	DEFINE_XARRAY(seen);
+	struct req_iterator ri;
+	struct bio_vec bv;
+	unsigned int i;
+
+	rq_for_each_segment(bv, rq, ri) {
+		unsigned long pfn = page_to_pfn(bv.bv_page);
+		void *entry = xa_mk_value(xa_load(&seen, pfn) ? 2 : 1);
+
+		if (xa_is_err(xa_store(&seen, pfn, entry, GFP_NOIO)))
+			goto out;
+	}
+	for (i = 0; i < n; i++) {
+		struct sftl_read_target *t = &targets[i];
+
+		if (t->offset || t->length != 4096 || PAGE_SIZE != 4096)
+			continue;
+		bv = bio_iter_iovec(t->bio, t->iter);
+		if (!bv.bv_offset && bv.bv_len == 4096 &&
+		    xa_load(&seen, page_to_pfn(bv.bv_page)) == xa_mk_value(1))
+			t->direct = bv.bv_page;
+	}
+out:
+	xa_destroy(&seen);
+}
 
 static void sftl_copy_read_chunk(void *priv, unsigned int index, const u8 *data)
 {
@@ -238,7 +278,10 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 		left -= length;
 		offset = 0;
 	}
-	ret = apple_sftl_read_multi(sftl->ftl, logical, n, sftl_copy_read_chunk, targets);
+	if (sftl->provider->ops->read_pages_overlap)
+		sftl_read_destinations(request, targets, n);
+	ret = apple_sftl_read_targets(sftl->ftl, logical, n, sftl_copy_read_chunk,
+				      sftl_direct_page, targets);
 out:
 	kvfree(logical);
 	kvfree(targets);

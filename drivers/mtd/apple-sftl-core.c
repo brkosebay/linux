@@ -384,7 +384,7 @@ struct apple_sftl {
 	 */
 	u8 *rcache;
 	/* DMA-mappable row buffers, grown on demand under lock. */
-	u8 *read_data[2 * APPLE_PPN_READ_MAX_PER_BUS];
+	u8 *read_data[4 * APPLE_PPN_READ_MAX_PER_BUS];
 	u8 rcache_oob[APPLE_PPN_OOB_SIZE];
 	u32 rcache_addr;
 	struct apple_ppn_program stripe_prog[SFTL_STRIPE_MAX];
@@ -3466,8 +3466,8 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_sftl_read);
 
-/* Adjacent logical destinations in a single mapped row. The physical key sorts by bus, then by packed
- * row (CAU, block, page). N42 has one CE per bus and no host plane field.
+/* Adjacent logical destinations in a single mapped row. The physical key sorts by bus, then by
+ * block and page, alternating CAUs for the same page index. N42 has one CE per bus and no host plane field.
  */
 struct sftl_read_ref {
 	u16 bus, cau, block, page;
@@ -3481,11 +3481,11 @@ static int sftl_cmp_read_ref(const void *a, const void *b)
 
 	if (x->bus != y->bus)
 		return (int)x->bus - y->bus;
-	if (x->cau != y->cau)
-		return (int)x->cau - y->cau;
 	if (x->block != y->block)
 		return (int)x->block - y->block;
-	return (int)x->page - y->page;
+	if (x->page != y->page)
+		return (int)x->page - y->page;
+	return (int)x->cau - y->cau;
 }
 
 struct sftl_read_slot {
@@ -3501,7 +3501,8 @@ struct sftl_read_range {
  * its data and OOB, including chunks far apart in the original request.
  */
 static int sftl_collect_rows(struct sftl_read_range *range, const struct sftl_read_ref *refs,
-			     struct apple_ppn_read *pages, struct sftl_read_slot *slots, u8 **buffers)
+			     struct apple_ppn_read *pages, struct sftl_read_slot *slots, u8 **buffers,
+			     apple_sftl_read_target target, void *priv)
 {
 	unsigned int n = 0;
 
@@ -3519,7 +3520,21 @@ static int sftl_collect_rows(struct sftl_read_range *range, const struct sftl_re
 		p->block = r->block;
 		p->page = r->page;
 		p->oob = slot->oob;
-		if (!buffers[n]) {
+		memset(p->target, 0, sizeof(p->target));
+		if (target) {
+			unsigned int seen = 0, k, c;
+
+			for (k = slot->first; k < slot->end; k++)
+				for (c = 0; c < refs[k].chunks; c++) {
+					unsigned int piece = refs[k].chunk + c;
+
+					p->target[piece] = seen & BIT(piece) ? NULL :
+							   target(priv, refs[k].index + c);
+					seen |= BIT(piece);
+				}
+		}
+		if ((!p->target[0] || !p->target[1] || !p->target[2] || !p->target[3]) &&
+		    !buffers[n]) {
 			buffers[n] = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_NOIO);
 			if (!buffers[n])
 				return -ENOMEM;
@@ -3559,16 +3574,42 @@ static int sftl_scatter_rows(struct apple_sftl *sftl, const struct sftl_read_ref
 					return SFTL_BAD(sftl, -EBADMSG,
 							"read: logical page %u has meta %16ph",
 							logical[index], meta);
-				copy(priv, index, p->data + chunk * SFTL_CHUNK);
+				if (!p->target[chunk])
+					copy(priv, index, p->data + chunk * SFTL_CHUNK);
 			}
 		}
 	}
 	return 0;
 }
 
-int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
-			  apple_sftl_copy_chunk copy, void *priv)
+struct sftl_completed_read {
+	struct apple_sftl *sftl;
+	struct sftl_read_ref *refs;
+	struct apple_ppn_read *pages;
+	struct sftl_read_slot *slots;
+	const u32 *logical;
+	apple_sftl_copy_chunk copy;
+	void *priv;
+	unsigned int n;
+	int ret;
+};
+
+static void sftl_scatter_completed(void *priv)
 {
+	struct sftl_completed_read *done = priv;
+
+	if (!done->n)
+		return;
+	done->ret = sftl_scatter_rows(done->sftl, done->refs, done->pages, done->slots,
+				      done->n, done->logical, done->copy, done->priv);
+	done->n = 0;
+}
+
+int apple_sftl_read_targets(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
+			    apple_sftl_copy_chunk copy, apple_sftl_read_target target, void *priv)
+{
+	struct sftl_completed_read done = { .sftl = sftl, .logical = logical, .copy = copy, .priv = priv };
+	unsigned int banks, bank = 0;
 	struct sftl_read_range bus[2] = {};
 	struct apple_ppn_read *pages = NULL;
 	struct sftl_read_slot *slots = NULL;
@@ -3635,39 +3676,65 @@ int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned 
 	bus[1].next = bus[0].end;
 	bus[1].end = used;
 	cap = min(used, 2U * APPLE_PPN_READ_MAX_PER_BUS);
-	pages = kvcalloc(cap, sizeof(*pages), GFP_NOIO);
-	slots = kvmalloc_array(cap, sizeof(*slots), GFP_NOIO);
+	banks = sftl->ppn->ops->read_pages_overlap &&
+		max(bus[0].end, bus[1].end - bus[1].next) > APPLE_PPN_READ_MAX_PER_BUS ? 2 : 1;
+	if (!sftl->ppn->ops->read_pages_overlap)
+		target = NULL;
+	done.refs = refs;
+	pages = kvcalloc(cap * banks, sizeof(*pages), GFP_NOIO);
+	slots = kvmalloc_array(cap * banks, sizeof(*slots), GFP_NOIO);
 	if (!pages || !slots) {
 		ret = -ENOMEM;
 		goto out;
 	}
 	while (bus[0].next < bus[0].end || bus[1].next < bus[1].end) {
+		unsigned int off = bank * cap;
 		int n0, n1;
 
-		n0 = sftl_collect_rows(&bus[0], refs, pages, slots, sftl->read_data);
+		n0 = sftl_collect_rows(&bus[0], refs, pages + off, slots + off,
+				       sftl->read_data + off, target, priv);
 		if (n0 < 0) {
 			ret = n0;
 			break;
 		}
-		n1 = sftl_collect_rows(&bus[1], refs, pages + n0, slots + n0,
-				       sftl->read_data + n0);
+		n1 = sftl_collect_rows(&bus[1], refs, pages + off + n0, slots + off + n0,
+				       sftl->read_data + off + n0, target, priv);
 		if (n1 < 0) {
 			ret = n1;
 			break;
 		}
-		ret = apple_sftl_provider_read_pages(sftl->ppn, pages, n0 + n1);
-		if (ret)
+		if (sftl->ppn->ops->read_pages_overlap)
+			ret = sftl->ppn->ops->read_pages_overlap(sftl->ppn->priv, pages + off, n0 + n1,
+								 done.n ? sftl_scatter_completed : NULL, &done);
+		else
+			ret = apple_sftl_provider_read_pages(sftl->ppn, pages + off, n0 + n1);
+		sftl_scatter_completed(&done); /* early provider failure can skip the callback */
+		if (ret || done.ret)
 			break;
-		ret = sftl_scatter_rows(sftl, refs, pages, slots, n0 + n1, logical, copy, priv);
-		if (ret)
-			break;
+		done.pages = pages + off;
+		done.slots = slots + off;
+		done.n = n0 + n1;
+		if (banks == 1) {
+			sftl_scatter_completed(&done);
+			if (done.ret)
+				break;
+		} else {
+			bank ^= 1;
+		}
 	}
+	sftl_scatter_completed(&done);
+	ret = done.ret ?: ret;
 out:
 	mutex_unlock(&sftl->lock);
 	kvfree(slots);
 	kvfree(pages);
 	kvfree(refs);
 	return ret;
+}
+int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
+			  apple_sftl_copy_chunk copy, void *priv)
+{
+	return apple_sftl_read_targets(sftl, logical, count, copy, NULL, priv);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_read_multi);
 

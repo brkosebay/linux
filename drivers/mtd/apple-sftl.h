@@ -73,6 +73,9 @@ void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
 /* Scatter a completed 4 KiB chunk to request slot @index. NULL means zeros. */
 typedef void (*apple_sftl_copy_chunk)(void *priv, unsigned int index, const u8 *data);
+typedef struct page *(*apple_sftl_read_target)(void *priv, unsigned int index);
+int apple_sftl_read_targets(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
+			    apple_sftl_copy_chunk copy, apple_sftl_read_target target, void *priv);
 int apple_sftl_read_multi(struct apple_sftl *sftl, const u32 *logical, unsigned int count,
 			  apple_sftl_copy_chunk copy, void *priv);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,

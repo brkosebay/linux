@@ -353,7 +353,8 @@ struct h2fmi_multi {
 	__le32 *desc[2];	/* data, metadata */
 	dma_addr_t desc_addr[2], meta_addr;
 	u8 *meta;
-	dma_addr_t data_addr[APPLE_PPN_READ_MAX_PER_BUS];
+	dma_addr_t data_addr[4 * APPLE_PPN_READ_MAX_PER_BUS];
+	u16 data_len[4 * APPLE_PPN_READ_MAX_PER_BUS];
 	u32 row[APPLE_PPN_READ_MAX_PER_BUS];
 };
 
@@ -1938,7 +1939,9 @@ struct h2fmi_read_job {
 	struct h2fmi *fmi;
 	struct h2fmi_bus *b;
 	struct apple_ppn_read *pages;
-	unsigned int n, next_dma, cmd_level, arg_level, results;
+	unsigned int n, segments, next_dma, cmd_level, arg_level, results;
+	void (*scatter)(void *);
+	void *scatter_ctx;
 	unsigned long deadline;
 	bool active[2];
 	int ret;
@@ -1953,7 +1956,7 @@ static void h2fmi_read_chain(struct h2fmi_read_job *j, unsigned int stream)
 	void __iomem *ch = j->fmi->cdma + CDMA_CH(j->b->dma_ch + stream);
 	__le32 *d = m->desc[stream];
 	u32 base = m->desc_addr[stream];
-	unsigned int count = stream ? 1 : min(j->n - j->next_dma, (unsigned int)CDMA_CHAIN_ROWS);
+	unsigned int count = stream ? 1 : min(j->segments - j->next_dma, (unsigned int)CDMA_CHAIN_ROWS);
 	unsigned int i;
 
 	for (i = 0; i < count; i++, d += CDMA_CMD_SIZE / sizeof(*d)) {
@@ -1963,8 +1966,8 @@ static void h2fmi_read_chain(struct h2fmi_read_job *j, unsigned int stream)
 			flags |= CDMA_CMD_LAST;
 		d[0] = cpu_to_le32(base + (i + 1) * CDMA_CMD_SIZE);
 		d[1] = cpu_to_le32(flags);
-		d[2] = cpu_to_le32(stream ? m->meta_addr : m->data_addr[j->next_dma++]);
-		d[3] = cpu_to_le32(stream ? j->n * H2FMI_PAGE_OOB : H2FMI_PAGE_DATA);
+		d[2] = cpu_to_le32(stream ? m->meta_addr : m->data_addr[j->next_dma]);
+		d[3] = cpu_to_le32(stream ? j->n * H2FMI_PAGE_OOB : m->data_len[j->next_dma++]);
 	}
 	d[1] = 0;
 	dma_wmb();
@@ -2002,7 +2005,7 @@ static int h2fmi_read_dma_poll(struct h2fmi_read_job *j, unsigned int stream)
 	if (!(csr & CDMA_CSR_HALTED))
 		return 0;
 	writel(CDMA_CSR_HALTED, ch + CDMA_CSR);
-	if (!stream && j->next_dma < j->n) {
+	if (!stream && j->next_dma < j->segments) {
 		h2fmi_read_chain(j, stream);
 		return 0;
 	}
@@ -2129,6 +2132,8 @@ static int h2fmi_read_sequence(struct h2fmi_read_job *j)
 		if (!i) {
 			h2fmi_read_dma_start(j, 0);
 			h2fmi_read_dma_start(j, 1);
+			if (j->scatter)
+				j->scatter(j->scatter_ctx);
 		}
 		ret = h2fmi_read_push(j, SEQ_CMD, SEQ_SELECT | BIT(H2FMI_CE));
 		if (!ret && i >= SEQ_DEPTH)
@@ -2161,7 +2166,7 @@ static void h2fmi_read_bus(struct h2fmi_read_job *j)
 	struct h2fmi_bus *b = j->b;
 	struct h2fmi_multi *m = b->multi;
 	struct h2fmi_ddr_state state;
-	unsigned int mapped = 0, i;
+	unsigned int i, k;
 	int ret;
 
 	ret = h2fmi_lock(j->fmi, b);
@@ -2177,13 +2182,31 @@ static void h2fmi_read_bus(struct h2fmi_read_job *j)
 		ret = h2fmi_page_row(&b->geometry, p->cau, p->block, p->page, &m->row[i]);
 		if (ret)
 			goto unmap;
-		m->data_addr[i] = dma_map_single(j->fmi->dev, p->data,
-						H2FMI_PAGE_DATA, DMA_FROM_DEVICE);
-		if (dma_mapping_error(j->fmi->dev, m->data_addr[i])) {
-			ret = -ENOMEM;
-			goto unmap;
+		if (!p->target[0] && !p->target[1] && !p->target[2] && !p->target[3]) {
+			dma_addr_t addr = dma_map_page(j->fmi->dev, virt_to_page(p->data),
+						      offset_in_page(p->data), H2FMI_PAGE_DATA, DMA_FROM_DEVICE);
+
+			if (dma_mapping_error(j->fmi->dev, addr)) {
+				ret = -ENOMEM;
+				goto unmap;
+			}
+			m->data_len[j->segments] = H2FMI_PAGE_DATA;
+			m->data_addr[j->segments++] = addr;
+			continue;
 		}
-		mapped++;
+		for (k = 0; k < 4; k++) {
+			u8 *bounce = p->data ? p->data + k * 4096 : NULL;
+			struct page *dest = p->target[k] ?: virt_to_page(bounce);
+			unsigned int off = p->target[k] ? 0 : offset_in_page(bounce);
+			dma_addr_t addr = dma_map_page(j->fmi->dev, dest, off, 4096, DMA_FROM_DEVICE);
+
+			if (dma_mapping_error(j->fmi->dev, addr)) {
+				ret = -ENOMEM;
+				goto unmap;
+			}
+			m->data_len[j->segments] = 4096;
+			m->data_addr[j->segments++] = addr;
+		}
 	}
 	h2fmi_save_ddr(b, &state);
 	ret = h2fmi_read_sequence(j);
@@ -2199,8 +2222,8 @@ static void h2fmi_read_bus(struct h2fmi_read_job *j)
 			memcpy(j->pages[i].oob, m->meta + i * H2FMI_PAGE_OOB, H2FMI_PAGE_OOB);
 	}
 unmap:
-	for (i = 0; i < mapped; i++)
-		dma_unmap_single(j->fmi->dev, m->data_addr[i], H2FMI_PAGE_DATA, DMA_FROM_DEVICE);
+	for (i = 0; i < j->segments; i++)
+		dma_unmap_page(j->fmi->dev, m->data_addr[i], m->data_len[i], DMA_FROM_DEVICE);
 unlock:
 	mutex_unlock(&b->lock);
 failed:
@@ -2227,7 +2250,8 @@ static bool h2fmi_multi_read_enabled(void *priv)
 	       !READ_ONCE(fmi->bus[0].sdr) && !READ_ONCE(fmi->bus[1].sdr);
 }
 
-static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
+static int h2fmi_ppn_read_overlap(void *priv, struct apple_ppn_read *pages, unsigned int n,
+				  void (*scatter)(void *), void *ctx)
 {
 	struct h2fmi *fmi = priv;
 	struct h2fmi_read_job jobs[H2FMI_BUSES] = {};
@@ -2243,7 +2267,8 @@ static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsign
 		struct h2fmi_read_job *j;
 
 		bus = p->bus;
-		if (bus >= H2FMI_BUSES || (i && pages[i - 1].bus > bus) || !p->data || !p->oob)
+		if (bus >= H2FMI_BUSES || (i && pages[i - 1].bus > bus) || !p->oob ||
+		    (!p->data && (!p->target[0] || !p->target[1] || !p->target[2] || !p->target[3])))
 			return -EINVAL;
 		j = &jobs[bus];
 		if (!j->n) {
@@ -2256,6 +2281,8 @@ static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsign
 		p->status = 0;
 		p->ret = -ECANCELED;
 	}
+	jobs[!jobs[0].n].scatter = scatter;
+	jobs[!jobs[0].n].scatter_ctx = ctx;
 	if (jobs[0].n && jobs[1].n) {
 		INIT_WORK_ONSTACK(&jobs[1].work, h2fmi_read_work);
 		queue_work(fmi->wq, &jobs[1].work);
@@ -2275,6 +2302,11 @@ static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsign
 	xfer_multi_read_us += ktime_us_delta(ktime_get(), start);
 	spin_unlock(&h2fmi_stats_lock);
 	return jobs[0].ret ?: jobs[1].ret;
+}
+
+static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
+{
+	return h2fmi_ppn_read_overlap(priv, pages, n, NULL, NULL);
 }
 
 /* A sequencer exception can end the data stream before every row has
@@ -3391,6 +3423,7 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		fmi->wq = NULL;
 	if (fmi->wq && h2fmi_read_dma_init(fmi)) {
 		fmi->ppn_ops.read_pages = h2fmi_ppn_read_pages;
+		fmi->ppn_ops.read_pages_overlap = h2fmi_ppn_read_overlap;
 		fmi->ppn_ops.read_scan_pages = h2fmi_ppn_read_scan_pages;
 		fmi->ppn_ops.read_pages_enabled = h2fmi_multi_read_enabled;
 	}
