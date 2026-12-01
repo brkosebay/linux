@@ -359,6 +359,7 @@ struct apple_sftl {
 	void *checkpoint_priv;
 	u32 footer_runs;
 	u64 append_base;
+	bool append_has_trim;
 	u8 *footer;
 	bool writer_prepared, reuse_scan_pending;
 	bool tolerated;
@@ -2658,25 +2659,11 @@ static int sftl_ios_block_compare(const void *a, const void *b)
 	return left->block < right->block ? -1 : left->block > right->block;
 }
 
-/* A trim chunk: s_cxt_replay_streams reads only the run's first chunk and
- * skips it when the read does not decode.
- */
-static int sftl_ios_trim(struct apple_sftl *sftl, u32 address)
+static int sftl_apply_trim(struct apple_sftl *sftl, const u8 *payload, u32 address)
 {
-	enum sftl_ios_page state;
-	unsigned int chunk;
-	const u8 *payload;
 	u32 count, offset;
 	int ret;
 
-	ret = sftl_ios_read(sftl, address, &state, &chunk, NULL);
-	if (ret)
-		return ret;
-	if (state != SFTL_IOS_META) {
-		sftl_trace(sftl, "ios replay: trim at %#x does not read (%d), skipped", address, state);
-		return 0;
-	}
-	payload = sftl->page + chunk * SFTL_CHUNK;
 	count = get_unaligned_le32(payload);
 	if (count > (SFTL_CHUNK - 4) / 8)
 		return SFTL_BAD(sftl, -EBADMSG, "ios replay: trim at %#x: %u ranges", address, count);
@@ -2691,6 +2678,25 @@ static int sftl_ios_trim(struct apple_sftl *sftl, u32 address)
 			return ret;
 	}
 	return 0;
+}
+
+/* A trim chunk: s_cxt_replay_streams reads only the run's first chunk and
+ * skips it when the read does not decode.
+ */
+static int sftl_ios_trim(struct apple_sftl *sftl, u32 address)
+{
+	enum sftl_ios_page state;
+	unsigned int chunk;
+	int ret;
+
+	ret = sftl_ios_read(sftl, address, &state, &chunk, NULL);
+	if (ret)
+		return ret;
+	if (state != SFTL_IOS_META) {
+		sftl_trace(sftl, "ios replay: trim at %#x does not read (%d), skipped", address, state);
+		return 0;
+	}
+	return sftl_apply_trim(sftl, sftl->page + chunk * SFTL_CHUNK, address);
 }
 
 /*
@@ -4576,6 +4582,7 @@ static void sftl_open_block(struct apple_sftl *sftl, u32 block)
 	sftl->append_capacity = sftl_slots(sftl, sftl->lanes[block]) - reserve;
 	sftl->append_position = 0;
 	sftl->append_base = sftl->sequence + 1;
+	sftl->append_has_trim = false;
 	sftl->footer_runs = 0;
 	memset(sftl->footer, 0, SFTL_FOOTER_BYTES);
 }
@@ -5308,8 +5315,16 @@ static int sftl_close_block(struct apple_sftl *sftl)
 	if (sftl->pool) {
 		sftl_set_role(sftl, block, SFTL_CLOSED_DATA);
 		sftl->block_flags[block] = meta[1];
-		__set_bit(block, sftl->pool->runtime_data);
-		sftl_retire_runtime(sftl, block);
+		if (sftl->append_has_trim) {
+			/* Zero valid data pages cannot retire a replayable trim.
+			 * GC can collect it through a verified replacement context.
+			 */
+			sftl->pool->media_kind[block] = SFTL_MEDIA_DATA_FOOTER;
+			__clear_bit(block, sftl->pool->runtime_data);
+		} else {
+			__set_bit(block, sftl->pool->runtime_data);
+			sftl_retire_runtime(sftl, block);
+		}
 	}
 	return 0;
 }
@@ -5388,20 +5403,30 @@ static void sftl_stamp_page_at(struct apple_sftl *sftl, u8 *oob, bool relocated,
 /* A page programmed at the append point (@address) goes into the map and
  * the block's summary; the block closes when it is full.
  */
-static int sftl_publish_page(struct apple_sftl *sftl, u32 address, const u8 *oob)
+static int sftl_publish_page(struct apple_sftl *sftl, u32 address, const u8 *oob,
+			     const u8 *page)
 {
 	unsigned int chunk;
 	int ret = 0;
 
-	for (chunk = 0; chunk < 4; chunk++) {
-		ret = sftl_replace(sftl, get_unaligned_le32(oob + chunk * SFTL_META + 8), 1,
-				   address + chunk);
-		if (ret) {
-			sftl->failed = true;
-			return ret;
+	if (get_unaligned_le32(oob + 8) == SFTL_TRIM) {
+		/* The writer follows the trim chunk with three pads. */
+		sftl->append_has_trim = true;
+		ret = sftl_apply_trim(sftl, page, address);
+	} else {
+		for (chunk = 0; chunk < 4; chunk++) {
+			ret = sftl_replace(sftl, get_unaligned_le32(oob + chunk * SFTL_META + 8),
+					   1, address + chunk);
+			if (ret)
+				break;
 		}
-		sftl_append_summary(sftl, oob + chunk * SFTL_META);
 	}
+	if (ret) {
+		sftl->failed = true;
+		return ret;
+	}
+	for (chunk = 0; chunk < 4; chunk++)
+		sftl_append_summary(sftl, oob + chunk * SFTL_META);
 	sftl->sequence += 4;
 	sftl->journal_sequence = sftl->sequence;
 	sftl->append_position += 4;
@@ -5494,7 +5519,7 @@ static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob,
 		if (ret)
 			return ret;
 	}
-	return sftl_publish_page(sftl, address, oob);
+	return sftl_publish_page(sftl, address, oob, page);
 }
 
 /* Gather live LBAs of a single GC victim or all given-up blocks, in logical order. */
@@ -6351,7 +6376,7 @@ completed:
 			}
 		}
 		for (k = 0; k < m; k++) {
-			ret = sftl_publish_page(sftl, first + 4 * k, sftl->stripe_oob[k]);
+			ret = sftl_publish_page(sftl, first + 4 * k, sftl->stripe_oob[k], prog[k].data);
 			if (ret) {
 				sftl->sequence = sftl->journal_sequence = base + 4ULL * m;
 				return ret;
@@ -6439,6 +6464,53 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_write_multi);
+
+int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int count)
+{
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	struct sftl_run *run;
+	unsigned int i;
+	int ret;
+
+	if (!sftl || !count || logical_page >= sftl->geo->disk_pages ||
+	    count > sftl->geo->disk_pages - logical_page)
+		return -EINVAL;
+	if (sftl->geo != &sftl_16gb_n42)
+		return -EOPNOTSUPP;
+	mutex_lock(&sftl->lock);
+	sftl->last_io = jiffies;
+	if (!sftl->write_fenced || !sftl_fence_allows(sftl, logical_page, count)) {
+		ret = -EPERM;
+		goto out;
+	}
+	if (sftl->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	run = sftl_find(sftl, logical_page);
+	if (run && run->provider == SFTL_UNMAPPED && count <= run->end - logical_page) {
+		ret = 0;
+		goto out;
+	}
+	ret = sftl_writer_prepare(sftl);
+	if (ret)
+		goto out;
+	/* 12H321 0x80dd79ac: count followed by (start, length) in 4 KiB
+	 * LBAs. Use a single range and pad the remaining program unit: an
+	 * open-block replay reads only the first chunk of adjacent trims.
+	 */
+	memset(sftl->stage, 0, APPLE_PPN_PAGE_SIZE);
+	put_unaligned_le32(1, sftl->stage);
+	put_unaligned_le32(logical_page, sftl->stage + 4);
+	put_unaligned_le32(count, sftl->stage + 8);
+	for (i = 0; i < 4; i++)
+		sftl_data_meta(oob + i * SFTL_META, 0, i ? SFTL_PAD : SFTL_TRIM);
+	oob[0] = 2;
+	ret = sftl_append(sftl, sftl->stage, oob, false);
+out:
+	mutex_unlock(&sftl->lock);
+	return ret;
+}
 
 int apple_sftl_flush(struct apple_sftl *sftl)
 {

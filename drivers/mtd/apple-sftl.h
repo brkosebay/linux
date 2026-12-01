@@ -84,6 +84,7 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 #define APPLE_SFTL_WRITE_MAX 1024	/* 4 MiB of 4 KiB logical pages */
 int apple_sftl_write_multi(struct apple_sftl *sftl, u32 logical_page,
 			   const u8 *data, unsigned int count);
+int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int count);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_set_write_fence(struct apple_sftl *sftl, u32 start, u32 end);
 int apple_sftl_set_write_fences(struct apple_sftl *sftl, const u32 (*ranges)[2], u32 nr);

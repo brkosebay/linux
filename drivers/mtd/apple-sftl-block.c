@@ -79,10 +79,16 @@ static unsigned int max_sectors = SFTL_MAX_SECTORS;
 module_param(max_sectors, uint, 0444);
 MODULE_PARM_DESC(max_sectors, "Largest request in 512-byte sectors (128..8192)");
 
-static void sftl_set_limits(struct queue_limits *limits)
+static void sftl_set_limits(struct queue_limits *limits, bool discard)
 {
 	unsigned int sectors = clamp(max_sectors, 128U, SFTL_MAX_SECTORS);
 
+	if (discard) {
+		/* A request holds one contiguous range in a native trim record. */
+		limits->max_hw_discard_sectors = round_down(UINT_MAX >> SECTOR_SHIFT,
+							SFTL_LOGICAL_BYTES >> SECTOR_SHIFT);
+		limits->discard_granularity = SFTL_LOGICAL_BYTES;
+	}
 	limits->max_hw_sectors = sectors;
 	/* Allow adjacent bios to merge up to both bus queues even with the
 	 * small readahead hint below. Otherwise blk_validate_limits()
@@ -501,15 +507,26 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 		ret = -ENODEV;
 	} else if (req_op(request) == REQ_OP_FLUSH) {
 		ret = apple_sftl_flush(sftl->ftl);
-	} else if (req_op(request) != REQ_OP_READ && req_op(request) != REQ_OP_WRITE) {
-		ret = -EOPNOTSUPP;
 	} else if (blk_rq_pos(request) > capacity ||
 		   blk_rq_sectors(request) > capacity - blk_rq_pos(request)) {
 		ret = -EIO;
 	} else if (req_op(request) == REQ_OP_WRITE) {
 		ret = sftl->writable ? sftl_write_request(sftl, request) : -EROFS;
-	} else {
+	} else if (req_op(request) == REQ_OP_DISCARD) {
+		unsigned int sectors_per_page = SFTL_LOGICAL_BYTES >> SECTOR_SHIFT;
+
+		if (!sftl->writable)
+			ret = -EROFS;
+		else if (!IS_ALIGNED(blk_rq_pos(request) | blk_rq_sectors(request),
+				     sectors_per_page))
+			ret = -EINVAL;
+		else
+			ret = apple_sftl_trim(sftl->ftl, blk_rq_pos(request) / sectors_per_page,
+					      blk_rq_sectors(request) / sectors_per_page);
+	} else if (req_op(request) == REQ_OP_READ) {
 		ret = sftl_read_request(sftl, request, NULL);
+	} else {
+		ret = -EOPNOTSUPP;
 	}
 	memalloc_noio_restore(noio_flags);
 	mutex_unlock(&sftl->io_lock);
@@ -617,7 +634,7 @@ static void sftl_add_piece(struct platform_device *pdev, struct sftl_disk *sftl,
 				      BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING);
 	if (ret)
 		goto free_piece;
-	sftl_set_limits(&limits);
+	sftl_set_limits(&limits, false);
 	disk = blk_mq_alloc_disk(&piece->tags, &limits, piece);
 	if (IS_ERR(disk)) {
 		ret = PTR_ERR(disk);
@@ -873,7 +890,8 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	 */
 	if (sftl->writable)
 		sftl->tags.timeout = 600U * HZ;
-	sftl_set_limits(&limits);
+	sftl_set_limits(&limits, sftl->writable && info.unmeasured &&
+				 IS_ENABLED(CONFIG_MTD_APPLE_SFTL_N42_FS_TEST));
 	disk = blk_mq_alloc_disk(&sftl->tags, &limits, sftl);
 	if (IS_ERR(disk)) {
 		ret = PTR_ERR(disk);
