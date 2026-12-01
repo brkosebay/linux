@@ -13,6 +13,8 @@
 #define APPLE_S5L_SLEEP_VALID_LEN	16
 
 #if IS_ENABLED(CONFIG_ARCH_APPLE_S5L) && IS_ENABLED(CONFIG_SMP)
+bool apple_s5l_idle_ready(void);
+int apple_s5l_idle_powerdown(void);
 int apple_s5l_sleep_valid(u8 valid[APPLE_S5L_SLEEP_VALID_LEN]);
 int apple_s5l_prepare_sleep_reset(phys_addr_t target);
 #else

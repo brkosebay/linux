@@ -2,6 +2,14 @@
 #
 # ARM CPU Idle drivers
 #
+config ARM_APPLE_S5L_CPUIDLE
+	bool "Apple Swift CPU idle driver"
+	depends on ARCH_APPLE_S5L && SMP
+	select CPU_IDLE_MULTIPLE_DRIVERS
+	help
+	  Allow the idle governor to choose between polling and powering
+	  down the secondary Swift core on the iPhone 5 (N42).
+
 config ARM_CPUIDLE
 	bool "Generic ARM CPU idle Driver"
 	depends on ARM
