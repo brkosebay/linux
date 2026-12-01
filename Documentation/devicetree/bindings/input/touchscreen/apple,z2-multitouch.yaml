@@ -14,28 +14,35 @@ description: A series of touchscreen controllers used in Apple products
 
 properties:
   compatible:
-    enum:
-      - apple,j293-touchbar
-      - apple,j493-touchbar
-      - apple,j71b-touchscreen
-      - apple,j71t-touchscreen
-      - apple,j72-touchscreen
-      - apple,j81-touchscreen
-      - apple,j85-touchscreen
-      - apple,j96-touchscreen
-      - apple,j120-touchscreen
-      - apple,j121-touchscreen
-      - apple,j172-touchscreen
-      - apple,j207-touchscreen
-      - apple,j208-touchscreen
-      - apple,d11-touchscreen
-      - apple,d111-touchscreen
-      - apple,d21-touchscreen
-      - apple,n61-touchscreen
-      - apple,n102-touchscreen
-      - apple,n66-touchscreen
-      - apple,n69-touchscreen
-      - apple,n71-touchscreen
+    oneOf:
+      - enum:
+          - apple,j293-touchbar
+          - apple,j493-touchbar
+          - apple,j71b-touchscreen
+          - apple,j71t-touchscreen
+          - apple,j72-touchscreen
+          - apple,j81-touchscreen
+          - apple,j85-touchscreen
+          - apple,j96-touchscreen
+          - apple,j120-touchscreen
+          - apple,j121-touchscreen
+          - apple,j172-touchscreen
+          - apple,j207-touchscreen
+          - apple,j208-touchscreen
+          - apple,d11-touchscreen
+          - apple,d111-touchscreen
+          - apple,d21-touchscreen
+          - apple,n61-touchscreen
+          - apple,n102-touchscreen
+          - apple,n66-touchscreen
+          - apple,n69-touchscreen
+          - apple,n71-touchscreen
+      - items:
+          - const: apple,d10-touchscreen
+          - const: apple,d11-touchscreen
+      - items:
+          - const: apple,d101-touchscreen
+          - const: apple,d111-touchscreen
 
   interrupts:
     maxItems: 1
@@ -389,9 +396,10 @@ allOf:
   - if:
       properties:
         compatible:
-          enum:
-            - apple,d11-touchscreen
-            - apple,d111-touchscreen
+          contains:
+            enum:
+              - apple,d11-touchscreen
+              - apple,d111-touchscreen
     then:
       required:
         - clocks
