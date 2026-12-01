@@ -358,7 +358,14 @@ struct h2fmi_multi {
 	u32 row[APPLE_PPN_READ_MAX_PER_BUS];
 };
 
+struct h2fmi_dma_irq {
+	int irq;
+	atomic_t armed;
+	struct completion done;
+};
+
 struct h2fmi_bus {
+	struct h2fmi_dma_irq dma_irq[2];
 	struct h2fmi_multi *multi;
 	void __iomem *gate;	/* S5L8950X FMI PMGR gate */
 	void __iomem *fmi;
@@ -558,25 +565,63 @@ static int h2fmi_cmd_addr_cmd(struct h2fmi *fmi, struct h2fmi_bus *b,
 }
 
 /* One disable per enable, whether the first IRQ or the waiter gets here first. */
-static bool h2fmi_mask_irq(struct h2fmi_bus *b)
+static bool h2fmi_mask_irq(int irq, atomic_t *armed)
 {
 	unsigned long flags;
-	bool armed;
+	bool masked;
 
 	/* A level IRQ must not preempt its new mask owner before the disable. */
 	local_irq_save(flags);
-	armed = atomic_xchg(&b->irq_armed, 0);
-	if (armed)
-		disable_irq_nosync(b->irq);
+	masked = atomic_xchg(armed, 0);
+	if (masked)
+		disable_irq_nosync(irq);
 	local_irq_restore(flags);
-	return armed;
+	return masked;
+}
+
+static irqreturn_t h2fmi_dma_irq(int irq, void *data)
+{
+	struct h2fmi_dma_irq *line = data;
+
+	if (h2fmi_mask_irq(irq, &line->armed))
+		complete(&line->done);
+	return IRQ_HANDLED;
+}
+
+/* Level-triggered halt/error is left pending in CSR. The normal channel
+ * owner still acknowledges it, checks the residual and advances the chain.
+ */
+static void h2fmi_wait_dma_irq(struct h2fmi *fmi, struct h2fmi_bus *b, unsigned int stream,
+			       unsigned int mask)
+{
+	struct h2fmi_dma_irq *line = &b->dma_irq[stream];
+	void __iomem *ch = fmi->cdma + CDMA_CH(b->dma_ch + stream);
+	unsigned long signaled;
+
+	if (!line->irq || !(READ_ONCE(irq_wait) & mask) || (readl(ch + CDMA_CSR) & CDMA_CSR_CLEAR))
+		return;
+	reinit_completion(&line->done);
+	atomic_set(&line->armed, 1);
+	enable_irq(line->irq);
+	signaled = wait_for_completion_timeout(&line->done,
+			msecs_to_jiffies(clamp(READ_ONCE(irq_wait_ms), 1U, 2000U)));
+	h2fmi_mask_irq(line->irq, &line->armed);
+	synchronize_irq(line->irq);
+	if (!signaled || !(readl(ch + CDMA_CSR) & CDMA_CSR_CLEAR)) {
+		spin_lock(&h2fmi_stats_lock);
+		xfer_irq_misses++;
+		spin_unlock(&h2fmi_stats_lock);
+	}
 }
 
 static irqreturn_t h2fmi_irq(int irq, void *data)
 {
 	struct h2fmi_bus *b = data;
 
-	if (h2fmi_mask_irq(b)) {
+	if (h2fmi_mask_irq(b->irq, &b->irq_armed)) {
+		/* iBEC saves bit 8 before W1C. The polling fallback also needs
+		 * FMC bit 5, so only the waiter performs the Apple mask/W1C.
+		 */
 		WRITE_ONCE(b->irq_status, readl(b->fmi + FMI_STATUS));
 		complete(&b->irq_done);
 	}
@@ -621,7 +666,7 @@ static int h2fmi_poll_status(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *st,
 		enable_irq(b->irq);
 		wait_for_completion_timeout(&b->irq_done,
 					    msecs_to_jiffies(max(READ_ONCE(irq_wait_ms), 1U)));
-		h2fmi_mask_irq(b);
+		h2fmi_mask_irq(b->irq, &b->irq_armed);
 		synchronize_irq(b->irq);
 		if (READ_ONCE(b->irq_status) & FMI_POLL_DONE) {
 			spin_lock(&h2fmi_stats_lock);
@@ -2153,6 +2198,7 @@ static int h2fmi_read_sequence(struct h2fmi_read_job *j)
 	for (stream = 0; !ret && stream < 2; stream++) {
 		j->deadline = jiffies + 2 * HZ;
 		while (!ret && j->active[stream]) {
+			h2fmi_wait_dma_irq(j->fmi, b, stream, H2FMI_IRQ_READ);
 			ret = h2fmi_read_dma_poll(j, stream);
 			if (!ret && j->active[stream])
 				ret = h2fmi_read_service(j);
@@ -2562,12 +2608,14 @@ static int h2fmi_seq_dma_start(struct h2fmi *fmi, struct h2fmi_bus *b,
 	return 0;
 }
 
-static int h2fmi_seq_dma_wait(struct h2fmi *fmi, unsigned int channel)
+static int h2fmi_seq_dma_wait(struct h2fmi *fmi, struct h2fmi_bus *b, unsigned int stream)
 {
+	unsigned int channel = b->dma_ch + stream;
 	void __iomem *ch = fmi->cdma + CDMA_CH(channel);
 	u32 csr;
 	int ret;
 
+	h2fmi_wait_dma_irq(fmi, b, stream, H2FMI_IRQ_MUTATE);
 	ret = readl_poll_timeout(ch + CDMA_CSR, csr,
 				 csr & CDMA_CSR_CLEAR, 5, SEQ_WAIT_US);
 	if (ret)
@@ -2835,7 +2883,7 @@ static int h2fmi_multi_prep_done(struct h2fmi *fmi, struct h2fmi_batch *q)
 		return -EIO;
 	}
 	writel(readl(b->fmi + FMI_CONTROL) | 0x100, b->fmi + FMI_CONTROL);
-	return h2fmi_seq_dma_wait(fmi, b->dma_ch);
+	return h2fmi_seq_dma_wait(fmi, b, 0);
 }
 
 static void h2fmi_multi_payload(struct h2fmi *fmi, struct h2fmi_batch *q)
@@ -3033,9 +3081,9 @@ static void h2fmi_multi_finish(struct h2fmi *fmi, struct h2fmi_batch *q)
 	if (!ret)
 		ret = h2fmi_collect_rows(q);
 	if (!ret)
-		ret = h2fmi_seq_dma_wait(fmi, b->dma_ch);
+		ret = h2fmi_seq_dma_wait(fmi, b, 0);
 	if (!ret)
-		ret = h2fmi_seq_dma_wait(fmi, b->dma_ch + 1);
+		ret = h2fmi_seq_dma_wait(fmi, b, 1);
 	if (q->time.submit)
 		q->time.complete = ktime_get();
 	if (ret) {
@@ -3778,6 +3826,21 @@ static void h2fmi_request_irqs(struct platform_device *pdev, struct h2fmi *fmi)
 
 	for (i = 0; i < H2FMI_BUSES; i++) {
 		struct h2fmi_bus *b = &fmi->bus[i];
+
+		unsigned int stream;
+
+		for (stream = 0; b->seq && stream < 2; stream++) {
+			struct h2fmi_dma_irq *line = &b->dma_irq[stream];
+
+			irq = platform_get_irq_optional(pdev, 2 + i * 2 + stream);
+			if (irq <= 0)
+				continue;
+			init_completion(&line->done);
+			ret = devm_request_irq(&pdev->dev, irq, h2fmi_dma_irq, IRQF_NO_AUTOEN,
+					       "h2fmi-cdma", line);
+			if (!ret)
+				line->irq = irq;
+		}
 
 		irq = platform_get_irq_optional(pdev, i);
 		if (irq <= 0) {
