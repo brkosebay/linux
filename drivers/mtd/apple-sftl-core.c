@@ -2224,9 +2224,17 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	if (reclaim && sftl->geo == &sftl_16gb_n42 && chunks == 0xffff)
 		chunks = footer_meta[1] >> 1;
 	span = get_unaligned_le32(footer_meta + 8);
+	/*
+	 * 12H321 takes a closed block's base from its summary alone
+	 * (s_cxt_scan_diff); it never compares the first chunk, and refuses only
+	 * a first entry with rel != 0 (checked below).  iOS does close blocks
+	 * whose first chunk is later than the summary's base: block 877,
+	 * 2026-12-01, summary 0x3a77ce23, first chunk 0x3a77ce6b.  The strict
+	 * replay keeps requiring the two to agree.
+	 */
 	if (chunks < 4 || chunks > 32 || chunks % 4 || footer_meta[1] >> 1 != chunks ||
 	    get_unaligned_le16(footer_meta + 14) != 0xffff ||
-	    base != sftl_sequence(head) || !span || base + span > SFTL_SEQUENCE + 1)
+	    (!ios && base != sftl_sequence(head)) || !span || base + span > SFTL_SEQUENCE + 1)
 		return SFTL_BAD(sftl, -EBADMSG, "summary block %u: meta %16ph, head %16ph", block,
 				footer_meta, head);
 	if (ios && sftl->pool) {
