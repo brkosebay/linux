@@ -1413,7 +1413,7 @@ static void h4isp_read_modes(struct h4isp_cam *cam)
 
 	for (i = 0; i < isp->nmodes[cam->ch] && n < H4ISP_MAX_MODES; i++) {
 		struct h4isp_size *s = &cam->fw_sizes[n];
-		u32 w, h;
+		u32 w, h, fps;
 
 		memset(p, 0, sizeof(p));
 		p[2] = cam->ch;
@@ -1422,14 +1422,20 @@ static void h4isp_read_modes(struct h4isp_cam *cam)
 			break;
 		w = p[4] & 0xffff;
 		h = p[4] >> 16;
+		/*
+		 * The rate, 8.8 fixed point, is the word's low half: the A6's
+		 * firmware sets its high half too (0x100 on the rear camera,
+		 * 0x200 on the front one), the A5's leaves it zero.
+		 */
+		fps = p[7] & 0xffff;
 		dev_info(isp->dev, "%s camera: mode %u, %ux%u at %u.%02u fps, pool %u\n",
-			 cam->desc->name, i, w, h, p[7] / 256, (p[7] % 256) * 100 / 256, p[8]);
-		if (w < 16 || h < 16 || !p[7] || p[7] > 0xffff)
+			 cam->desc->name, i, w, h, fps / 256, (fps % 256) * 100 / 256, p[8]);
+		if (w < 16 || h < 16 || !fps)
 			continue;
 		s->width = w & ~15;
 		s->height = h & ~15;
 		s->mode = i;
-		s->fps256 = p[7];
+		s->fps256 = fps;
 		n++;
 	}
 	if (!n)
