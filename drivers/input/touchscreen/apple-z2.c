@@ -52,6 +52,11 @@ struct hxt_metrics {
 #define MAX_DATA_CHUNK          16384
 #define HXT_CALIBRATION_FW      "mtcal.bin"
 #define HXT_HBPP_CAL_CHUNK       0x3f0
+/* The N1 calibration area: MtCl up to the proximity slot, 0x600 bytes on. */
+#define HXT_CAL_MAX              0x600
+#define HXT_PROX_CAL_OFFSET      0x600
+#define HXT_PROX_CAL_MAX         0x80
+#define HXT_REF_CLK_DIV_DEFAULT  0x20
 #define HXT_HBPP_DATA_ACK        0x4bc1
 #define HXT_HBPP_WRITE_ACK       0x4ad1
 
@@ -92,6 +97,7 @@ struct hx_touch_data {
     u32 execute_addr;
     u32 cal_addr;
     u32 fll_mval;
+    u32 ref_clk_div;
     u8 scan_start[4];
     bool powered;
     bool removed;
@@ -767,8 +773,8 @@ static int hx_touch_hbpp_upload(struct hx_touch_data *hxt, const u8 *packet,
 	return ret < 0 ? ret : 0;
 }
 
-static int hx_touch_hbpp_cal_data(struct hx_touch_data *hxt,
-				 const struct firmware *cal)
+static int hx_touch_hbpp_cal_data(struct hx_touch_data *hxt, const char *what,
+				  u32 addr, const u8 *data, size_t size)
 {
 	const u8 ack[] = { 0x1a, 0xa1 };
 	u8 *pkt = hxt->tx_data;
@@ -776,18 +782,18 @@ static int hx_touch_hbpp_cal_data(struct hx_touch_data *hxt,
 	u32 sum;
 	int try, ret;
 
-	while (off < cal->size) {
-		len = min_t(size_t, cal->size - off, HXT_HBPP_CAL_CHUNK);
+	while (off < size) {
+		len = min_t(size_t, size - off, HXT_HBPP_CAL_CHUNK);
 		padded = ALIGN(len, 4);
 		put_unaligned_be32(0x18e13001, pkt);
 		put_unaligned_be16(padded / 4, pkt + 4);
-		hx_touch_hbpp_put32(pkt + 6, hxt->cal_addr + off);
+		hx_touch_hbpp_put32(pkt + 6, addr + off);
 		put_unaligned_be16(hx_touch_sum16(pkt + 4, 6), pkt + 10);
 
 		sum = 0;
 		for (i = 0; i < padded; i += 2) {
-			u8 lo = i < len ? cal->data[off + i] : 0;
-			u8 hi = i + 1 < len ? cal->data[off + i + 1] : 0;
+			u8 lo = i < len ? data[off + i] : 0;
+			u8 hi = i + 1 < len ? data[off + i + 1] : 0;
 
 			pkt[12 + i] = hi;
 			pkt[13 + i] = lo;
@@ -812,8 +818,8 @@ static int hx_touch_hbpp_cal_data(struct hx_touch_data *hxt,
 				break;
 		}
 		if (ret != HXT_HBPP_DATA_ACK) {
-			dev_err(&hxt->spi->dev, "calibration DATA ack 0x%04x at offset %zu\n",
-				ret, off);
+			dev_err(&hxt->spi->dev, "%s DATA ack 0x%04x at offset %zu\n",
+				what, ret, off);
 			return -EIO;
 		}
 		off += len;
@@ -875,7 +881,7 @@ static int hx_touch_n1_calibrate(struct hx_touch_data *hxt)
 		u32 addr, value;
 	} regs[] = {
 		{ 0x10003060, hxt->fll_mval },	/* FLL M value */
-		{ 0x1000305c, 0x20 },		/* reference clock divider */
+		{ 0x1000305c, hxt->ref_clk_div },	/* reference clock divider */
 		{ 0x10003058, 6 },
 		{ 0x10003000, 3 },		/* constant calibration */
 		{ 0x10003518, 1 },		/* clk32 enable */
@@ -1026,7 +1032,8 @@ static int hx_touch_n1_start_scan(struct hx_touch_data *hxt)
 }
 
 static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
-			    size_t len, const struct firmware *cal)
+			    size_t len, const u8 *cal, size_t cal_size,
+			    const u8 *prox, size_t prox_size)
 {
 	const u8 hbpp_check[] = {
 		0x1a, 0xa1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
@@ -1056,9 +1063,18 @@ static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
 	ret = hx_touch_hbpp_upload(hxt, packet, len);
 	if (ret)
 		return ret;
-	/* P105 has no prox-calibration in its ADT. */
+	/* iOS loads the proximity calibration first, then MtCl.  The P105
+	 * has no prox-calibration in its ADT. */
+	if (prox) {
+		ret = hx_touch_hbpp_cal_data(hxt, "proximity calibration",
+					     hxt->cal_addr + HXT_PROX_CAL_OFFSET,
+					     prox, prox_size);
+		if (ret)
+			return ret;
+	}
 	if (cal) {
-		ret = hx_touch_hbpp_cal_data(hxt, cal);
+		ret = hx_touch_hbpp_cal_data(hxt, "calibration", hxt->cal_addr,
+					     cal, cal_size);
 		if (ret)
 			return ret;
 	}
@@ -1075,7 +1091,11 @@ static void hx_touch_boot_work(struct work_struct *work)
 {
 	struct hx_touch_data *hxt = container_of(work, struct hx_touch_data, boot_work);
 	struct device *dev = &hxt->spi->dev;
-	const struct firmware *fw, *cal = NULL;
+	struct device_node *np = dev->of_node;
+	const struct firmware *fw, *cal_fw = NULL;
+	const u8 *cal = NULL, *prox;
+	size_t cal_size = 0;
+	int prox_size = 0;
 	u8 *packet;
 	int len, ret;
 
@@ -1089,23 +1109,40 @@ static void hx_touch_boot_work(struct work_struct *work)
 		return;
 	}
 
-	ret = firmware_request_nowarn(&cal, HXT_CALIBRATION_FW, dev);
-	if (ret && ret != -ENOENT)
-		goto free_packet;
-	/* The N1 calibration area ends at the proximity slot, 0x600 later. */
-	if (cal && (!cal->size || cal->size > 0x600)) {
+	/* The unit's calibration: what the boot loader copied from the ADT
+	 * (m1n1 forwards multi-touch-calibration and prox-calibration through
+	 * the touchscreen0 alias), else MtCl as a firmware file. */
+	cal = of_get_property(np, "apple,z2-cal-blob", &ret);
+	if (cal) {
+		cal_size = ret;
+	} else {
+		ret = firmware_request_nowarn(&cal_fw, HXT_CALIBRATION_FW, dev);
+		if (ret && ret != -ENOENT)
+			goto free_packet;
+		if (cal_fw) {
+			cal = cal_fw->data;
+			cal_size = cal_fw->size;
+		}
+	}
+	if (cal && (!cal_size || cal_size > HXT_CAL_MAX)) {
 		ret = -EINVAL;
-		dev_err(dev, "invalid %s size: %zu\n", HXT_CALIBRATION_FW, cal->size);
+		dev_err(dev, "invalid calibration size: %zu\n", cal_size);
 		goto release_cal;
 	}
 	if (!cal)
-		dev_warn(dev, "no %s; starting without panel calibration\n",
-			 HXT_CALIBRATION_FW);
+		dev_warn(dev, "no calibration; starting without panel calibration\n");
+
+	prox = of_get_property(np, "apple,z2-prox-cal-blob", &prox_size);
+	if (prox && (!prox_size || prox_size > HXT_PROX_CAL_MAX)) {
+		ret = -EINVAL;
+		dev_err(dev, "invalid proximity calibration size: %d\n", prox_size);
+		goto release_cal;
+	}
 
 	ret = hx_touch_power_on(hxt);
 	if (ret)
 		goto release_cal;
-	ret = hx_touch_n1_boot(hxt, packet, len, cal);
+	ret = hx_touch_n1_boot(hxt, packet, len, cal, cal_size, prox, prox_size);
 	if (ret) {
 		hx_touch_power_off(hxt);
 		goto release_cal;
@@ -1118,7 +1155,7 @@ static void hx_touch_boot_work(struct work_struct *work)
 	dev_info(dev, "touch controller ready\n");
 
 release_cal:
-	release_firmware(cal);
+	release_firmware(cal_fw);
 free_packet:
 	kvfree(packet);
 	if (ret)
@@ -1200,6 +1237,8 @@ static int hx_touch_spi_probe(struct spi_device *spi)
             of_property_read_u8_array(np, "apple,scan-start-report", hxt->scan_start,
                                       sizeof(hxt->scan_start)))
             return dev_err_probe(&spi->dev, -EINVAL, "missing N1 boot parameters\n");
+        hxt->ref_clk_div = HXT_REF_CLK_DIV_DEFAULT;
+        of_property_read_u32(np, "apple,ref-clk-div", &hxt->ref_clk_div);
     }
 
     hxt->regu_hv = devm_regulator_get(&spi->dev, "hv");
@@ -1322,6 +1361,7 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 static const bool hx_touch_n1 = true;
 
 static const struct of_device_id hx_touch_of_match[] = {
+    { .compatible = "apple,n42-z2-multitouch", .data = &hx_touch_n1 },
     { .compatible = "apple,p105-z2-multitouch", .data = &hx_touch_n1 },
     { .compatible = "apple,z2-multitouch" },
     { },
@@ -1329,6 +1369,7 @@ static const struct of_device_id hx_touch_of_match[] = {
 MODULE_DEVICE_TABLE(of, hx_touch_of_match);
 
 static const struct spi_device_id hx_touch_spi_ids[] = {
+	{ "n42-z2-multitouch" },
 	{ "p105-z2-multitouch" },
 	{ "z2-multitouch" },
 	{ }
@@ -1349,5 +1390,6 @@ module_spi_driver(hx_touch_spi_driver);
 
 MODULE_DESCRIPTION("S5L8940X multi-touch driver");
 MODULE_AUTHOR("Corellium LLC");
+MODULE_FIRMWARE("N42.mtprops");
 MODULE_FIRMWARE("P105.mtprops");
 MODULE_LICENSE("GPL v2");
