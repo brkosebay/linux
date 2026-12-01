@@ -3825,9 +3825,28 @@ static void sftl_request_prune(struct apple_sftl *sftl)
 
 static int sftl_prune_fallbacks(struct apple_sftl *sftl);
 
-static int sftl_writer_prepare(struct apple_sftl *sftl)
+static bool sftl_prune_ready(struct apple_sftl *sftl)
+{
+	return sftl->prune_requested && sftl->append_block == U32_MAX &&
+	       !sftl->pool->gc_count && sftl->pool->nr_fallback_sites;
+}
+
+/* The host owns both I/O locks. Service pressure here before failing its
+ * write. A verified reopen replaces the pool, including the context site.
+ */
+static int sftl_prune_for_write(struct apple_sftl *sftl)
+{
+	int ret;
+
+	sftl->prune_requested = false;
+	ret = sftl_prune_fallbacks(sftl);
+	return ret ?: sftl_hold_context(sftl, true);
+}
+
+static int sftl_writer_prepare(struct apple_sftl *sftl, bool host_write)
 {
 	u32 block;
+	int ret;
 
 	if (sftl->vfl_degraded || sftl->context_degraded || !sftl_writer_enabled(sftl) ||
 	    !sftl->ppn->ops->program_page)
@@ -3836,9 +3855,16 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 		return -EOPNOTSUPP;
 	if (sftl->reuse_scan_pending)
 		sftl_scan_reuse(sftl);
-	if (sftl->pool && sftl_hold_context(sftl, true)) {
-		sftl_request_prune(sftl);
-		return -ENOSPC;
+	if (sftl->pool) {
+		ret = sftl_hold_context(sftl, true);
+		if (ret == -ENOSPC) {
+			sftl_request_prune(sftl);
+			/* Checkpoint preparation already holds sftl_save_lock. */
+			if (host_write && sftl_prune_ready(sftl))
+				ret = sftl_prune_for_write(sftl);
+		}
+		if (ret)
+			return ret;
 	}
 	if (sftl->writer_prepared)
 		return 0;
@@ -5194,8 +5220,15 @@ static int sftl_claim_block(struct apple_sftl *sftl)
 	int ret;
 
 	/* The one-site writer manages its own landing and checkpoint capacity. */
-	if (sftl->pool)
+	if (sftl->pool) {
+		ret = sftl_claim_data_block(sftl, false, NULL, deadline);
+		if (ret != -ENOSPC || !sftl_prune_ready(sftl))
+			return ret;
+		ret = sftl_prune_for_write(sftl);
+		if (ret)
+			return ret;
 		return sftl_claim_data_block(sftl, false, NULL, deadline);
+	}
 	if (!compact || !sftl->native_context)
 		return sftl_claim_data_block(sftl, compact, NULL, deadline);
 	/* A healthy compacting writer needs space for both user data and a
@@ -6250,7 +6283,7 @@ static int sftl_write_page(struct apple_sftl *sftl, u32 logical_page,
 		return -EIO;
 	if (sftl->sequence > SFTL_SEQUENCE - 4)
 		return -EOVERFLOW;
-	ret = sftl_writer_prepare(sftl);
+	ret = sftl_writer_prepare(sftl, true);
 	if (ret)
 		return ret;
 	for (chunk = 0; chunk < 4; chunk++) {
@@ -6511,7 +6544,7 @@ int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int coun
 		ret = 0;
 		goto out;
 	}
-	ret = sftl_writer_prepare(sftl);
+	ret = sftl_writer_prepare(sftl, true);
 	if (ret)
 		goto out;
 	/* 12H321 0x80dd79ac: count followed by (start, length) in 4 KiB
@@ -7118,7 +7151,7 @@ static int sftl_write_checkpoint_locked(struct apple_sftl *sftl,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	ret = sftl_writer_prepare(sftl);
+	ret = sftl_writer_prepare(sftl, false);
 	if (ret)
 		goto out;
 	final_site = sftl->pool ? sftl->pool->context_site : 0;
