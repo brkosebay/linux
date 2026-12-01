@@ -1268,6 +1268,8 @@ static int sep_xfer_parse(const char *src, u32 max_ep, unsigned int *ep,
 /* AppleSEPARTStorageService on the advertised 'arts' endpoint. */
 #define SEP_NAME_ARTS		0x61727473	/* 'arts', big-endian 4CC */
 #define SEP_NAME_XARM		0x7861726d	/* 'xarm', big-endian 4CC */
+#define SEP_NAME_XARS		0x78617273	/* 'xars' */
+#define SEP_NAME_SBIO		0x7362696f	/* 'sbio' */
 #define SEP_ARTS_OOL_SIZE	0x4000		/* j71t advertises 4 pages */
 #define SEP_ARTS_TAG		0x01		/* first XNU tag-pool entry + 1 */
 #define SEP_ARTS_OP_MANIFEST	0x06		/* Opcode::MANIFEST (3) << 1 */
@@ -3726,6 +3728,54 @@ out:
 	return ret;
 }
 
+/*
+ * What the debug files and the Touch ID driver may not send while iOS's own
+ * xART store is served.  @cmd is the command of a framed transfer, or -1 for
+ * a message that is not framed here.
+ *
+ * 'xars' is the AP-driven side of xART.  Its op 3 resets the nonce and clears
+ * the USER record, and op 0x0c with a nonzero byte resets the whole store;
+ * either makes iOS's records unreadable.  Linux has no use for the endpoint,
+ * so nothing is let through to it.
+ *
+ * On 'sbio' the commands that enrol, delete or save a template move iOS's
+ * fingerprints to keys that iOS does not have.
+ *
+ * Called under cfg_lock, which the store selection holds too.
+ */
+static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
+{
+	bool has_name;
+	u32 name;
+
+	if (READ_ONCE(sep->gl_mode) == SEP_GL_OFF || ep > SEP_EP_CLIENT_MAX)
+		return 0;
+	mutex_lock(&sep->lock);
+	has_name = sep->eps[ep].has_name;
+	name = sep->eps[ep].name;
+	mutex_unlock(&sep->lock);
+	if (!has_name)
+		return 0;
+	if (name == SEP_NAME_XARS)
+		return -EPERM;
+	if (name == SEP_NAME_SBIO &&
+	    (cmd < 0 || apple_sep_a9_sbio_changes_templates(cmd)))
+		return -EPERM;
+	return 0;
+}
+
+/*
+ * True once this boot serves iOS's own xART store, read-only or read-write.
+ * It does not go back to false while the SEP driver is bound.
+ */
+bool apple_sep_a9_xart_shared(void)
+{
+	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
+
+	return sep && READ_ONCE(sep->gl_mode) != SEP_GL_OFF;
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_xart_shared);
+
 int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 			       void *output, size_t output_capacity,
 			       size_t *output_len, u32 *sep_status)
@@ -3759,6 +3809,11 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 		ret = -EHOSTDOWN;
 		goto out;
 	}
+	/* The Touch ID driver refuses these itself; this is the last gate. */
+	ret = sep_gl_shared_check(sep, ep, command);
+	if (ret)
+		goto out;
+
 	ret = sep_gt_transfer(sep, ep, command, input, input_len, output,
 			      output_capacity, output_len, sep_status);
 out:
@@ -4207,6 +4262,8 @@ static ssize_t sep_dbg_send_write(struct file *file, const char __user *ubuf,
 		ret = -EBUSY;
 	} else if (!sep->running) {
 		ret = -ENXIO;
+	} else if (sep_gl_shared_check(sep, ep & 0xff, -1)) {
+		ret = -EPERM;
 	} else {
 		before = readl(sep->mbox + SEP_MBOX_SND_STS);
 		ret = sep_send_raw(sep, ep, tag, op, param, data);
@@ -4990,6 +5047,9 @@ static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 		ret = -ENXIO;
 		goto out;
 	}
+	ret = sep_gl_shared_check(sep, hdr[0], -1);
+	if (ret)
+		goto out;
 	e = &sep->eps[hdr[0]];
 	if (!e->published || !e->send || !e->recv || len > e->send_len) {
 		ret = -ENODEV;
@@ -6186,6 +6246,9 @@ static ssize_t sep_dbg_xfer_write(struct file *file, const char __user *ubuf,
 		ret = -EBUSY;
 		goto out;
 	}
+	ret = sep_gl_shared_check(sep, ep, cmd);
+	if (ret)
+		goto out;
 	ret = sep_gt_transfer(sep, ep, cmd, payload, n, sep->last_out,
 				SEP_GT_MAX_TOTAL, &replylen, &status);
 	sep->last_ep = ep;
