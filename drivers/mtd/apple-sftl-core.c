@@ -125,7 +125,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
-	.equal_sequences = true,
+	.degrade_remnants = true, .equal_sequences = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
