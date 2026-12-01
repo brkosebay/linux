@@ -946,6 +946,8 @@ static void apple_aop_reply(struct apple_aop_ep *ep, u16 subtype, u16 tag, const
 			 ep->index, subtype, call->subtype, tag);
 	ep->calls[tag - 1] = NULL;
 	call->retcode = get_unaligned_le32(data);
+	dev_dbg(ep->aop->dev, "endpoint 0x%02x: reply 0x%x tag %u: return code 0x%08x, %zu bytes\n",
+		ep->index, subtype, tag, call->retcode, len - sizeof(u32));
 	call->reply_len = min(call->reply_len, len - sizeof(u32));
 	if (call->reply)
 		memcpy(call->reply, data + sizeof(u32), call->reply_len);
@@ -1270,7 +1272,13 @@ int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const v
 	ret = apple_aop_call_status(service, subtype, data, len, reply, reply_len, &status);
 	if (ret)
 		return ret;
-	return status > INT_MAX ? -EIO : status;
+	if (status > INT_MAX) {
+		/* An IOReturn error code, which callers only see as -EIO */
+		dev_dbg(service->aop->dev, "endpoint 0x%02x channel %u: request 0x%x failed: 0x%08x\n",
+			service->endpoint, service->channel, subtype, status);
+		return -EIO;
+	}
+	return status;
 }
 EXPORT_SYMBOL_GPL(apple_aop_call);
 
