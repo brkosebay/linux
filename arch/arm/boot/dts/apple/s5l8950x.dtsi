@@ -152,6 +152,14 @@
 			status = "disabled";
 		};
 
+		die_temp: thermal-sensor@f10c000 {
+			compatible = "apple,s5l8950x-thermal";
+			reg = <0x0f10c000 0x1000>;
+			apple,pmgr = <&pmgr>;
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
+		};
+
 		cpufreq: cpufreq@f800000 {
 			compatible = "apple,s5l8950x-cpufreq";
 			reg = <0x0f800000 0x1000>;
