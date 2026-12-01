@@ -36,12 +36,16 @@
 			opp-level = <4>;
 		};
 
-		/* Slot 5 requires SoC boost and a thermal time budget. */
+		opp-1296000000 {
+			opp-hz = /bits/ 64 <1296000000>;
+			opp-level = <5>;
+			turbo-mode;
+		};
 	};
 
 	thermal-zones {
 		tg0b-thermal {
-			polling-delay = <0>;
+			polling-delay = <5000>;
 			polling-delay-passive = <0>;
 			thermal-sensors = <&battery>;
 		};
@@ -65,7 +69,7 @@
 		};
 
 		pmu-junction-thermal {
-			polling-delay = <0>;
+			polling-delay = <5000>;
 			polling-delay-passive = <0>;
 			thermal-sensors = <&pmu_temp 6>;
 		};
@@ -78,7 +82,7 @@
 			trips {
 				die_target: passive {
 					temperature = <75000>;
-					hysteresis = <0>;
+					hysteresis = <3000>;
 					type = "passive";
 				};
 
