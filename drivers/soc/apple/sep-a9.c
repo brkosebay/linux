@@ -502,6 +502,12 @@ static enum sep_gl_fault sep_gl_check_table(const struct sep_gl_hdr *table,
 #define SEP_GL_MAX_BYTES	SZ_64M
 static_assert(SEP_GL_MAX_MAIN_PAYLOAD == SEP_XART_MAX_PAYLOAD);
 
+/* How this boot uses the iOS gigalocker; chosen once by xart-gl. */
+enum sep_gl_mode {
+	SEP_GL_OFF,
+	SEP_GL_RO,
+};
+
 /* The whole 8-bit endpoint namespace; 0xfd..0xff are transport endpoints. */
 #define SEP_EP_COUNT		256
 #define SEP_EP_DISCOVERY	0xfd
@@ -1294,10 +1300,10 @@ struct sep_a9 {
 	bool xart_ran;			/* one-shot gate, writer holds cfg_lock + lock */
 	bool xart_no_ios;		/* xart-no-ios override, one-way per boot */
 	/*
-	 * The iOS gigalocker, read-only.  Set once by xart-gl under cfg_lock and
-	 * lock before the opt-in, and constant afterwards.
+	 * The iOS gigalocker.  The mode is set once by xart-gl under cfg_lock
+	 * and lock before the opt-in, and constant afterwards.
 	 */
-	bool gl_ro;
+	enum sep_gl_mode gl_mode;
 	struct file *gl_bdev;
 	loff_t gl_start;		/* byte offset of slot 0 on gl_bdev */
 	u32 gl_slots;
@@ -1938,7 +1944,7 @@ static void sep_xart_stop_after_commit_locked(struct sep_a9 *sep)
 /* The responder's name in its log lines: the RAM store or the iOS store. */
 static const char *sep_xart_name(const struct sep_a9 *sep)
 {
-	return sep->gl_ro ? "xart-gl" : "xart-ram";
+	return sep->gl_mode != SEP_GL_OFF ? "xart-gl" : "xart-ram";
 }
 
 /*
@@ -2543,7 +2549,7 @@ static void sep_xart_work(struct work_struct *work)
 	int ret = 0;
 
 	/* Constant once the responder runs: the RAM store below is never used. */
-	if (sep->gl_ro) {
+	if (sep->gl_mode != SEP_GL_OFF) {
 		sep_xart_gl_work(sep);
 		return;
 	}
@@ -3261,7 +3267,8 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	u32 gt_ok, gt_stale;
 	u32 gl_slots, gl_used, gl_refused_saves, gl_gets_served;
 	u64 gl_max_generation;
-	bool gt_dead, xart_no_ios, gl_ro;
+	bool gt_dead, xart_no_ios;
+	enum sep_gl_mode gl_mode;
 	int sbio_ep, sbio_ready;
 	char *buf;
 	ssize_t ret;
@@ -3284,7 +3291,7 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	gt_stale = sep->gt_stale;
 	gt_dead = sep->gt_dead;
 	xart_no_ios = sep->xart_no_ios;
-	gl_ro = sep->gl_ro;
+	gl_mode = sep->gl_mode;
 	gl_slots = sep->gl_slots;
 	gl_used = sep->gl_used;
 	gl_max_generation = sep->gl_max_generation;
@@ -3317,7 +3324,8 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 			 sep->log_count,
 			 sep->rx_count ? jiffies_to_msecs(jiffies - sep->last_rx) : 0,
 			 complete, published, sbio_ep, sbio_ready, gt_ok,
-			 gt_stale, gt_dead, xart_no_ios, gl_ro ? "ro" : "off",
+			 gt_stale, gt_dead, xart_no_ios,
+			 gl_mode != SEP_GL_OFF ? "ro" : "off",
 			 gl_slots, gl_used, gl_max_generation, gl_refused_saves,
 			 gl_gets_served);
 
@@ -3732,7 +3740,8 @@ static ssize_t sep_dbg_xart_no_ios_write(struct file *file,
 
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);
-	if (sep->gl_ro || (sep->xart_ran && !sep->xart_no_ios)) {
+	if (sep->gl_mode != SEP_GL_OFF ||
+	    (sep->xart_ran && !sep->xart_no_ios)) {
 		ret = -EBUSY;
 	} else if (!sep->xart_no_ios) {
 		WRITE_ONCE(sep->xart_no_ios, true);
@@ -3844,7 +3853,7 @@ static ssize_t sep_dbg_xart_gl_write(struct file *file, const char __user *ubuf,
 
 	mutex_lock(&sep->lock);
 	ret = 0;
-	if (sep->gl_ro) {
+	if (sep->gl_mode != SEP_GL_OFF) {
 		ret = -EALREADY;
 	} else if (sep->xart_ran || sep->xart_no_ios ||
 		   sep->xart_record_valid[0] || sep->xart_record_valid[1]) {
@@ -3861,7 +3870,7 @@ static ssize_t sep_dbg_xart_gl_write(struct file *file, const char __user *ubuf,
 		sep->gl_used = sum.used;
 		sep->gl_max_generation = sum.max_generation;
 		sep->gl_table = table;
-		WRITE_ONCE(sep->gl_ro, true);
+		WRITE_ONCE(sep->gl_mode, SEP_GL_RO);
 		bdev = NULL;
 		table = NULL;
 	}
@@ -3927,7 +3936,7 @@ static ssize_t sep_dbg_xart_ram_write(struct file *file,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);
-	if (!sep->gl_ro && !sep->xart_no_ios) {
+	if (sep->gl_mode == SEP_GL_OFF && !sep->xart_no_ios) {
 		ret = -EPERM;
 		goto out;
 	}
@@ -3994,7 +4003,7 @@ out_lock:
 		mutex_lock(&sep->lock);
 		sep_xart_stop_locked(sep);
 		mutex_unlock(&sep->lock);
-	} else if (sep->gl_ro) {
+	} else if (sep->gl_mode != SEP_GL_OFF) {
 		dev_info(sep->dev,
 			 "xart-gl: capability 1 sent; serving the iOS store read-only\n");
 	} else {
@@ -4464,7 +4473,7 @@ static ssize_t sep_dbg_xart_store_write(struct file *file,
 		return PTR_ERR(in);
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran || sep->gl_ro) {
+	if (sep->xart_ran || sep->gl_mode != SEP_GL_OFF) {
 		ret = -EBUSY;
 		goto out;
 	}
