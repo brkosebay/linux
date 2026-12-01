@@ -202,18 +202,24 @@ static u16 hx_touch_sum16(const u8 *p, unsigned n)
     return s;
 }
 
-/* One chip-select window, n bytes each way -- z2-boot's xfer(), whose
- * 1 ms either side of the transfer the chip has been happy with. */
+/* The digitizer owns its CS GPIO. Apply its SPI timings at the edges;
+ * boards without specified timings use the original z2-boot window. */
 static int hx_touch_xfer(struct hx_touch_data *hxt, const u8 *tx, u8 *rx, unsigned n)
 {
     struct spi_transfer xfer = { .tx_buf = tx, .rx_buf = rx, .len = n };
     int ret;
 
     gpiod_direction_output(hxt->gpiod_cs, 0);
-    usleep_range(1000, 1200);
+    if(hxt->spi->cs_setup.value)
+        spi_delay_exec(&hxt->spi->cs_setup, &xfer);
+    else
+        usleep_range(1000, 1200);
     ret = spi_sync_transfer(hxt->spi, &xfer, 1);
+    if(hxt->spi->cs_hold.value)
+        spi_delay_exec(&hxt->spi->cs_hold, &xfer);
     gpiod_direction_output(hxt->gpiod_cs, 1);
-    usleep_range(1000, 1200);
+    if(!hxt->spi->cs_hold.value)
+        usleep_range(1000, 1200);
     return ret;
 }
 
@@ -357,41 +363,41 @@ static int hx_touch_power_on(struct hx_touch_data *hxt)
      * bootloader: it drives nothing on MISO, so reads come back as our own TX,
      * and it never pulls ATTN, so hx-touchd times out on the boot IRQ. */
     if(hxt->regu_pmuclk) {
-        pr_err("Z2-OPEN: regulator_enable pmuclk (clock_enable-pmu, PMU GPIO0 @ 0x61)\n");
+        dev_dbg(&hxt->spi->dev, "Z2-OPEN: regulator_enable pmuclk (clock_enable-pmu, PMU GPIO0 @ 0x61)\n");
         ret = regulator_enable(hxt->regu_pmuclk);
-        pr_err("Z2-OPEN: regu_pmuclk ret=%d\n", ret);
+        dev_dbg(&hxt->spi->dev, "Z2-OPEN: regu_pmuclk ret=%d\n", ret);
         if(ret)
             return ret;
         usleep_range(5000, 6000);
     }
 
-    pr_err("Z2-OPEN: regulator_enable hv\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: regulator_enable hv\n");
     ret = regulator_enable(hxt->regu_hv);
-    pr_err("Z2-OPEN: regu_hv ret=%d\n", ret);
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: regu_hv ret=%d\n", ret);
     if(ret)
         goto disable_pmuclk;
     usleep_range(5000, 6000);
-    pr_err("Z2-OPEN: regulator_enable core\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: regulator_enable core\n");
     ret = regulator_enable(hxt->regu_core);
-    pr_err("Z2-OPEN: regu_core ret=%d\n", ret);
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: regu_core ret=%d\n", ret);
     if(ret)
         goto disable_hv;
     usleep_range(5000, 6000);
 
-    pr_err("Z2-OPEN: reset=0\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: reset=0\n");
     gpiod_direction_output(hxt->gpiod_reset, 0);
 
-    pr_err("Z2-OPEN: cs=1\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: cs=1\n");
     gpiod_direction_output(hxt->gpiod_cs, 1);
 
-    pr_err("Z2-OPEN: clk_prepare_enable (Cmwp!)\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: clk_prepare_enable (Cmwp!)\n");
     ret = clk_prepare_enable(hxt->clk);
-    pr_err("Z2-OPEN: clk ret=%d\n", ret);
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: clk ret=%d\n", ret);
     if(ret < 0)
         goto disable_core;
 
     usleep_range(2000, 2500);
-    pr_err("Z2-OPEN: enable_irq\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: enable_irq\n");
     hxt->powered = true;
     enable_irq(hxt->virq);
 
@@ -461,7 +467,7 @@ static int hx_touch_misc_dev_open(struct inode *inode, struct file *filp)
     int ret;
 
     guard(mutex)(&hxt->mutex);
-    pr_err("Z2-OPEN: enter\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: enter\n");
     if(hxt->misc_dev_inuse)
         return -EBUSY;
 
@@ -470,7 +476,7 @@ static int hx_touch_misc_dev_open(struct inode *inode, struct file *filp)
         return ret;
     hxt->misc_dev_inuse = 1;
     kref_get(&hxt->ref);
-    pr_err("Z2-OPEN: done\n");
+    dev_dbg(&hxt->spi->dev, "Z2-OPEN: done\n");
     return 0;
 }
 
