@@ -72,6 +72,19 @@
 			regulator-name = "touch-core";
 		};
 
+		/* Touch ID sensor (ADT spi3/mesa: function-mesa_pwr1v8, mesa_pwr) */
+		mesa_1v8: regulator-mesa-1v8 {
+			compatible = "apple,adelyn-mesa-1v8-regulator";
+			regulator-name = "mesa-1v8";
+			regulator-boot-on;
+		};
+
+		mesa_3v0: regulator-mesa-3v0 {
+			compatible = "apple,adelyn-mesa-3v0-regulator";
+			regulator-name = "mesa-3v0";
+			regulator-boot-on;
+		};
+
 		pmu_gpio: gpio {
 			compatible = "apple,d2333-pmic-gpio";
 			gpio-controller;
@@ -189,6 +202,27 @@
 	      <0x2 0x10e00000 0x0 0xd8000>;
 	firmware-name = "apple/aop-t8010.bin", "apple/aop-t8010-ext.bin";
 	status = "okay";
+
+	aop_button: aop-button {
+		compatible = "apple,t8010-aop-button";
+	};
+
+	/*
+	 * The AD7149 that samples the button. The bootloader adds its factory
+	 * calibration from the Apple device tree (iop-aop-nub/turtle:
+	 * bt-pico-cal, orb-offset-cal, bt-inverse-filter-cal,
+	 * turtle-temperature-cal, turtle-hot-probe-cal) as "apple,<name>".
+	 */
+	aop_turtle: turtle {
+		compatible = "apple,t8010-aop-turtle";
+	};
+
+	/* The AOP's side of the Touch ID sensor (iop-aop-nub/aop-mesa) */
+	aop_mesa: mesa {
+		compatible = "apple,t8010-aop-mesa";
+		vdd18-supply = <&mesa_1v8>;
+		vdd30-supply = <&mesa_3v0>;
+	};
 };
 
 /* No audio service in the iPhone 7 AOP: the microphones are on the codec. */
