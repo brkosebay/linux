@@ -16,6 +16,14 @@
 		bluetooth0 = &bluetooth;
 	};
 
+	/* ADT clock-ids 309: /arm-io clock-frequencies entry 53 */
+	clk_spi3: clock-spi3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "clk_spi3";
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -337,6 +345,7 @@
 };
 
 &spi3 {
+	clocks = <&clk_spi3>;
 	/* Apple clock phase 3: CFG[20] needs WORD_DELAY >= 2 (AppleSamsungSPI) */
 	apple,t8010-word-delay = <2>;
 	status = "okay";
