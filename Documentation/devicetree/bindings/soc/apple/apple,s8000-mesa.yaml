@@ -68,11 +68,23 @@ properties:
     minimum: 1
     maximum: 5000
 
+  apple,aop-mesa:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The AOP's Mesa service on boards where the AOP reads the sensor too.
+      That service owns both supplies and cycles them between its reset
+      notices; the sensor then has no supplies of its own.
+
 required:
   - compatible
   - reg
-  - vdd-1v8-supply
-  - vdd-3v0-supply
+
+oneOf:
+  - required:
+      - vdd-1v8-supply
+      - vdd-3v0-supply
+  - required:
+      - apple,aop-mesa
 
 unevaluatedProperties: false
 
