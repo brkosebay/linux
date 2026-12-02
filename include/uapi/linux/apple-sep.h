@@ -136,7 +136,8 @@ struct sep_bio_attest {
 #define SEP_BIO_A9_BLOB_MAX    65536U
 #define SEP_BIO_A9_USER        0U
 #define SEP_BIO_A9_GLOBAL      1U
-#define SEP_BIO_A9_CAPACITY    3U
+/* Identities of one user in the SEP: the enclave holds five templates. */
+#define SEP_BIO_A9_CAPACITY    5U
 
 struct sep_bio_a9_blob {
 	__u32 kind;		/* PREPARE selector, zero for LOAD */
@@ -144,6 +145,11 @@ struct sep_bio_a9_blob {
 	__aligned_u64 data;	/* userspace buffer, BLOB_MAX bytes for PREPARE */
 };
 
+/*
+ * The size of this table is part of the two IDENTITIES ioctl numbers. The
+ * table had three slots at first; the numbers of that size still work for a
+ * table of at most three identities, and GET fails with EOVERFLOW for more.
+ */
 struct sep_bio_a9_identities {
 	__u32 count;
 	__u32 reserved;
