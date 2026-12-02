@@ -13,6 +13,25 @@ menuconfig INPUT_MISC
 
 if INPUT_MISC
 
+config INPUT_APPLE_MESA_SPI
+	tristate "Apple iPhone 7 Mesa SPI sensor"
+	depends on SPI && OF
+	help
+	  Read the status record and serial reply from the Mesa sensor.
+
+config INPUT_APPLE_AOP_BUTTON
+	tristate "Apple iPhone 7 Home button (AOP)"
+	depends on APPLE_AOP_T8010
+	help
+	  Report the solid-state Home button of the iPhone 7 and 7 Plus,
+	  whose press the Always-On Processor's firmware decides and sends,
+	  as KEY_HOMEPAGE, with its force on a second input device. The
+	  same module serves the AOP's AD7149 and Touch ID sensor services
+	  the button depends on.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple-aop-button.
+
 config INPUT_APPLE_J120_COVER
 	tristate "Apple J120 magnetic cover switch"
 	depends on OF && MFD_SIMPLE_MFD_I2C

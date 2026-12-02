@@ -1,0 +1,901 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Home button of the iPhone 7 and 7 Plus, served by the Always-On Processor
+ *
+ * The button has no switch. The AOP firmware reads its force and touch
+ * sensor itself, decides the click (press, release, multi-click, long press)
+ * and sends the result to the application processor as reports of its
+ * "aop-button" service, as it does for iOS's AppleSPUButtonDriver. Each
+ * report is a HID input report (EPIC report subtype 0xc4) described by the
+ * firmware's own report descriptor:
+ *
+ *   0      report ID 0x80
+ *   1      Consumer Menu: the button is down
+ *   2      Sensor Human Touch State: a finger is on the button
+ *   3      Sensor Custom 0x550 (not used by iOS)
+ *   4      press count (multi-click)
+ *   5      long press
+ *   6      terminal (the click sequence is over)
+ *   7      click speed class, 0 to 2
+ *   8      force stage (0 up, 1 down)
+ *   9-12   le32 force progress, 16.16 (1.0 = the click threshold)
+ *   13-16  le32 Sensor Force, grams by the descriptor (a signed 16-bit value)
+ *   17-117 padding
+ *
+ * The firmware sends a report only for click states whose entry in its
+ * click-state table (property 0xd8, one entry per state and speed) is
+ * enabled, and the table starts out empty; on iOS user space fills it, and
+ * this driver sends the table iOS uses. The slot of an entry is the haptic
+ * asset the AOP plays for that state; this driver leaves it at -1, no click.
+ * The button's touch path and its sensor setup only run once the service is
+ * enabled (command 0x24), the sensor is only sampled periodically with a
+ * report interval (property 0) set, and not at all before the AOP has seen
+ * the Touch ID sensor come out of an announced reset (the "mesa" service
+ * below).
+ *
+ * Writing 1 or 0 to the "simulate" attribute hands the firmware a click
+ * result of its own format (command 0x25): a report without the sensor.
+ */
+
+#include <linux/array_size.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/errno.h>
+#include <linux/input.h>
+#include <linux/kstrtox.h>
+#include <linux/limits.h>
+#include <linux/minmax.h>
+#include <linux/mod_devicetable.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
+#include <linux/property.h>
+#include <linux/regulator/consumer.h>
+#include <linux/printk.h>
+#include <linux/seq_file.h>
+#include <linux/soc/apple/aop.h>
+#include <linux/sysfs.h>
+#include <linux/types.h>
+#include <linux/unaligned.h>
+
+/* EPIC commands of the service (the subtype; data follows a le32 0) */
+#define AOP_BUTTON_CMD_ENABLE		0x24	/* u8: button sensor on or off */
+#define AOP_BUTTON_CMD_INJECT		0x25	/* one click-algorithm result */
+#define AOP_BUTTON_INJECT_LEN		0x78
+
+/* Offsets in a click-algorithm result (the firmware's copy at Button+0x528) */
+#define AOP_BUTTON_INJ_TOUCH		0x08
+#define AOP_BUTTON_INJ_STATE		0x09
+#define AOP_BUTTON_INJ_PROGRESS		0x0a
+#define AOP_BUTTON_INJ_COUNT		0x0f
+#define AOP_BUTTON_INJ_TERMINAL		0x10
+
+/* Generic service commands (firmware dispatcher 0x0101ded0) */
+#define AOP_CMD_GET_PROPERTY		0x0a	/* le32 key; reply: the value */
+
+/* Service properties */
+#define AOP_BUTTON_PROP_REPORT_INTERVAL	0x00	/* le32 us: the sampling timer */
+#define AOP_BUTTON_PROP_CLICK_STATE	0xd8	/* struct aop_button_click_state */
+#define AOP_BUTTON_PROP_VERBOSE		0x28	/* u8: log click events to syslog */
+
+#define AOP_BUTTON_REPORT		0xc4
+#define AOP_BUTTON_REPORT_ID		0x80
+#define AOP_BUTTON_REPORT_LEN		118
+#define AOP_BUTTON_REPORT_MIN		17	/* through the force field */
+
+#define AOP_BUTTON_OFF_MENU		1
+#define AOP_BUTTON_OFF_TOUCH		2
+#define AOP_BUTTON_OFF_COUNT		4
+#define AOP_BUTTON_OFF_LONG		5
+#define AOP_BUTTON_OFF_TERMINAL		6
+#define AOP_BUTTON_OFF_SPEED		7
+#define AOP_BUTTON_OFF_STAGE		8
+#define AOP_BUTTON_OFF_PROGRESS		9
+#define AOP_BUTTON_OFF_FORCE		13
+
+/* Click speeds of the firmware's table: each state has an entry per speed */
+#define AOP_BUTTON_SPEEDS		3
+#define AOP_BUTTON_NO_HAPTIC		(-1)
+
+/* One entry of the click-state table, as the firmware takes it (37 bytes) */
+struct aop_button_click_state {
+	__le32 state;
+	__le32 speed;
+	u8 enable;
+	__le32 gain;
+	__le64 min_time;
+	__le64 max_time;
+	__le32 slot;
+	__le32 haptic_type;
+} __packed;
+
+/*
+ * The table iOS 14.1 leaves in the firmware once SpringBoard is up (its
+ * second batch, logged by AppleSPUButtonDriver as "SSHB_ASSET CONFIG/UPDATE").
+ * States: 0/1 first press down/up, 2/3 second press down/up, 14/15 long
+ * press down/up; 6 to 9 are enabled by iOS without an asset. Times are in
+ * microseconds, gains 16.16. Every entry holds at all three speeds. The
+ * firmware takes the double-click window from state 2, the long-press time
+ * from state 14's maximum and the maximum click count (2) from states 2 and
+ * 4 (disabled). iOS gives the press states haptic assets 0 to 3 (the click);
+ * they stay at -1 until the haptics driver has loaded the waveforms.
+ */
+static const struct {
+	u8 state;
+	u32 gain;
+	u32 min_time;
+	u32 max_time;
+} apple_aop_button_click_table[] = {
+	{  0, 0x10000,      0,      0 },
+	{  1, 0x08000,      0,      0 },
+	{  2, 0x10000, 250000, 349999 },
+	{  3, 0x08000,      0,      0 },
+	{  6,       0,      0,      0 },
+	{  7,       0,      0,      0 },
+	{  8,       0, 250000, 349999 },
+	{  9,       0,      0,      0 },
+	{ 14,       0, 200000, 400000 },
+	{ 15, 0x08000,      0,      0 },
+};
+
+static bool activate = true;
+module_param(activate, bool, 0444);
+MODULE_PARM_DESC(activate, "Send the service's enable command (0x24) at probe");
+
+/*
+ * The firmware samples the button sensor on a timer whose period is the
+ * service's report interval (property 0); with 0 it only samples once per
+ * finger-detect event. iOS sends the interval its user space asks for.
+ */
+static unsigned int report_interval_us = 10000;
+module_param(report_interval_us, uint, 0444);
+MODULE_PARM_DESC(report_interval_us, "Sampling period sent to the AOP (property 0), in microseconds");
+
+static bool verbose;
+module_param(verbose, bool, 0444);
+MODULE_PARM_DESC(verbose, "Make the AOP firmware log every click event to its syslog");
+
+struct apple_aop_button {
+	struct device *dev;
+	const struct apple_aop_service *service;
+	struct input_dev *keys;
+	struct input_dev *force;
+	unsigned long reports;
+	bool dumped;
+	bool warned_id;
+};
+
+static void apple_aop_button_report(void *cookie, u16 subtype, const void *data, size_t len)
+{
+	struct apple_aop_button *button = cookie;
+	const u8 *report = data;
+	s32 force;
+
+	if (subtype != AOP_BUTTON_REPORT)
+		return;
+	button->reports++;
+
+	if (!button->dumped) {
+		button->dumped = true;
+		dev_info(button->dev, "first report, %zu bytes\n", len);
+		print_hex_dump(KERN_INFO, "apple-aop-button: ", DUMP_PREFIX_OFFSET, 16, 1,
+			       data, min_t(size_t, len, 32), false);
+	}
+
+	if (len < AOP_BUTTON_REPORT_MIN)
+		return;
+	if (report[0] != AOP_BUTTON_REPORT_ID) {
+		if (len != AOP_BUTTON_REPORT_LEN)
+			return;
+		/* The length fits, so take it: the ID is the only doubt */
+		if (!button->warned_id) {
+			button->warned_id = true;
+			dev_warn(button->dev, "report ID %#04x, expected %#04x\n",
+				 report[0], AOP_BUTTON_REPORT_ID);
+		}
+	}
+
+	dev_dbg(button->dev,
+		"menu %u touch %u count %u long %u terminal %u speed %u stage %u progress %#x force %d\n",
+		report[AOP_BUTTON_OFF_MENU], report[AOP_BUTTON_OFF_TOUCH],
+		report[AOP_BUTTON_OFF_COUNT], report[AOP_BUTTON_OFF_LONG],
+		report[AOP_BUTTON_OFF_TERMINAL], report[AOP_BUTTON_OFF_SPEED],
+		report[AOP_BUTTON_OFF_STAGE],
+		get_unaligned_le32(report + AOP_BUTTON_OFF_PROGRESS),
+		(s32)get_unaligned_le32(report + AOP_BUTTON_OFF_FORCE));
+
+	input_report_key(button->keys, KEY_HOMEPAGE, report[AOP_BUTTON_OFF_MENU] != 0);
+	input_sync(button->keys);
+
+	force = (s32)get_unaligned_le32(report + AOP_BUTTON_OFF_FORCE);
+	input_report_abs(button->force, ABS_PRESSURE, clamp(force, 0, S16_MAX));
+	input_report_abs(button->force, ABS_MISC,
+			 min_t(u32, get_unaligned_le32(report + AOP_BUTTON_OFF_PROGRESS),
+			       S32_MAX));
+	input_sync(button->force);
+}
+
+static int apple_aop_button_command(struct apple_aop_button *button, u16 command, u8 value)
+{
+	u8 buf[5] = { 0, 0, 0, 0, value };	/* le32 0, then the data */
+
+	/* Negative: no answer; positive: the firmware's return code */
+	return apple_aop_call(button->service, command, buf, sizeof(buf), NULL, 0);
+}
+
+static int apple_aop_button_configure(struct apple_aop_button *button)
+{
+	struct aop_button_click_state entry = {
+		.enable = 1,
+		.slot = cpu_to_le32((u32)AOP_BUTTON_NO_HAPTIC),
+	};
+	unsigned int i, speed;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(apple_aop_button_click_table); i++) {
+		entry.state = cpu_to_le32(apple_aop_button_click_table[i].state);
+		entry.gain = cpu_to_le32(apple_aop_button_click_table[i].gain);
+		entry.min_time = cpu_to_le64(apple_aop_button_click_table[i].min_time);
+		entry.max_time = cpu_to_le64(apple_aop_button_click_table[i].max_time);
+
+		for (speed = 0; speed < AOP_BUTTON_SPEEDS; speed++) {
+			entry.speed = cpu_to_le32(speed);
+			ret = apple_aop_set_property(button->service, AOP_BUTTON_PROP_CLICK_STATE,
+						     &entry, sizeof(entry));
+			if (ret)
+				return dev_err_probe(button->dev, ret, "click state %u speed %u\n",
+						     apple_aop_button_click_table[i].state, speed);
+		}
+	}
+
+	return 0;
+}
+
+static int apple_aop_button_set_u32(struct apple_aop_button *button, u32 key, u32 value)
+{
+	__le32 le = cpu_to_le32(value);
+
+	return apple_aop_set_property(button->service, key, &le, sizeof(le));
+}
+
+/*
+ * Hand the firmware one click-algorithm result, as its click algorithm does:
+ * a single click, down (1) or up (0). It goes through the firmware's click
+ * table and report path, without the sensor.
+ */
+static ssize_t simulate_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct apple_aop_button *button = dev_get_drvdata(dev);
+	u8 msg[4 + AOP_BUTTON_INJECT_LEN] = { };	/* le32 0, then the result */
+	u8 *res = msg + 4;
+	bool down;
+	int ret;
+
+	ret = kstrtobool(buf, &down);
+	if (ret)
+		return ret;
+
+	/* Timestamp 0: the firmware takes the current time */
+	res[AOP_BUTTON_INJ_TOUCH] = down;
+	res[AOP_BUTTON_INJ_STATE] = down;
+	put_unaligned_le32(down ? 0x10000 : 0, res + AOP_BUTTON_INJ_PROGRESS);
+	res[AOP_BUTTON_INJ_COUNT] = 1;
+	res[AOP_BUTTON_INJ_TERMINAL] = !down;
+
+	ret = apple_aop_call(button->service, AOP_BUTTON_CMD_INJECT, msg, sizeof(msg), NULL, 0);
+	if (ret) {
+		dev_warn(dev, "inject command returned %#x\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	return count;
+}
+static DEVICE_ATTR_WO(simulate);
+
+static struct attribute *apple_aop_button_attrs[] = {
+	&dev_attr_simulate.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(apple_aop_button);
+
+static int apple_aop_get_property(const struct apple_aop_service *service, u32 key,
+				  void *value, size_t len)
+{
+	u8 req[8] = { };	/* le32 0, then the key */
+
+	put_unaligned_le32(key, req + 4);
+	return apple_aop_call(service, AOP_CMD_GET_PROPERTY, req, sizeof(req), value, len);
+}
+
+/* Read back properties of a service: return code and the first bytes */
+static void apple_aop_show_properties(struct seq_file *s,
+				      const struct apple_aop_service *service,
+				      const u32 *keys, unsigned int count, size_t len)
+{
+	u8 value[32];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < count; i++) {
+		memset(value, 0, sizeof(value));
+		ret = apple_aop_get_property(service, keys[i], value, min(len, sizeof(value)));
+		seq_printf(s, "%#04x: %d %*phN\n", keys[i], ret, (int)min(len, sizeof(value)), value);
+	}
+}
+
+static void apple_aop_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+/* A debugfs directory per child, named after the device */
+static struct dentry *apple_aop_debugfs_dir(struct device *dev)
+{
+	struct dentry *dir = debugfs_create_dir(dev_name(dev), NULL);
+
+	if (IS_ERR(dir) || devm_add_action_or_reset(dev, apple_aop_debugfs_remove, dir))
+		return NULL;
+	return dir;
+}
+
+/*
+ * Button properties worth reading back (getProperty 0x0100b800): 0 report
+ * interval (+0xe54), 0xd4 button down (+0x60d), 0xd5 (+0x600), 0xd9 disabled
+ * by property 0xd9 (+0xe58), 0xdd asset timer, 0xd0 and 0xd1 two counters.
+ */
+static int apple_aop_button_props_show(struct seq_file *s, void *unused)
+{
+	static const u32 keys[] = { 0x00, 0xd4, 0xd5, 0xd9, 0xdd, 0xd0, 0xd1 };
+	struct apple_aop_button *button = dev_get_drvdata(s->private);
+
+	apple_aop_show_properties(s, button->service, keys, ARRAY_SIZE(keys), 9);
+	seq_printf(s, "reports %lu\n", button->reports);
+	return 0;
+}
+
+static void apple_aop_button_stop(void *data)
+{
+	struct apple_aop_button *button = data;
+
+	/* As iOS does when the service powers down: stop the sampling timer */
+	apple_aop_button_set_u32(button, AOP_BUTTON_PROP_REPORT_INTERVAL, 0);
+
+	/*
+	 * The service stays enabled and the table stays filled: the firmware
+	 * keeps both until the AOP restarts, and a later probe sets them again.
+	 */
+	apple_aop_unlisten(button->service);
+	dev_info(button->dev, "%lu reports\n", button->reports);
+}
+
+static int apple_aop_button_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	const struct apple_aop_service *service = dev_get_platdata(dev);
+	struct apple_aop_button *button;
+	struct dentry *dir;
+	u8 on = 1;
+	int ret;
+
+	if (!service)
+		return -ENODEV;
+
+	button = devm_kzalloc(dev, sizeof(*button), GFP_KERNEL);
+	if (!button)
+		return -ENOMEM;
+	button->dev = dev;
+	button->service = service;
+	platform_set_drvdata(pdev, button);
+
+	button->keys = devm_input_allocate_device(dev);
+	if (!button->keys)
+		return -ENOMEM;
+	button->keys->name = "Apple Home Button";
+	button->keys->phys = "apple-aop-button/input0";
+	button->keys->id.bustype = BUS_HOST;
+	input_set_capability(button->keys, EV_KEY, KEY_HOMEPAGE);
+
+	/*
+	 * The force (grams by the firmware's report descriptor, unchecked) and
+	 * the progress towards the click (16.16), on a device of their
+	 * own so that the key device stays a plain keyboard for user space.
+	 */
+	button->force = devm_input_allocate_device(dev);
+	if (!button->force)
+		return -ENOMEM;
+	button->force->name = "Apple Home Button Force";
+	button->force->phys = "apple-aop-button/input1";
+	button->force->id.bustype = BUS_HOST;
+	input_set_abs_params(button->force, ABS_PRESSURE, 0, S16_MAX, 0, 0);
+	input_set_abs_params(button->force, ABS_MISC, 0, S32_MAX, 0, 0);
+
+	ret = input_register_device(button->keys);
+	if (ret)
+		return ret;
+	ret = input_register_device(button->force);
+	if (ret)
+		return ret;
+
+	ret = apple_aop_listen(service, apple_aop_button_report, button);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, apple_aop_button_stop, button);
+	if (ret)
+		return ret;
+
+	if (verbose) {
+		ret = apple_aop_set_property(service, AOP_BUTTON_PROP_VERBOSE, &on, sizeof(on));
+		if (ret)
+			dev_warn(dev, "verbose logging not enabled: %d\n", ret);
+	}
+
+	ret = apple_aop_button_configure(button);
+	if (ret)
+		return ret;
+
+	ret = apple_aop_button_set_u32(button, AOP_BUTTON_PROP_REPORT_INTERVAL,
+				       report_interval_us);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot set the report interval\n");
+
+	if (activate) {
+		ret = apple_aop_button_command(button, AOP_BUTTON_CMD_ENABLE, 1);
+		if (ret)
+			dev_warn(dev, "enable command returned %#x\n", ret);
+	}
+
+	dir = apple_aop_debugfs_dir(dev);
+	if (dir)
+		debugfs_create_devm_seqfile(dev, "properties", dir, apple_aop_button_props_show);
+
+	dev_info(dev, "Home button ready on endpoint %#x channel %u%s\n",
+		 service->endpoint, service->channel, activate ? ", enabled" : "");
+	return 0;
+}
+
+/*
+ * "turtle": the AOP's AD7149 service (AD7149.cpp), which samples the button's
+ * capacitance sensor for the button service. iOS hands it the unit's factory
+ * calibration from syscfg (AppleSPU table fffffff006d8e668), then the
+ * calibration state (property 0x3d). The firmware takes 0x0b (48 bytes),
+ * 0xd0 (16), 0xd1 (28) and 0xd6 (56), each with its own magic and checksum,
+ * and rejects 0xd5. Property 0x3d, any value, marks its calibration complete
+ * and stops its 60 s fallback timer (0x01056788); without it the fallback
+ * marks it complete uncalibrated. It samples nothing before either.
+ */
+static const struct apple_aop_calibration apple_aop_turtle_calibration[] = {
+	{ "apple,bt-pico-cal", 0x0b, 1 },
+	{ "apple,orb-offset-cal", 0xd0, 1 },
+	{ "apple,bt-inverse-filter-cal", 0xd1, 1 },
+	{ "apple,turtle-temperature-cal", 0xd5, 0 },
+	{ "apple,turtle-hot-probe-cal", 0xd6, 1 },
+};
+
+struct apple_aop_svc {
+	const struct apple_aop_service *service;
+};
+
+/* AD7149 properties (getProperty, firmware vtable 0x01072914 slot 7) */
+static int apple_aop_turtle_props_show(struct seq_file *s, void *unused)
+{
+	static const u32 keys[] = { 0x00, 0x0f, 0x10, 0x11, 0xd2 };
+	struct apple_aop_svc *child = dev_get_drvdata(s->private);
+
+	apple_aop_show_properties(s, child->service, keys, ARRAY_SIZE(keys), 4);
+	return 0;
+}
+
+static int apple_aop_turtle_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	const struct apple_aop_service *service = dev_get_platdata(dev);
+	struct apple_aop_svc *child;
+	struct dentry *dir;
+	int ret;
+
+	if (!service)
+		return -ENODEV;
+	child = devm_kzalloc(dev, sizeof(*child), GFP_KERNEL);
+	if (!child)
+		return -ENOMEM;
+	child->service = service;
+	platform_set_drvdata(pdev, child);
+
+	ret = apple_aop_calibrate(service, dev, apple_aop_turtle_calibration,
+				  ARRAY_SIZE(apple_aop_turtle_calibration));
+	if (ret)
+		dev_warn(dev, "calibration state not sent: %d\n", ret);
+
+	dir = apple_aop_debugfs_dir(dev);
+	if (dir)
+		debugfs_create_devm_seqfile(dev, "properties", dir, apple_aop_turtle_props_show);
+	return 0;
+}
+
+static const struct of_device_id apple_aop_turtle_of_match[] = {
+	{ .compatible = "apple,t8010-aop-turtle" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_aop_turtle_of_match);
+
+static struct platform_driver apple_aop_turtle_driver = {
+	.driver = {
+		.name = "apple-aop-turtle",
+		.of_match_table = apple_aop_turtle_of_match,
+	},
+	.probe = apple_aop_turtle_probe,
+};
+
+/*
+ * "mesa": the AOP's side of the Touch ID sensor (Mesa.cpp). The button
+ * service samples nothing until this service has seen "reset complete"
+ * (bit 3 of the one status byte the AOP reads from the sensor) and
+ * broadcast it (event 6); a reset begin clears it again (event 3). The AOP
+ * only reads the sensor after a reset begin (command 0x20) and end (0x21)
+ * from the AP: the end, once the count of begins is back to zero, turns the
+ * sensor's lines back on ("isolator" service 0x23) and marks the sensor
+ * present. 0x21 without 0x20 stops the AOP firmware (assert in 0x0101715c),
+ * so the two only go out as a pair.
+ *
+ * iOS sends them around every power cycle of the sensor: AppleMesa's
+ * powerOnReset (fffffff005e7f384, fffffff005e7f7d4) is reset begin, 3.0 V
+ * off, 1.8 V off, 1.8 V on, 3.0 V on, then 10 ms and reset end
+ * (AppleSPUMesaDriver fffffff005c4bf34, which holds a power assertion from
+ * begin to end), with the delays of the sensor's node in Apple's device
+ * tree. With a 3.0 V supply nothing goes over SPI in between. Linux has no
+ * driver for the sensor itself, so this service owns its two supplies and
+ * runs that sequence at probe, as iOS does at boot.
+ *
+ * The AOP reads the status when the button service asks it with command
+ * 0x25 {0} before each sampling cycle. The same command from the AP takes
+ * the same path (Mesa's command handler 0x01016bfc), so after the reset the
+ * driver asks for a few reads itself rather than waiting for a cycle. Once a
+ * read saw bit 3, later ones do nothing. The AOP logs "reset complete" to
+ * its syslog; nothing returns it to the AP.
+ */
+#define AOP_MESA_CMD_RESET_BEGIN	0x20
+#define AOP_MESA_CMD_RESET_END		0x21
+#define AOP_MESA_CMD_STATUS		0x25	/* u8 0: read the sensor's status */
+#define AOP_MESA_NOTICE_DELAY_MS	10	/* AppleSPUMesaDriver, before reset end */
+#define AOP_MESA_STATUS_READS		10
+#define AOP_MESA_STATUS_PERIOD_MS	100
+
+struct apple_aop_mesa_timing {
+	unsigned int on_1v8_3v0_ms;
+	unsigned int on_ms;
+	unsigned int off_3v0_1v8_ms;
+	unsigned int off_ms;
+};
+
+/*
+ * iPhone 7 (D101 /arm-io/spi3/mesa): power-on-1v8-3v0-delay 3,
+ * power-on-delay 7, power-off-3v0-1v8-delay 4, power-off-delay 6.
+ */
+static const struct apple_aop_mesa_timing apple_aop_mesa_t8010_timing = {
+	.on_1v8_3v0_ms = 3,
+	.on_ms = 7,
+	.off_3v0_1v8_ms = 4,
+	.off_ms = 6,
+};
+
+static bool mesa_reset = true;
+module_param(mesa_reset, bool, 0444);
+MODULE_PARM_DESC(mesa_reset, "Power-cycle the Touch ID sensor with the AOP's reset notices at probe");
+
+struct apple_aop_mesa {
+	struct device *dev;
+	const struct apple_aop_service *service;
+	const struct apple_aop_mesa_timing *timing;
+	struct regulator *vdd18;
+	struct regulator *vdd30;
+	struct wakeup_source *ws;
+	struct mutex lock; /* one reset at a time */
+};
+
+static int apple_aop_mesa_command(struct apple_aop_mesa *mesa, u16 command)
+{
+	u8 buf[4] = { };	/* le32 0, no data */
+
+	return apple_aop_call(mesa->service, command, buf, sizeof(buf), NULL, 0);
+}
+
+static int apple_aop_mesa_read_status(struct apple_aop_mesa *mesa)
+{
+	u8 buf[5] = { };	/* le32 0, u8 0: a status read only */
+	u8 reply[2];
+
+	return apple_aop_call(mesa->service, AOP_MESA_CMD_STATUS, buf, sizeof(buf),
+			      reply, sizeof(reply));
+}
+
+static int apple_aop_mesa_power_on(struct apple_aop_mesa *mesa)
+{
+	int ret;
+
+	ret = regulator_enable(mesa->vdd18);
+	if (ret)
+		return ret;
+	msleep(mesa->timing->on_1v8_3v0_ms);
+	ret = regulator_enable(mesa->vdd30);
+	if (ret) {
+		regulator_disable(mesa->vdd18);
+		return ret;
+	}
+	msleep(mesa->timing->on_ms);
+	return 0;
+}
+
+static int apple_aop_mesa_power_off(struct apple_aop_mesa *mesa)
+{
+	int ret;
+
+	ret = regulator_disable(mesa->vdd30);
+	if (ret)
+		return ret;
+	msleep(mesa->timing->off_3v0_1v8_ms);
+	ret = regulator_disable(mesa->vdd18);
+	if (ret) {
+		if (regulator_enable(mesa->vdd30))
+			dev_err(mesa->dev, "3.0 V supply left off\n");
+		return ret;
+	}
+	msleep(mesa->timing->off_ms);
+	return 0;
+}
+
+/* AppleMesa's powerOnReset with AppleSPUMesaDriver's notices around it */
+static int apple_aop_mesa_reset(struct apple_aop_mesa *mesa)
+{
+	struct device *dev = mesa->dev;
+	int ret, pret;
+
+	mutex_lock(&mesa->lock);
+	__pm_stay_awake(mesa->ws);
+
+	ret = apple_aop_mesa_command(mesa, AOP_MESA_CMD_RESET_BEGIN);
+	if (ret) {
+		/* Not taken: an end notice alone would stop the firmware */
+		dev_err(dev, "reset begin returned %d, sensor left on\n", ret);
+		goto out;
+	}
+
+	pret = apple_aop_mesa_power_off(mesa);
+	if (!pret)
+		pret = apple_aop_mesa_power_on(mesa);
+	if (pret)
+		dev_err(dev, "sensor power cycle failed: %d\n", pret);
+
+	msleep(AOP_MESA_NOTICE_DELAY_MS);
+	ret = apple_aop_mesa_command(mesa, AOP_MESA_CMD_RESET_END);
+	if (ret)
+		dev_err(dev, "reset end returned %d\n", ret);
+	else
+		ret = pret;
+out:
+	__pm_relax(mesa->ws);
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
+static int apple_aop_mesa_reset_and_read(struct apple_aop_mesa *mesa)
+{
+	unsigned int i, failed = 0;
+	int ret;
+
+	ret = apple_aop_mesa_reset(mesa);
+	if (ret)
+		return ret;
+
+	/*
+	 * Each read is what the button service's cycle would ask for; a failed
+	 * one is logged and the next still goes out, so that a sensor that
+	 * comes up late is still seen.
+	 */
+	for (i = 0; i < AOP_MESA_STATUS_READS; i++) {
+		if (i)
+			msleep(AOP_MESA_STATUS_PERIOD_MS);
+		ret = apple_aop_mesa_read_status(mesa);
+		if (ret) {
+			failed++;
+			dev_warn(mesa->dev, "status read %u returned %d\n", i, ret);
+		}
+	}
+	dev_info(mesa->dev, "sensor reset, %u status reads, %u failed\n",
+		 AOP_MESA_STATUS_READS, failed);
+	return failed == AOP_MESA_STATUS_READS ? ret : 0;
+}
+
+static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct apple_aop_mesa *mesa = dev_get_drvdata(dev);
+	bool go;
+	int ret;
+
+	ret = kstrtobool(buf, &go);
+	if (ret)
+		return ret;
+	if (!go)
+		return count;
+
+	ret = apple_aop_mesa_reset_and_read(mesa);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	return count;
+}
+static DEVICE_ATTR_WO(reset);
+
+static ssize_t status_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct apple_aop_mesa *mesa = dev_get_drvdata(dev);
+	int ret;
+
+	ret = apple_aop_mesa_read_status(mesa);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	return count;
+}
+static DEVICE_ATTR_WO(status);
+
+static struct attribute *apple_aop_mesa_attrs[] = {
+	&dev_attr_reset.attr,
+	&dev_attr_status.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(apple_aop_mesa);
+
+static void apple_aop_mesa_ws_unregister(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
+/*
+ * Unbind: iOS's power-off half (begin, 3.0 V off, 1.8 V off), so the
+ * supplies go off in Apple's order with the AOP told. The end notice
+ * follows at once, so that the AOP's count of begins is back to zero
+ * and the next probe's announced reset is taken; the AOP then finds no
+ * reset flag on the unpowered sensor and keeps the button idle.
+ */
+static void apple_aop_mesa_off(void *data)
+{
+	struct apple_aop_mesa *mesa = data;
+	int begin, ret;
+
+	mutex_lock(&mesa->lock);
+	__pm_stay_awake(mesa->ws);
+	begin = apple_aop_mesa_command(mesa, AOP_MESA_CMD_RESET_BEGIN);
+	if (begin)
+		dev_err(mesa->dev, "reset begin returned %d\n", begin);
+	ret = apple_aop_mesa_power_off(mesa);
+	if (ret)
+		dev_err(mesa->dev, "sensor power off failed: %d\n", ret);
+	if (!begin) {
+		ret = apple_aop_mesa_command(mesa, AOP_MESA_CMD_RESET_END);
+		if (ret)
+			dev_err(mesa->dev, "reset end returned %d\n", ret);
+	}
+	__pm_relax(mesa->ws);
+	mutex_unlock(&mesa->lock);
+}
+
+static int apple_aop_mesa_get_supply(struct apple_aop_mesa *mesa, const char *name,
+				     struct regulator **supply)
+{
+	struct regulator *reg;
+
+	reg = devm_regulator_get(mesa->dev, name);
+	if (IS_ERR(reg))
+		return dev_err_probe(mesa->dev, PTR_ERR(reg), "no %s supply\n", name);
+	*supply = reg;
+	return 0;
+}
+
+static int apple_aop_mesa_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	const struct apple_aop_service *service = dev_get_platdata(dev);
+	struct apple_aop_mesa *mesa;
+	int ret;
+
+	if (!service)
+		return -ENODEV;
+	mesa = devm_kzalloc(dev, sizeof(*mesa), GFP_KERNEL);
+	if (!mesa)
+		return -ENOMEM;
+	mesa->dev = dev;
+	mesa->service = service;
+	mesa->timing = device_get_match_data(dev);
+	if (!mesa->timing)
+		return -EINVAL;
+	ret = devm_mutex_init(dev, &mesa->lock);
+	if (ret)
+		return ret;
+	platform_set_drvdata(pdev, mesa);
+
+	ret = apple_aop_mesa_get_supply(mesa, "vdd18", &mesa->vdd18);
+	if (ret)
+		return ret;
+	ret = apple_aop_mesa_get_supply(mesa, "vdd30", &mesa->vdd30);
+	if (ret)
+		return ret;
+
+	mesa->ws = wakeup_source_register(dev, dev_name(dev));
+	if (!mesa->ws)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, apple_aop_mesa_ws_unregister, mesa->ws);
+	if (ret)
+		return ret;
+
+	/*
+	 * The bootloader leaves both supplies on and iOS's PMU driver turns
+	 * them on once at start, so this normally changes nothing. If they
+	 * were off (an earlier unbind), the announced reset below brings the
+	 * AOP back in step. They stay on: the AOP reads the sensor for the
+	 * button whenever it samples.
+	 */
+	ret = apple_aop_mesa_power_on(mesa);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot turn the sensor on\n");
+	ret = devm_add_action_or_reset(dev, apple_aop_mesa_off, mesa);
+	if (ret)
+		return ret;
+
+	if (mesa_reset)
+		apple_aop_mesa_reset_and_read(mesa);
+	return 0;
+}
+
+static const struct of_device_id apple_aop_mesa_of_match[] = {
+	{ .compatible = "apple,t8010-aop-mesa", .data = &apple_aop_mesa_t8010_timing },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_aop_mesa_of_match);
+
+static struct platform_driver apple_aop_mesa_driver = {
+	.driver = {
+		.name = "apple-aop-mesa",
+		.of_match_table = apple_aop_mesa_of_match,
+		.dev_groups = apple_aop_mesa_groups,
+	},
+	.probe = apple_aop_mesa_probe,
+};
+
+static const struct of_device_id apple_aop_button_of_match[] = {
+	{ .compatible = "apple,t8010-aop-button" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_aop_button_of_match);
+
+static struct platform_driver apple_aop_button_driver = {
+	.driver = {
+		.name = "apple-aop-button",
+		.of_match_table = apple_aop_button_of_match,
+		.dev_groups = apple_aop_button_groups,
+	},
+	.probe = apple_aop_button_probe,
+};
+static struct platform_driver *const apple_aop_button_drivers[] = {
+	&apple_aop_button_driver,
+	&apple_aop_turtle_driver,
+	&apple_aop_mesa_driver,
+};
+
+static int __init apple_aop_button_init(void)
+{
+	return platform_register_drivers(apple_aop_button_drivers,
+					 ARRAY_SIZE(apple_aop_button_drivers));
+}
+module_init(apple_aop_button_init);
+
+static void __exit apple_aop_button_exit(void)
+{
+	platform_unregister_drivers(apple_aop_button_drivers,
+				    ARRAY_SIZE(apple_aop_button_drivers));
+}
+module_exit(apple_aop_button_exit);
+
+MODULE_DESCRIPTION("Apple AOP Home button, AD7149 and Mesa services (iPhone 7)");
+MODULE_LICENSE("Dual MIT/GPL");

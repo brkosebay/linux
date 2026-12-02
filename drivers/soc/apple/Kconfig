@@ -39,16 +39,28 @@ config APPLE_RTKIT
 	  Say 'y' here if you have an Apple SoC.
 
 config APPLE_AOP_T8010
-	tristate "Apple S8000 and T8010 Always-On Processor"
+	tristate "Apple S8000 to T8020 Always-On Processor"
 	depends on APPLE_RTKIT
 	depends on ARCH_APPLE || COMPILE_TEST
 	help
-	  The Always-On Processor (AOP) of the Apple A9 and A10 runs the
+	  The Always-On Processor (AOP) of the Apple A9 to A12 runs the
 	  firmware for the motion sensors and the always-on microphones. This
 	  driver loads and starts that firmware and provides its services to
 	  the sensor drivers.
 
-	  Say 'y' or 'm' here if you have an A9- or A10-based iPad or iPhone.
+	  Say 'y' or 'm' here if you have an A9- to A12-based iPad or iPhone.
+
+config APPLE_AOP_SMC
+	tristate "Apple AOP-SMC link"
+	depends on APPLE_AOP_T8010 && MFD_MACSMC
+	default APPLE_AOP_T8010
+	help
+	  From the A12 on, the Always-On Processor talks to the SMC directly,
+	  over a link the operating system sets up. The AOP firmware stops
+	  after 60 seconds when that link does not come up, and the speaker
+	  amplifier it runs needs it. This driver sets the link up.
+
+	  Say 'y' or 'm' here if you have an A12-based iPad or iPhone.
 
 config APPLE_MESA
 	tristate "Apple Mesa (Touch ID) sensor"

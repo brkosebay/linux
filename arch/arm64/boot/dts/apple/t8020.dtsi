@@ -29,6 +29,14 @@
 		clock-output-names = "clkref";
 	};
 
+	/* ADT /arm-io clock-frequencies[0x43], the NCOs' input 0 */
+	nco_clkref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <900000000>;
+		clock-output-names = "nco_ref";
+	};
+
 	cpus {
 		/* PMGR CPU start block (m1n1 smp.c, A12: 0xd4000) */
 		apple,cpu-start = <0x2 0x3b0d4000>;
@@ -475,6 +483,38 @@
 			reg = <0x2 0x3b000000 0 0x8c000>;
 		};
 
+		/* The NCO block the A10 has, at the same PMGR offset */
+		nco: clock-controller@23b044000 {
+			compatible = "apple,t8020-nco", "apple,t8010-nco";
+			reg = <0x2 0x3b044000 0x0 0x14000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * ADT /arm-io/mca0..5 and mca-switch. Cluster n's sync
+		 * generator takes NCO channel n, as on the M1. The NCO has five
+		 * channels; cluster 5 (the haptic engine's, which the AOP
+		 * drives) lists channel 4 only to fill its place.
+		 */
+		mca: i2s@238400000 {
+			compatible = "apple,t8020-mca";
+			reg = <0x2 0x38400000 0x0 0x3000>,
+			      <0x2 0x38300000 0x0 0x30000>;
+			interrupts = <AIC_IRQ 399 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 400 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 401 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 402 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 403 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 404 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&nco 0>, <&nco 1>, <&nco 2>, <&nco 3>,
+				 <&nco 4>, <&nco 4>;
+			power-domains = <&ps_audio>, <&ps_mca0>, <&ps_mca1>,
+					<&ps_mca2>, <&ps_mca3>, <&ps_mca4>,
+					<&ps_mca5>;
+			#sound-dai-cells = <1>;
+		};
+
 		pinctrl_ap: pinctrl@23c100000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
 			reg = <0x2 0x3c100000 0x0 0x1000>;
@@ -514,6 +554,85 @@
 			i2c3_pins: i2c3-pins {
 				pinmux = <APPLE_PINMUX(11, 1)>,
 					 <APPLE_PINMUX(10, 1)>;
+			};
+		};
+
+		/*
+		 * The Always-On Processor, from the ADT's aop node (iop,ascwrap-v2):
+		 * its ASC wrapper with the mailbox at +0x8000, its reset vector
+		 * base (as for the PMP) and its SRAM (the nub's region-base and
+		 * region-size). The ADT lists its interrupts as 190, 189, 192,
+		 * 191, the order it lists the PMP's 301, 300, 303, 302 in. It
+		 * reaches memory through dart-aop, stream 0 (mapper-aop). "ps" is
+		 * the power state of the AOP blocks its firmware tunes first,
+		 * which iBoot leaves on. The firmware also tunes blocks in the
+		 * debug domain, which iBoot leaves on and Linux would otherwise
+		 * turn off as unused.
+		 */
+		dart_aop: iommu@24ac00000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x4ac00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 204 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			/*
+			 * The AOP's own accesses (stream 15) pass through to
+			 * 0x2_xxxx_xxxx: ADT "bypass" 0x8000, "bypass-address"
+			 * byte 15 = 2.
+			 */
+			apple,bypass-address = <15 0x2>;
+		};
+
+		aop_mbox: mbox@24a408000 {
+			compatible = "apple,t8020-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x4a408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 189 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 190 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 191 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 192 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
+		aop: aop@24a400000 {
+			compatible = "apple,t8020-aop";
+			reg = <0x2 0x4a400000 0x0 0x4000>,
+			      <0x2 0x4a050000 0x0 0x4000>,
+			      <0x2 0x4ae00000 0x0 0x190000>,
+			      <0x2 0x3d2840c8 0x0 0x4>;
+			reg-names = "akf", "control", "sram", "ps";
+			mboxes = <&aop_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dart_aop 0>;
+			power-domains = <&ps_debug>;
+			/*
+			 * Off here: the firmware is board-specific, and each
+			 * board names its file from the IPSW in firmware-name.
+			 */
+			status = "disabled";
+
+			aop_accel: accel {
+				compatible = "apple,t8010-aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8010-aop-gyro";
+			};
+
+			/*
+			 * The link to the SMC. iBoot reserves the last 8 KiB of
+			 * the AOP's SRAM for its rings (smc-shared-region-base/
+			 * -size); the doorbells are the ADT's smc-aop
+			 * link-tx_config and smc-control smc-aop-charge-config.
+			 */
+			aop_smc: smc-control {
+				compatible = "apple,t8020-aop-smc-control";
+				apple,smc = <&smc>;
+				apple,shared-region = /bits/ 64 <0x24af8e000 0x2000>;
+				apple,smc-doorbell = <0x2 0x3e430000 0x20 0x2d>;
+				apple,aop-doorbell = <0x2 0x4a430000 0x80 0x2f>;
 			};
 		};
 
@@ -634,6 +753,18 @@
 				#address-cells = <1>;
 				#size-cells = <1>;
 
+				/*
+				 * ADT spmi-pmu info-rtc 0x1402, info-rtc_alarm_offset
+				 * 0x1408, info-rtc_alarm_ctrl 0x1400: the layout of the
+				 * A11's Antigua RTC.
+				 */
+				rtc@1400 {
+					compatible = "apple,d2542-pmic-rtc", "apple,antigua-pmic-rtc";
+					reg = <0x1400 0x10>;
+					nvmem-cells = <&rtc_offset>;
+					nvmem-cell-names = "rtc_offset";
+				};
+
 				/* The scratchpad iBoot keeps its boot state in. */
 				nvmem@6000 {
 					compatible = "apple,pmic-nvmem";
@@ -656,6 +787,10 @@
 						panic_count: panic-count@2,4 {
 							reg = <0x2 0x1>;
 							bits = <4 4>;
+						};
+
+						rtc_offset: rtc-offset@4 {
+							reg = <0x4 0x4>;
 						};
 
 						shutdown_flag: shutdown-flag@f {

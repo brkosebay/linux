@@ -307,6 +307,13 @@ properties:
           - const: apple,t8020
           - const: apple,arm-platform
 
+      - description: Apple A12X/Z SoC based platforms
+        items:
+          - enum:
+              - apple,j420 # iPad Pro 4 (12.9-inch) (Wi-Fi)
+          - const: apple,t8027
+          - const: apple,arm-platform
+
       - description: Apple M1 SoC based platforms
         items:
           - enum:

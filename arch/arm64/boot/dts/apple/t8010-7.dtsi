@@ -16,6 +16,14 @@
 		bluetooth0 = &bluetooth;
 	};
 
+	/* ADT clock-ids 309: /arm-io clock-frequencies entry 53 */
+	clk_spi3: clock-spi3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "clk_spi3";
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -70,6 +78,19 @@
 		touch_core: regulator-touch-core {
 			compatible = "apple,adelyn-touch-core-regulator";
 			regulator-name = "touch-core";
+		};
+
+		/* Touch ID sensor (ADT spi3/mesa: function-mesa_pwr1v8, mesa_pwr) */
+		mesa_1v8: regulator-mesa-1v8 {
+			compatible = "apple,adelyn-mesa-1v8-regulator";
+			regulator-name = "mesa-1v8";
+			regulator-boot-on;
+		};
+
+		mesa_3v0: regulator-mesa-3v0 {
+			compatible = "apple,adelyn-mesa-3v0-regulator";
+			regulator-name = "mesa-3v0";
+			regulator-boot-on;
 		};
 
 		pmu_gpio: gpio {
@@ -175,10 +196,41 @@
  * Apple's iPhone 7 AOP firmware (aopfw-t8010aop) serves the accelerometer,
  * gyroscope, compass and pressure sensor. Its mount-matrix has not been
  * measured on a phone yet, so the sensors report in the AOP's own frame.
+ *
+ * The AOP's SRAM is 0xd8000 bytes here: iBoot sets that size in the Apple
+ * device tree at boot (its static value is 0xa0000), and this firmware is
+ * built for it (its main image is 0xa3780 bytes, its RTSZ boot argument is
+ * 0xd8000 and its external segment is linked right behind, at 0x010d8000).
+ * iBoot keeps the 0x8000 bytes after it for itself.
  */
 &aop {
+	compatible = "apple,d10-aop", "apple,t8010-aop";
+	reg = <0x2 0x10800000 0x0 0x4000>,
+	      <0x2 0x10000500 0x0 0x100>,
+	      <0x2 0x10e00000 0x0 0xd8000>;
 	firmware-name = "apple/aop-t8010.bin", "apple/aop-t8010-ext.bin";
 	status = "okay";
+
+	aop_button: aop-button {
+		compatible = "apple,t8010-aop-button";
+	};
+
+	/*
+	 * The AD7149 that samples the button. The bootloader adds its factory
+	 * calibration from the Apple device tree (iop-aop-nub/turtle:
+	 * bt-pico-cal, orb-offset-cal, bt-inverse-filter-cal,
+	 * turtle-temperature-cal, turtle-hot-probe-cal) as "apple,<name>".
+	 */
+	aop_turtle: turtle {
+		compatible = "apple,t8010-aop-turtle";
+	};
+
+	/* The AOP's side of the Touch ID sensor (iop-aop-nub/aop-mesa) */
+	aop_mesa: mesa {
+		compatible = "apple,t8010-aop-mesa";
+		vdd18-supply = <&mesa_1v8>;
+		vdd30-supply = <&mesa_3v0>;
+	};
 };
 
 /* No audio service in the iPhone 7 AOP: the microphones are on the codec. */
@@ -188,6 +240,15 @@
 
 &aop_mbox {
 	status = "okay";
+};
+
+/*
+ * ADT aop-gpio supported-int-groups = 5, 6. The AOP firmware puts its own
+ * pins in groups 0 and 1; their lines reach the AIC as well and are not ours
+ * to service.
+ */
+&pinctrl_aop {
+	apple,irq-group = <5>;
 };
 
 &bluetooth {
@@ -280,6 +341,22 @@
 		hv-supply = <&touch_hv>;
 		core-supply = <&touch_core>;
 		clocks = <&touchclk>;
+	};
+};
+
+&spi3 {
+	clocks = <&clk_spi3>;
+	/* Apple clock phase 3: CFG[20] needs WORD_DELAY >= 2 (AppleSamsungSPI) */
+	apple,t8010-word-delay = <2>;
+	status = "okay";
+
+	fingerprint@0 {
+		compatible = "apple,d101-mesa-spi";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpha;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <85 IRQ_TYPE_EDGE_BOTH>;
 	};
 };
 

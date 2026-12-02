@@ -74,22 +74,6 @@
 	touchscreen-size-y = <1334>;
 };
 
-&i2c1 {
-	pmic@74 {
-		mesa_3v0: regulator@315 {
-			compatible = "apple,d2333-mesa-ldo";
-			reg = <0x315 1>;
-			regulator-name = "mesa-3v0";
-		};
-
-		mesa_1v8: regulator@317 {
-			compatible = "apple,d2333-mesa-ldo";
-			reg = <0x317 1>;
-			regulator-name = "mesa-1v8";
-		};
-	};
-};
-
 &ps_sep {
 	apple,no-auto-pm;
 };
@@ -99,7 +83,12 @@
 };
 
 &spi3 {
-	status = "okay";
+	/*
+	 * One node for the sensor: the SEP-backed driver replaces the status
+	 * and serial reader of t8010-7.dtsi. Clock and word delay come from
+	 * there; the supplies stay with the AOP's Mesa service.
+	 */
+	/delete-node/ fingerprint@0;
 
 	biosensor@0 {
 		compatible = "apple,t8010-mesa";
