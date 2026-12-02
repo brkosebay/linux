@@ -86,7 +86,8 @@
 	/*
 	 * One node for the sensor: the SEP-backed driver replaces the status
 	 * and serial reader of t8010-7.dtsi. Clock and word delay come from
-	 * there; the supplies stay with the AOP's Mesa service.
+	 * there. The supplies stay with the AOP's Mesa service, which
+	 * cycles them between its reset notices when the sensor driver asks.
 	 */
 	/delete-node/ fingerprint@0;
 
@@ -99,11 +100,6 @@
 		spi-cs-setup-delay-ns = <1000>;
 		spi-cs-hold-delay-ns = <1000>;
 		interrupts-extended = <&pinctrl_ap 85 IRQ_TYPE_LEVEL_HIGH>;
-		vdd-3v0-supply = <&mesa_3v0>;
-		vdd-1v8-supply = <&mesa_1v8>;
-		apple,power-on-1v8-3v0-delay-ms = <3>;
-		apple,power-on-delay-ms = <7>;
-		apple,power-off-3v0-1v8-delay-ms = <4>;
-		apple,power-off-delay-ms = <6>;
+		apple,aop-mesa = <&aop_mesa>;
 	};
 };
