@@ -2962,6 +2962,20 @@ static int mesa_bio_find(const struct sep_bio_a9_identities *ids, const u8 *uuid
 	return -ENOENT;
 }
 
+/*
+ * The table holds the five identities that the enclave can, which is what a
+ * catacomb of iOS may bring.  An enrolment here stops at three: a catacomb is
+ * saved through a 64 KiB buffer, the templates of one finger grow to 19 KiB
+ * as it is used, and a finger that cannot be saved is lost at the next boot.
+ */
+#define MESA_A9_BIO_ENROL_MAX	3U
+
+static u32 mesa_bio_capacity(void)
+{
+	return apple_sep_a9_xart_shared() ? SEP_BIO_A9_CAPACITY :
+					    MESA_A9_BIO_ENROL_MAX;
+}
+
 static void mesa_bio_info(void *priv, struct sep_bio_info *out)
 {
 	struct mesa_a9 *mesa = priv;
@@ -2970,7 +2984,7 @@ static void mesa_bio_info(void *priv, struct sep_bio_info *out)
 	mutex_lock(&bio->lock);
 	out->sensor_present = mesa_bio_present(mesa) && !READ_ONCE(bio->needs_recovery);
 	out->enrolled = bio->ids.count;
-	out->capacity = SEP_BIO_A9_CAPACITY;
+	out->capacity = mesa_bio_capacity();
 	out->enroll_stages = MESA_A9_BIO_STAGES;
 	if (!bio->restoring) {
 		out->reserved[0] = SEP_BIO_INFO_LIVE_COUNT_VALID;
@@ -3012,7 +3026,7 @@ static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce
 		ret = -EBUSY;
 	else if (!mesa_bio_present(mesa) || READ_ONCE(bio->needs_recovery))
 		ret = -ENODEV;
-	else if (label && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	else if (label && bio->ids.count >= MESA_A9_BIO_ENROL_MAX)
 		ret = -ENOSPC;
 	if (ret)
 		goto out;
@@ -3125,7 +3139,7 @@ static void mesa_bio_work(struct work_struct *work)
 		ret = -ENODEV;
 	else if (bio->restoring)
 		ret = -EBUSY;
-	else if (enrol && bio->ids.count >= SEP_BIO_A9_CAPACITY)
+	else if (enrol && bio->ids.count >= MESA_A9_BIO_ENROL_MAX)
 		ret = -ENOSPC;
 	else if (enrol) {
 		mesa->enroll_complete = false;

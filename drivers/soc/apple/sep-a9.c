@@ -5610,14 +5610,37 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 	}
 }
 
+/*
+ * The identity table had three slots before it had five, and its size is in
+ * the ioctl number.  Programs built then keep working with these numbers
+ * while the table holds at most three identities.
+ */
+#define SEP_BIO_A9_IDENTITIES3_LEN \
+	(offsetof(struct sep_bio_a9_identities, id) + \
+	 3 * sizeof(struct sep_bio_identity))
+#define SEP_BIO_A9_IDENTITIES3_GET \
+	_IOC(_IOC_READ, SEP_BIO_IOC_MAGIC, 0x43, SEP_BIO_A9_IDENTITIES3_LEN)
+#define SEP_BIO_A9_IDENTITIES3_SET \
+	_IOC(_IOC_WRITE, SEP_BIO_IOC_MAGIC, 0x43, SEP_BIO_A9_IDENTITIES3_LEN)
+
 static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	void __user *user = (void __user *)arg;
 	size_t len = _IOC_SIZE(cmd);
+	size_t user_len = len;
 	u64 generation = 0;
 	bool admin = false;
 	void *buf = NULL;
 	int ret;
+
+	/* The buffer is the table of today; only the old part crosses */
+	if (cmd == SEP_BIO_A9_IDENTITIES3_GET) {
+		cmd = SEP_BIO_A9_IDENTITIES_GET;
+		len = sizeof(struct sep_bio_a9_identities);
+	} else if (cmd == SEP_BIO_A9_IDENTITIES3_SET) {
+		cmd = SEP_BIO_A9_IDENTITIES_SET;
+		len = sizeof(struct sep_bio_a9_identities);
+	}
 
 	switch (cmd) {
 	case SEP_BIO_ENROL_START:
@@ -5661,14 +5684,18 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			ret = -ENOMEM;
 			goto out;
 		}
-		if ((_IOC_DIR(cmd) & _IOC_WRITE) && copy_from_user(buf, user, len)) {
+		if ((_IOC_DIR(cmd) & _IOC_WRITE) &&
+		    copy_from_user(buf, user, user_len)) {
 			ret = -EFAULT;
 			goto out;
 		}
 	}
 	ret = sep_bio_dispatch(cmd, buf, &generation);
+	if (!ret && user_len < len && cmd == SEP_BIO_A9_IDENTITIES_GET &&
+	    ((struct sep_bio_a9_identities *)buf)->count > 3)
+		ret = -EOVERFLOW;
 	if (!ret && (_IOC_DIR(cmd) & _IOC_READ)) {
-		if (copy_to_user(user, buf, len))
+		if (copy_to_user(user, buf, user_len))
 			ret = -EFAULT;
 		else if (bio_ops && (cmd == SEP_BIO_ENROL_POLL || cmd == SEP_BIO_VERIFY_POLL))
 			bio_ops->ack(bio_priv, generation);
