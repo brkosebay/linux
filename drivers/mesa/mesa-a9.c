@@ -51,6 +51,7 @@
  * an optional apple,power-off-delay-ms.
  */
 
+#include <linux/apple-mesa-reset.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/ctype.h>
@@ -65,7 +66,9 @@
 #include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/list.h>
 #include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/overflow.h>
 #include <linux/property.h>
 #include <linux/random.h>
@@ -677,6 +680,8 @@ struct mesa_a9 {
 	struct spi_device *spi;
 	struct regulator *vdd_1v8;
 	struct regulator *vdd_3v0;
+	/* Set: another driver owns the supplies and cycles them on request. */
+	struct device_node *reset_provider;
 
 	/*
 	 * One mutex for power sequencing and the status transfer. The IRQ
@@ -866,6 +871,73 @@ static void mesa_a9_hex(char *out, size_t out_size, const u8 *data, size_t len)
 static void mesa_a9_irq_enable_locked(struct mesa_a9 *mesa);
 static void mesa_a9_irq_disable_locked(struct mesa_a9 *mesa);
 
+struct mesa_a9_reset_provider {
+	struct list_head list;
+	struct device_node *np;
+	int (*reset)(void *priv);
+	void *priv;
+};
+
+static DEFINE_MUTEX(mesa_a9_reset_lock);
+static LIST_HEAD(mesa_a9_reset_providers);
+
+int apple_mesa_reset_register(struct device_node *np,
+			      int (*reset)(void *priv), void *priv)
+{
+	struct mesa_a9_reset_provider *p;
+
+	if (!np || !reset)
+		return -EINVAL;
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->np = of_node_get(np);
+	p->reset = reset;
+	p->priv = priv;
+	mutex_lock(&mesa_a9_reset_lock);
+	list_add(&p->list, &mesa_a9_reset_providers);
+	mutex_unlock(&mesa_a9_reset_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_mesa_reset_register);
+
+void apple_mesa_reset_unregister(struct device_node *np)
+{
+	struct mesa_a9_reset_provider *p, *tmp;
+
+	mutex_lock(&mesa_a9_reset_lock);
+	list_for_each_entry_safe(p, tmp, &mesa_a9_reset_providers, list) {
+		if (p->np != np)
+			continue;
+		list_del(&p->list);
+		of_node_put(p->np);
+		kfree(p);
+	}
+	mutex_unlock(&mesa_a9_reset_lock);
+}
+EXPORT_SYMBOL_GPL(apple_mesa_reset_unregister);
+
+/*
+ * The owner of the supplies switches them off and on again, with whatever
+ * it has to tell others around that. Without an owner there is no cycle:
+ * the supplies are never switched behind its back.
+ */
+static int mesa_a9_provider_reset(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_reset_provider *p;
+	int ret = -ENODEV;
+
+	mutex_lock(&mesa_a9_reset_lock);
+	list_for_each_entry(p, &mesa_a9_reset_providers, list) {
+		if (p->np == mesa->reset_provider) {
+			ret = p->reset(p->priv);
+			break;
+		}
+	}
+	mutex_unlock(&mesa_a9_reset_lock);
+	return ret;
+}
+
 /*
  * Power on: 1V8, 1 ms, 3V0, 100 ms. If 3V0 fails, 1V8 goes back off before
  * the error is returned. The per-rail flags make a partial state explicit and
@@ -879,6 +951,18 @@ static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
 
 	if (mesa->powered) {
 		mesa_a9_irq_enable_locked(mesa);
+		return 0;
+	}
+
+	if (mesa->reset_provider) {
+		ret = mesa_a9_provider_reset(mesa);
+		if (ret) {
+			dev_err(mesa->dev, "announced power cycle failed: %d\n", ret);
+			return ret;
+		}
+		WRITE_ONCE(mesa->powered, true);
+		mesa_a9_irq_enable_locked(mesa);
+		dev_info(mesa->dev, "power on: announced cycle by the supply owner\n");
 		return 0;
 	}
 
@@ -929,6 +1013,19 @@ static void mesa_a9_power_off_locked(struct mesa_a9 *mesa)
 
 	/* Stop new sensor events before removing either rail. */
 	mesa_a9_irq_disable_locked(mesa);
+
+	/*
+	 * The supplies stay on with their owner. The session is over for
+	 * this driver all the same: the next power on is a full cycle, which
+	 * drops the patch.
+	 */
+	if (mesa->reset_provider) {
+		WRITE_ONCE(mesa->powered, false);
+		mesa->last_status_valid = false;
+		WRITE_ONCE(mesa->patch_loaded, false);
+		mesa->patch_version = 0;
+		return;
+	}
 
 	if (mesa->vdd_3v0_on) {
 		if (regulator_disable(mesa->vdd_3v0))
@@ -4244,6 +4341,11 @@ static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
  * byte is clocked and spi_setup() is deferred to the first status poll (the
  * SPI core has already configured the device from firmware at registration).
  */
+static void mesa_a9_put_node(void *data)
+{
+	of_node_put(data);
+}
+
 static int mesa_a9_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -4286,16 +4388,24 @@ static int mesa_a9_probe(struct spi_device *spi)
 	init_waitqueue_head(&mesa->irq_wait);
 	spi_set_drvdata(spi, mesa);
 
-	/* Named supplies, in the same order the power-on sequence uses. */
-	mesa->vdd_1v8 = devm_regulator_get(dev, "vdd-1v8");
-	if (IS_ERR(mesa->vdd_1v8))
-		return dev_err_probe(dev, PTR_ERR(mesa->vdd_1v8),
-				     "vdd-1v8 supply\n");
+	mesa->reset_provider = of_parse_phandle(dev->of_node, "apple,aop-mesa", 0);
+	if (mesa->reset_provider) {
+		ret = devm_add_action_or_reset(dev, mesa_a9_put_node,
+					       mesa->reset_provider);
+		if (ret)
+			return ret;
+	} else {
+		/* Named supplies, in the same order the power-on sequence uses. */
+		mesa->vdd_1v8 = devm_regulator_get(dev, "vdd-1v8");
+		if (IS_ERR(mesa->vdd_1v8))
+			return dev_err_probe(dev, PTR_ERR(mesa->vdd_1v8),
+					     "vdd-1v8 supply\n");
 
-	mesa->vdd_3v0 = devm_regulator_get(dev, "vdd-3v0");
-	if (IS_ERR(mesa->vdd_3v0))
-		return dev_err_probe(dev, PTR_ERR(mesa->vdd_3v0),
-				     "vdd-3v0 supply\n");
+		mesa->vdd_3v0 = devm_regulator_get(dev, "vdd-3v0");
+		if (IS_ERR(mesa->vdd_3v0))
+			return dev_err_probe(dev, PTR_ERR(mesa->vdd_3v0),
+					     "vdd-3v0 supply\n");
+	}
 
 	if (!device_property_read_u32(dev, "apple,power-off-delay-ms",
 				      &off_ms) &&
