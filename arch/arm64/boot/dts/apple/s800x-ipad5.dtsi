@@ -564,3 +564,13 @@
 		};
 	};
 };
+
+/*
+ * Translated scanout is flown on j71t (CRC-proven since 2026-11-16);
+ * the other iPad 5 boards share its disp0 and dart-disp0.
+ */
+&disp0 {
+	scanout {
+		apple,dart-scanout-default;
+	};
+};
