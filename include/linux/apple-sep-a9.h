@@ -75,6 +75,8 @@ int apple_sep_a9_cap0_start(void);
  * seal them to keys iOS does not have.
  */
 bool apple_sep_a9_xart_shared(void);
+/* True while the open sep-bio file may delete and save in shared mode. */
+bool apple_sep_a9_bio_writeback(void);
 
 /* The SBIO commands that enrol, delete or save a template. */
 static inline bool apple_sep_a9_sbio_changes_templates(u8 command)
