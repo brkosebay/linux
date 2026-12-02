@@ -5553,6 +5553,24 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 	return ret;
 }
 
+/*
+ * In shared mode the fingers are those of iOS, and the sensor driver refuses
+ * what would change them.  The answer is the same without a sensor driver.
+ */
+static bool sep_bio_shared_refuses(unsigned int cmd)
+{
+	switch (cmd) {
+	case SEP_BIO_ENROL_START:
+	case SEP_BIO_DELETE:
+	case SEP_BIO_DELETE_ALL:
+	case SEP_BIO_A9_CATACOMB_PREPARE:
+	case SEP_BIO_A9_CATACOMB_CONFIRM:
+		return apple_sep_a9_xart_shared();
+	default:
+		return false;
+	}
+}
+
 static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 {
 	struct sep_bio_enrol_start *enrol = buf;
@@ -5566,6 +5584,8 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 		info->version = SEP_BIO_IFACE_VERSION;
 		if (bio_ops)
 			bio_ops->info(bio_priv, info);
+		if (apple_sep_a9_xart_shared())
+			info->reserved[0] |= SEP_BIO_INFO_ENROL_UNSUPPORTED;
 		return 0;
 	case SEP_BIO_LIST:
 		if (bio_ops)
@@ -5585,7 +5605,7 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 	}
 
 	if (!bio_ops)
-		return -ENOSYS;
+		return sep_bio_shared_refuses(cmd) ? -EPERM : -ENOSYS;
 
 	switch (cmd) {
 	case SEP_BIO_ENROL_START:
@@ -5677,7 +5697,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	}
 	if (!bio_ops && (cmd == SEP_BIO_ENROL_START || cmd == SEP_BIO_VERIFY_START ||
 			 cmd == SEP_BIO_DELETE || cmd == SEP_BIO_DELETE_ALL || cmd == SEP_BIO_ATTEST)) {
-		ret = -ENOSYS;
+		ret = sep_bio_shared_refuses(cmd) ? -EPERM : -ENOSYS;
 		goto out;
 	}
 	if (admin && !capable(CAP_SYS_ADMIN)) {
