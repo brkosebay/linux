@@ -52,6 +52,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
+#include <linux/apple-mesa-reset.h>
 #include <linux/regulator/consumer.h>
 #include <linux/printk.h>
 #include <linux/seq_file.h>
@@ -679,6 +680,19 @@ out:
 	return ret;
 }
 
+/* For the sensor's own driver: the cycle alone, it reads the sensor itself */
+static int apple_aop_mesa_sensor_reset(void *data)
+{
+	return apple_aop_mesa_reset(data);
+}
+
+static void apple_aop_mesa_reset_unregister(void *data)
+{
+	struct apple_aop_mesa *mesa = data;
+
+	apple_mesa_reset_unregister(mesa->dev->of_node);
+}
+
 static int apple_aop_mesa_reset_and_read(struct apple_aop_mesa *mesa)
 {
 	unsigned int i, failed = 0;
@@ -845,6 +859,18 @@ static int apple_aop_mesa_probe(struct platform_device *pdev)
 
 	if (mesa_reset)
 		apple_aop_mesa_reset_and_read(mesa);
+
+	/*
+	 * A sensor driver that names this node asks here for every power
+	 * cycle. Without one (or without that driver in the kernel) nothing
+	 * else changes.
+	 */
+	if (IS_REACHABLE(CONFIG_APPLE_MESA_A9) && dev->of_node &&
+	    !apple_mesa_reset_register(dev->of_node, apple_aop_mesa_sensor_reset, mesa)) {
+		ret = devm_add_action_or_reset(dev, apple_aop_mesa_reset_unregister, mesa);
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
