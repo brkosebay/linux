@@ -65,6 +65,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/soc/apple/n42-boost.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
@@ -233,6 +234,7 @@ struct h4isp_variant {
 	const char *(*setfile_name)(struct h4isp *isp, unsigned int ch);
 	bool retry_polarity;	/* no sensor: its enable's polarity flipped, once */
 	u32 sensor_type;	/* the ADT's, unless the DT says otherwise */
+	bool excludes_cpu_boost;
 	bool modes_from_fw;	/* sizes from the firmware's modes, not a table */
 	/* the receivers' setting for a camera (ISP_MIPI); none: ISP_MIPI_CONFIG */
 	u32 (*mipi_config)(struct h4isp *isp, unsigned int ch);
@@ -1811,9 +1813,14 @@ static int h4isp_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = -ENODEV;
 		goto err;
 	}
+	if (isp->variant->excludes_cpu_boost) {
+		ret = n42_boost_camera_start();
+		if (ret)
+			goto err;
+	}
 	ret = h4isp_power_up_settled(isp);
 	if (ret)
-		goto err;
+		goto err_boost;
 	ret = h4isp_ch_config(cam);
 	if (ret)
 		goto err_off;
@@ -1835,6 +1842,9 @@ err_off:
 	cam->running = false;
 	spin_unlock_irqrestore(&isp->ring_lock, flags);
 	h4isp_power_down(isp);
+err_boost:
+	if (isp->variant->excludes_cpu_boost)
+		n42_boost_camera_stop();
 err:
 	h4isp_return_all(cam, VB2_BUF_STATE_QUEUED);
 	mutex_unlock(&isp->lock);
@@ -1861,6 +1871,8 @@ static void h4isp_stop_streaming(struct vb2_queue *q)
 				h4isp_pump(isp);
 		isp->streaming = NULL;
 		h4isp_power_down(isp);
+		if (isp->variant->excludes_cpu_boost)
+			n42_boost_camera_stop();
 	}
 	h4isp_return_all(cam, VB2_BUF_STATE_ERROR);
 	mutex_unlock(&isp->lock);
@@ -2455,6 +2467,9 @@ static void h4isp_remove(struct platform_device *pdev)
 	mutex_lock(&isp->lock);
 	if (isp->on || isp->up)
 		h4isp_power_down(isp);
+	if (isp->streaming && isp->variant->excludes_cpu_boost)
+		n42_boost_camera_stop();
+	isp->streaming = NULL;
 	mutex_unlock(&isp->lock);
 	v4l2_device_unregister(&isp->v4l2);
 }
@@ -2471,6 +2486,7 @@ static const struct h4isp_variant h4isp_s5l8950x = {
 	.retry_polarity = true,
 	.sensor_type = 9,
 	.modes_from_fw = true,
+	.excludes_cpu_boost = true,
 	.mipi_config = h4isp_mipi_s5l8950x,
 };
 
