@@ -17,9 +17,13 @@
  * The AOP drives the bottom speaker's amplifier ("btmspk") and the Taptic
  * Engine's ("arc"), CS35L25s on its own I2C bus. Each gets its 20-byte
  * configuration from Apple's device tree (the SPUApp node's
- * spkamp-config_btmspk and spkamp-config_arc) before its first state change.
- * A state change answers 0xe00002d5 (busy) while the amplifier ramps, and
- * reading the property back gives the result once it is done.
+ * spkamp-config_btmspk and spkamp-config_arc) when the service starts, as
+ * iOS's AppleSPUAppDriver sends it. The firmware programs the amplifier from
+ * it (its TDM slots among others) whenever it powers the amplifier up, also
+ * for the Home button's click, which the AOP plays on "arc" by itself: no
+ * state change from here ever reaches that amplifier. A state change answers
+ * 0xe00002d5 (busy) while the amplifier ramps, and reading the property back
+ * gives the result once it is done.
  *
  * The firmware stops (and the AOP has to be restarted) on an "off" for a
  * line that is not on. The two lines are therefore clocks, whose counts the
@@ -361,6 +365,25 @@ static int apple_spuapp_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "%s clock\n", lines[i].name);
 		sp->clk_data->hws[i] = &c->hw;
 	}
+
+	/*
+	 * Describe every amplifier now, before any consumer can find the
+	 * service. A failure is logged, and a later state change of that
+	 * amplifier tries again.
+	 */
+	mutex_lock(&sp->amp_lock);
+	for (i = 0; i < ARRAY_SIZE(sp->amps); i++) {
+		struct apple_spuapp_amp *amp = &sp->amps[i];
+
+		if (!amp->len)
+			continue;
+		ret = spuapp_amp_configure(sp, amp);
+		if (ret)
+			dev_warn(dev, "amplifier %s not described: %d\n", amp->name, ret);
+		else
+			dev_info(dev, "amplifier %s described to the AOP\n", amp->name);
+	}
+	mutex_unlock(&sp->amp_lock);
 
 	platform_set_drvdata(pdev, sp);
 	ret = spuapp_register_amp(dev);
