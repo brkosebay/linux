@@ -1212,9 +1212,15 @@ static int sgx_open(struct drm_device *drm, struct drm_file *file)
 	struct apple_sgx_file *fpriv;
 	int ret;
 
-	/* with autoboot off, the first client starts the microkernel */
+	/*
+	 * With autoboot off, the first client starts the microkernel.  So does
+	 * it when autoboot ran before the root filesystem was mounted: built in,
+	 * the driver probes early, the microkernel's firmware is not on disk yet
+	 * (-ENOENT), and without this the GPU stayed off for the whole boot.
+	 */
 	flush_work(&sgx->boot_work);
-	if (!apple_sgx_up(sgx) && !READ_ONCE(sgx->boot_result))
+	if (!apple_sgx_up(sgx) &&
+	    (!READ_ONCE(sgx->boot_result) || READ_ONCE(sgx->boot_result) == -ENOENT))
 		apple_sgx_restart(sgx);
 
 	fpriv = kzalloc(sizeof(*fpriv), GFP_KERNEL);
