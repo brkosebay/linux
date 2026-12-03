@@ -116,6 +116,19 @@ TRACE_EVENT(pvr_job_done,
 	    TP_printk("job=%p", __entry->job)
 );
 
+TRACE_EVENT(pvr_apple_job_times,
+	    TP_PROTO(u64 ctx, u64 seqno, u32 engine, u32 seq, u32 kick_to_start_us, u32 run_us, u32 tail_us),
+	    TP_ARGS(ctx, seqno, engine, seq, kick_to_start_us, run_us, tail_us),
+	    TP_STRUCT__entry(__field(u64, ctx) __field(u64, seqno) __field(u32, engine) __field(u32, seq)
+			     __field(u32, kick_to_start_us) __field(u32, run_us) __field(u32, tail_us)),
+	    TP_fast_assign(__entry->ctx = ctx; __entry->seqno = seqno; __entry->engine = engine;
+			   __entry->seq = seq; __entry->kick_to_start_us = kick_to_start_us;
+			   __entry->run_us = run_us; __entry->tail_us = tail_us;),
+	    TP_printk("fence=%llu:%llu engine=%u seq=%u kick_to_start=%u run=%u tail=%u",
+		      __entry->ctx, __entry->seqno, __entry->engine, __entry->seq,
+		      __entry->kick_to_start_us, __entry->run_us, __entry->tail_us)
+);
+
 #endif /* PVR_TRACE_H */
 
 /* This part must be outside protection */

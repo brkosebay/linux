@@ -51,6 +51,7 @@
 #include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_meta.h"
 #include "pvr_stream_defs.h"
+#include "pvr_trace.h"
 #include "pvr_vm.h"
 
 #include <clocksource/arm_arch_timer.h>
@@ -3132,7 +3133,8 @@ static bool s8003_pick_end(u64 w0, u64 w1, u64 kick, u64 now, u64 run_ticks,
  * A9 per-phase firmware timestamps, called under fence_lock with interrupts
  * off when a job retires. Reads shared channel memory only -- never GPU MMIO.
  */
-static void s8003_job_retired(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq)
+static void s8003_job_retired(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq,
+			      u64 sched_ctx, u64 sched_seqno)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	bool frag = engine == APPLE_ENGINE_FRAG;
@@ -3197,6 +3199,8 @@ static void s8003_job_retired(struct pvr_apple *apple, enum pvr_apple_engine eng
 	pvr_apple_stat_add(&ph->wait, (start - kick) / freq);
 	pvr_apple_stat_add(&ph->run, (end - start) / freq);
 	pvr_apple_stat_add(&ph->tail, tail_us);
+	trace_pvr_apple_job_times(sched_ctx, sched_seqno, engine, seq,
+				  (start - kick) / freq, (end - start) / freq, tail_us);
 
 	irq_at = READ_ONCE(apple->irq_at);
 	irq_us = irq_at && !ktime_after(irq_at, now_kt) ? ktime_us_delta(now_kt, irq_at) : -1;
@@ -7913,7 +7917,8 @@ static void t7000_phases(struct pvr_apple *apple, enum pvr_apple_engine engine, 
 	}
 }
 
-static void t7000_job_retired(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq)
+static void t7000_job_retired(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq,
+			      u64 sched_ctx, u64 sched_seqno)
 {
 	static const struct { u32 w, seq, result; } at[APPLE_ENGINES] = {
 		[APPLE_ENGINE_GEOM] = { T7000_RCH_W, 0x54c, 0x558 },
@@ -7963,6 +7968,8 @@ static void t7000_job_retired(struct pvr_apple *apple, enum pvr_apple_engine eng
 	}
 	pvr_apple_stat_add(&s->t7000_fw_wait_us[engine], wait / freq);
 	pvr_apple_stat_add(&s->t7000_fw_tail_us[engine], tail / freq);
+	trace_pvr_apple_job_times(sched_ctx, sched_seqno, engine, seq,
+				  wait / freq, (end - start) / freq, tail / freq);
 	if (engine == APPLE_ENGINE_GEOM)
 		s->t7000_geom_end = end;
 	t7000_phases(apple, engine, kick, start, end, now, get32(p + times + 8),
