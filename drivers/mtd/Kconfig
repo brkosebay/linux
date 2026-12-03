@@ -228,7 +228,18 @@ config MTD_APPLE_SFTL
 	  The LwVM partition parser adds only partitions stored in order on
 	  applesftlN. Those that iOS stored in scattered chunks are added
 	  read-only as partitions of a second disk, applesftlNlwvm, with their
-	  LwVM number, PARTUUID and name.
+	  LwVM number, PARTUUID and name. On the iPhone 5 (N42) layout, when
+	  it is loaded read-only, each of them becomes a read-only disk of its
+	  own, applesftl<N>lwvm<P>, instead.
+
+config MTD_APPLE_SFTL_N42_WRITE
+	bool "Fenced writes to N42 Linux LwVM partitions"
+	depends on MTD_APPLE_SFTL
+	help
+	  Allow the SFTL writer on the iPhone 5 16 GB SanDisk geometry.
+	  It accepts Linux and XBOOTLDR partition writes only inside the
+	  verified N42 install windows. Other layouts are unsupported.
+	  Raw MTD writes remain disabled. Say N for a read-only kernel.
 
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS

@@ -55,6 +55,10 @@
 #define SPI_FIFO                        16
 #define TIMEOUT_MS                      1000
 
+static bool poll;
+module_param(poll, bool, 0644);
+MODULE_PARM_DESC(poll, "Poll instead of waiting for FIFO interrupts on A6");
+
 struct hx_spi {
     struct spi_controller *master;
     void __iomem *base;
@@ -63,6 +67,8 @@ struct hx_spi {
     u32 clkdiv;
     u32 config;
     bool hw_ready;
+    bool irq_transfers;
+    bool irq_active;
     struct clk *clk;
     struct gpio_descs *csgpio;
 
@@ -82,69 +88,6 @@ static unsigned hx_spi_dbg_left = 8;
 static inline struct hx_spi *spidev_to_hx_spi(struct spi_device *spi)
 {
     return spi_controller_get_devdata(spi->controller);
-}
-
-static void hx_spi_continue_tx(struct hx_spi *spi, unsigned status)
-{
-    unsigned maxtx = SPI_FIFO - ((status & REG_STATUS_TXFIFO_MASK) >> REG_STATUS_TXFIFO_SHIFT);
-    unsigned data;
-
-    while(spi->tx_compl < spi->len && maxtx) {
-        if(spi->tx_buf)
-            data = spi->tx_buf[spi->tx_compl];
-        else
-            data = 0x00;
-        writel(data, spi->base + REG_TXDATA);
-        spi->tx_compl ++;
-        maxtx --;
-    }
-
-    if(spi->tx_compl < spi->len)
-        writel(REG_CONFIG_SET | REG_CONFIG_PIOEN | REG_CONFIG_IE_TXEMPTY | REG_CONFIG_IE_RXRDY, spi->base + REG_CONFIG);
-    else
-        writel(REG_CONFIG_SET | REG_CONFIG_PIOEN | REG_CONFIG_IE_RXRDY, spi->base + REG_CONFIG);
-}
-
-static int hx_spi_continue_rx(struct hx_spi *spi, unsigned status)
-{
-    unsigned maxrx = (status & REG_STATUS_RXFIFO_MASK) >> REG_STATUS_RXFIFO_SHIFT;
-    unsigned data;
-
-    while(spi->rx_compl < spi->len && maxrx) {
-        data = readl(spi->base + REG_RXDATA);
-        if(spi->rx_buf)
-            spi->rx_buf[spi->rx_compl] = data;
-        spi->rx_compl ++;
-        maxrx --;
-    }
-
-    if(spi->rx_compl >= spi->len) {
-        writel(REG_CONFIG_SET, spi->base + REG_CONFIG);
-        writel(REG_STATUS_COMPL | REG_STATUS_TXEMPTY | REG_STATUS_RXRDY, spi->base + REG_STATUS);
-        return 1;
-    }
-    return 0;
-}
-
-static irqreturn_t hx_spi_irq(int irq, void *dev_id)
-{
-    struct hx_spi *spi = dev_id;
-    unsigned long flags;
-    unsigned status;
-
-    spin_lock_irqsave(&spi->lock, flags);
-
-    status = readl(spi->base + REG_STATUS);
-    writel(status, spi->base + REG_STATUS);
-
-    hx_spi_continue_tx(spi, status);
-
-    if(hx_spi_continue_rx(spi, status))
-        complete(&spi->done);
-
-    spin_unlock_irqrestore(&spi->lock, flags);
-
-    return IRQ_HANDLED;
 }
 
 static void hx_spi_set_cs(struct spi_device *spid, int enable)
@@ -203,7 +146,7 @@ static int hx_spi_prepare(struct spi_device *spid, unsigned int speed)
 }
 
 /*
- * Polled FIFO transfer, the S5L8940X (Samsung, spi-version 1) layout.
+ * PIO FIFO transfer, the S5L8940X (Samsung, spi-version 1) layout.
  *
  * The old byte-by-byte loop here came from touch_cursor.c, which drives a
  * *later* Apple SPI generation: its status masks (0x1f0, 0x3e00) are for a
@@ -212,18 +155,14 @@ static int hx_spi_prepare(struct spi_device *spid, unsigned int speed)
  * below, and exactly what XNU's AppleSamsungSPIController::doTransfer uses.  A
  * PIO transfer here is: set the RX/TX packet counts, raise PIOEN, keep the TX
  * FIFO fed and drain the RX FIFO until every byte is back.
- *
- * We poll rather than take the completion interrupt: the AIC masks most lines
- * after its rearm (the PWM line had to be unmasked by hand), and a transfer
- * that blocks forever on an interrupt that never arrives is exactly the kind of
- * hang we are trying to avoid.  Transfers here are tens of bytes, microseconds
- * of busy-wait, so the completion IRQ (hx_spi_irq, still wired for later use)
- * is left disabled by never setting the IE bits.
  */
-static void hx_spi_poll_tx(struct hx_spi *spi, u32 status)
+static void hx_spi_fill_tx(struct hx_spi *spi, u32 status)
 {
     unsigned free = SPI_FIFO - ((status & REG_STATUS_TXFIFO_MASK) >> REG_STATUS_TXFIFO_SHIFT);
 
+    /* Leave room for every outstanding byte to arrive before the next IRQ. */
+    if(spi->irq_active)
+        free = min(free, SPI_FIFO - (spi->tx_compl - spi->rx_compl));
     while(spi->tx_compl < spi->len && free) {
         u32 data = spi->tx_buf ? spi->tx_buf[spi->tx_compl] : 0x00;
         writel(data, spi->base + REG_TXDATA);
@@ -232,7 +171,7 @@ static void hx_spi_poll_tx(struct hx_spi *spi, u32 status)
     }
 }
 
-static int hx_spi_poll_rx(struct hx_spi *spi, u32 status)
+static int hx_spi_drain_rx(struct hx_spi *spi, u32 status)
 {
     unsigned level = (status & REG_STATUS_RXFIFO_MASK) >> REG_STATUS_RXFIFO_SHIFT;
 
@@ -244,6 +183,92 @@ static int hx_spi_poll_rx(struct hx_spi *spi, u32 status)
         level--;
     }
     return spi->rx_compl >= spi->len;
+}
+
+static u32 hx_spi_irq_config(struct hx_spi *spi)
+{
+    u32 config = spi->config | REG_CONFIG_PIOEN | REG_CONFIG_IE_RXRDY |
+                 REG_CONFIG_IE_COMPL;
+
+    if(spi->tx_compl < spi->len)
+        config |= REG_CONFIG_IE_TXEMPTY;
+    return config;
+}
+
+static irqreturn_t hx_spi_irq(int irq, void *dev_id)
+{
+    struct hx_spi *spi = dev_id;
+    unsigned long flags;
+    u32 status;
+
+    spin_lock_irqsave(&spi->lock, flags);
+    if(!spi->irq_active) {
+        spin_unlock_irqrestore(&spi->lock, flags);
+        return IRQ_NONE;
+    }
+    status = readl(spi->base + REG_STATUS);
+    writel(status, spi->base + REG_STATUS);
+    if(hx_spi_drain_rx(spi, status)) {
+        writel(spi->config, spi->base + REG_CONFIG);
+        spi->irq_active = false;
+        complete(&spi->done);
+    } else {
+        hx_spi_fill_tx(spi, status);
+        writel(hx_spi_irq_config(spi), spi->base + REG_CONFIG);
+    }
+    spin_unlock_irqrestore(&spi->lock, flags);
+    return IRQ_HANDLED;
+}
+
+static int hx_spi_xfer_irq(struct hx_spi *spi)
+{
+    unsigned long flags, timeout;
+
+    spin_lock_irqsave(&spi->lock, flags);
+    reinit_completion(&spi->done);
+    spi->irq_active = true;
+    writel(spi->config | REG_CONFIG_PIOEN, spi->base + REG_CONFIG);
+    hx_spi_fill_tx(spi, readl(spi->base + REG_STATUS));
+    writel(hx_spi_irq_config(spi), spi->base + REG_CONFIG);
+    spin_unlock_irqrestore(&spi->lock, flags);
+
+    timeout = wait_for_completion_timeout(&spi->done, msecs_to_jiffies(TIMEOUT_MS));
+    if(timeout)
+        return 0;
+
+    /* Exclude a late handler before the caller releases the buffers. */
+    spin_lock_irqsave(&spi->lock, flags);
+    spi->irq_active = false;
+    writel(spi->config, spi->base + REG_CONFIG);
+    spin_unlock_irqrestore(&spi->lock, flags);
+    return -ETIMEDOUT;
+}
+
+static int hx_spi_xfer_poll(struct spi_device *spid, struct hx_spi *spi)
+{
+    unsigned long deadline;
+
+    writel(spi->config | REG_CONFIG_PIOEN, spi->base + REG_CONFIG);
+
+    deadline = jiffies + msecs_to_jiffies(TIMEOUT_MS);
+    for(;;) {
+        u32 st = readl(spi->base + REG_STATUS);
+
+        hx_spi_fill_tx(spi, st);
+        if(hx_spi_drain_rx(spi, st))
+            break;
+
+        if(time_after(jiffies, deadline)) {
+            dev_err(&spid->dev,
+                    "transfer timed out: %u/%u tx, %u/%u rx, status=0x%x rxcnt=0x%x txcnt=0x%x config=0x%x\n",
+                    spi->tx_compl, spi->len, spi->rx_compl, spi->len,
+                    st, readl(spi->base + REG_RXCNT),
+                    readl(spi->base + REG_TXCNT), readl(spi->base + REG_CONFIG));
+            return -ETIMEDOUT;
+        }
+        cpu_relax();
+    }
+    return 0;
 }
 
 static int hx_spi_transfer_one_message(struct spi_controller *master, struct spi_message *m)
@@ -267,8 +292,6 @@ static int hx_spi_transfer_one_message(struct spi_controller *master, struct spi
 
     m->actual_length = 0;
     list_for_each_entry(t, &m->transfers, transfer_list) {
-        unsigned long deadline;
-
         spi->len = t->len;
         spi->tx_compl = spi->rx_compl = 0;
         spi->tx_buf = t->tx_buf;
@@ -287,27 +310,10 @@ static int hx_spi_transfer_one_message(struct spi_controller *master, struct spi
         /* program the packet counts, then start PIO. */
         writel(t->len, spi->base + REG_RXCNT);
         writel(t->len, spi->base + REG_TXCNT);
-        writel(spi->config | REG_CONFIG_PIOEN, spi->base + REG_CONFIG);
-
-        deadline = jiffies + msecs_to_jiffies(TIMEOUT_MS);
-        for(;;) {
-            u32 st = readl(spi->base + REG_STATUS);
-
-            hx_spi_poll_tx(spi, st);
-            if(hx_spi_poll_rx(spi, st))
-                break;
-
-            if(time_after(jiffies, deadline)) {
-                dev_err(&spid->dev,
-                        "transfer timed out: %u/%u tx, %u/%u rx, status=0x%x rxcnt=0x%x txcnt=0x%x config=0x%x\n",
-                        spi->tx_compl, spi->len, spi->rx_compl, spi->len,
-                        st, readl(spi->base + REG_RXCNT),
-                        readl(spi->base + REG_TXCNT), readl(spi->base + REG_CONFIG));
-                status = -ETIMEDOUT;
-                break;
-            }
-            cpu_relax();
-        }
+        if(spi->irq_transfers && !READ_ONCE(poll))
+            status = hx_spi_xfer_irq(spi);
+        else
+            status = hx_spi_xfer_poll(spid, spi);
 
         if(hx_spi_dbg_left) {
             const u8 *tb = spi->tx_buf, *rb = spi->rx_buf;
@@ -411,6 +417,7 @@ static int hx_spi_probe(struct platform_device *pdev)
     dev_set_drvdata(&pdev->dev, master);
 
     spi = spi_controller_get_devdata(master);
+    spi->irq_transfers = of_device_is_compatible(pdev->dev.of_node, "apple,s5l8950x-spi");
     spi->base = base;
     spi->clk = clk;
     spi->master = master;

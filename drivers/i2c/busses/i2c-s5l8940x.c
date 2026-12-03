@@ -76,7 +76,12 @@
 #define TIMEOUT_MS              100
 #define MTXFIFO_CHUNK           16
 
+static bool poll;
+module_param(poll, bool, 0644);
+MODULE_PARM_DESC(poll, "Poll instead of waiting for message interrupts on A6");
+
 struct apple_s5l8940x_i2c {
+    bool irq_transfers;
     struct i2c_adapter adap;
     struct device *dev;
     void __iomem *base;
@@ -131,19 +136,20 @@ static void apple_s5l8940x_i2c_continue_read(struct apple_s5l8940x_i2c *i2c)
 static irqreturn_t apple_s5l8940x_i2c_irq(int irq, void *dev_id)
 {
     struct apple_s5l8940x_i2c *i2c = dev_id;
-    struct i2c_msg *msg = i2c->msg;
+    struct i2c_msg *msg;
     unsigned long flags;
     unsigned status;
 
     spin_lock_irqsave(&i2c->lock, flags);
 
+    msg = i2c->msg;
     status = readl(i2c->base + REG_SMSTA);
     writel(0, i2c->base + REG_IRQMASK);
     writel(status, i2c->base + REG_SMSTA);
 
-    if(!msg) {
-        i2c->error = -EINVAL;
-    } else if(status & REG_SMSTA_ERROR) {
+    if(!msg)
+        goto out;
+    if(status & REG_SMSTA_ERROR) {
         i2c->error = -EIO;
         complete(&i2c->done);
     } else if(status & REG_SMSTA_MTN) {
@@ -170,6 +176,7 @@ static irqreturn_t apple_s5l8940x_i2c_irq(int irq, void *dev_id)
             complete(&i2c->done);
     }
 
+out:
     spin_unlock_irqrestore(&i2c->lock, flags);
 
     return IRQ_HANDLED;
@@ -276,7 +283,7 @@ static int apple_s5l8940x_i2c_xfer_combined(struct apple_s5l8940x_i2c *i2c,
     return 0;
 }
 
-static int apple_s5l8940x_i2c_xfer_msg(struct apple_s5l8940x_i2c *i2c, struct i2c_msg *msg, int first, int last)
+static int apple_s5l8940x_i2c_xfer_msg(struct apple_s5l8940x_i2c *i2c, struct i2c_msg *msg, bool use_irq, int last)
 {
     unsigned long timeout = msecs_to_jiffies(TIMEOUT_MS);
     unsigned long flags;
@@ -312,25 +319,9 @@ static int apple_s5l8940x_i2c_xfer_msg(struct apple_s5l8940x_i2c *i2c, struct i2
 
     spin_unlock_irqrestore(&i2c->lock, flags);
 
-    /* The transfer is driven by polling: we call the handler ourselves
-     * whenever the controller has something to service.  The interrupt does
-     * arrive -- i2c0's is hwirq 18, the ADT's 0x12, one for each message armed
-     * here (a backlight change is three, a single read one).  It was thought
-     * lost while the DTS gave i2c0 hwirq 10, which the ADT gives the scaler.
-     * Polling stays because it works with interrupts off: the PMU's power-off
-     * writes run that way, and the combined write-then-read above polls with
-     * IRQMASK at 0, as iBoot does.  The interrupt runs the same handler under
-     * the same lock, so whichever comes first services the controller and the
-     * other finds nothing to do; a second complete() is undone by
-     * reinit_completion() at the next message.
-     *
-     * The condition used to be MTN | RXDONE | ERROR, leaving out XEN.  XEN is
-     * exactly the bit a write completes on, so every write to the PMU ran the
-     * full 100 ms and was then reported as a timeout with SMSTA = 0x08010118
-     * -- XEN set, sitting there ignored.  Wait on XEN as well, and let the
-     * handler decide when the message is actually finished: a write longer
-     * than one FIFO chunk needs several rounds before it completes. */
-    {
+    if(use_irq) {
+        timeout = wait_for_completion_timeout(&i2c->done, timeout);
+    } else {
         unsigned int poll_us = TIMEOUT_MS * 1000;
         u32 smsta;
 
@@ -351,20 +342,19 @@ static int apple_s5l8940x_i2c_xfer_msg(struct apple_s5l8940x_i2c *i2c, struct i2
                     readl(i2c->base + REG_SMSTA));
     }
 
-    if(timeout == 0) {
-        spin_lock_irqsave(&i2c->lock, flags);
-        writel(REG_SMSTA_XEN | REG_SMSTA_MTN | REG_SMSTA_ERROR, i2c->base + REG_SMSTA);
+    spin_lock_irqsave(&i2c->lock, flags);
+    i2c->msg = NULL;
+    if(!timeout) {
         writel(0, i2c->base + REG_IRQMASK);
+        writel(REG_SMSTA_XEN | REG_SMSTA_MTN | REG_SMSTA_ERROR, i2c->base + REG_SMSTA);
         writel(REG_RESET_BIT, i2c->base + REG_RESET);
-        spin_unlock_irqrestore(&i2c->lock, flags);
-        return -ETIMEDOUT;
+        i2c->error = -ETIMEDOUT;
     }
-
+    spin_unlock_irqrestore(&i2c->lock, flags);
     return i2c->error;
 }
 
-/* The transfer itself: polled, so it runs with interrupts off as well. */
-static int apple_s5l8940x_i2c_do_xfer(struct apple_s5l8940x_i2c *i2c, struct i2c_msg *msgs, int num)
+static int apple_s5l8940x_i2c_do_xfer(struct apple_s5l8940x_i2c *i2c, struct i2c_msg *msgs, int num, bool use_irq)
 {
     int i, ret;
 
@@ -396,7 +386,7 @@ static int apple_s5l8940x_i2c_do_xfer(struct apple_s5l8940x_i2c *i2c, struct i2c
     }
 
     for(i=0; i<num; i++) {
-        ret = apple_s5l8940x_i2c_xfer_msg(i2c, &msgs[i], i == 0, i == num - 1);
+        ret = apple_s5l8940x_i2c_xfer_msg(i2c, &msgs[i], use_irq, i == num - 1);
         if(!(msgs[i].flags & I2C_M_RD))
             i2c->last_write = ktime_get();
         if(ret)
@@ -415,17 +405,17 @@ static int apple_s5l8940x_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msg
      * held, so the very next transfer blocked for good and the boot stopped
      * dead right after the first failed PMU access: one lock, one unlock. */
     mutex_lock(&i2c->mtx);
-    ret = apple_s5l8940x_i2c_do_xfer(i2c, msgs, num);
+    ret = apple_s5l8940x_i2c_do_xfer(i2c, msgs, num, i2c->irq_transfers && !READ_ONCE(poll));
     mutex_unlock(&i2c->mtx);
     return ret;
 }
 
 /* Power-off: the PMU's last writes happen with interrupts off and the other
  * CPU stopped, where the mutex cannot be taken (and nobody else can hold the
- * bus).  The transfer polls anyway, so it is the same code without the lock. */
+ * bus). Force polling in this path. */
 static int apple_s5l8940x_i2c_xfer_atomic(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
-    return apple_s5l8940x_i2c_do_xfer(adap->algo_data, msgs, num);
+    return apple_s5l8940x_i2c_do_xfer(adap->algo_data, msgs, num, false);
 }
 
 static int apple_s5l8940x_i2c_init_hw(struct apple_s5l8940x_i2c *i2c)
@@ -479,6 +469,7 @@ static int apple_s5l8940x_i2c_probe(struct platform_device *pdev)
     if(of_property_read_u32(pdev->dev.of_node, "clock-frequency", &i2c->frequency))
         i2c->frequency = DEFAULT_FREQ;
 
+    i2c->irq_transfers = of_device_is_compatible(np, "apple,s5l8950x-i2c");
     i2c->dev = &pdev->dev;
     platform_set_drvdata(pdev, i2c);
 
