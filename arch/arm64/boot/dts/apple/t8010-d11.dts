@@ -71,3 +71,8 @@
 	tele-shutdown-gpios = <&pinctrl_ap 69 GPIO_ACTIVE_HIGH>;
 	apple,platform-id = <0x91>;
 };
+
+/* The ADT's maggie-arc firmware-name is MaggieBitstream_D11.bin */
+&maggie {
+	compatible = "apple,d11-maggie", "apple,t8010-maggie";
+};

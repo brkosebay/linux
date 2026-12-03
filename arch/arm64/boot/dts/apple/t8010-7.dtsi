@@ -598,6 +598,15 @@
 		apple,spuapp = <&aop_spuapp>;
 		firmware-name = "apple/maggie-t8010.bin";
 		#sound-dai-cells = <0>;
+		/*
+		 * The Taptic Engine: its position sensor, and the AOP
+		 * i2s-switch's reg-defaults and aop_i2s_oe_reg_val of the
+		 * ADT. m1n1 adds the unit's calibration.
+		 */
+		apple,homer = <&homer>;
+		apple,aop-i2s-route = <&aop_i2s_switch 0x0 0x0>,
+				      <&aop_i2s_switch 0x8 0x00080808>,
+				      <&aop_i2s_oe 0x0 0x8>;
 	};
 };
 
