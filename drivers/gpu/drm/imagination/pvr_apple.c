@@ -57,6 +57,7 @@ struct pvr_apple_fence {
 	struct list_head node;
 	struct drm_gpu_scheduler *sched;
 	ktime_t submitted;
+	u64 sched_ctx, sched_seqno;
 	bool firmware_fault;
 };
 
@@ -1573,7 +1574,8 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 				apple->job_us_n[engine]++;
 			}
 			if (apple->chip->job_retired)
-				apple->chip->job_retired(apple, engine, (u32)fence->base.seqno);
+				apple->chip->job_retired(apple, engine, (u32)fence->base.seqno,
+							 fence->sched_ctx, fence->sched_seqno);
 			dma_fence_signal_locked(&fence->base);
 			dma_fence_put(&fence->base);
 			retired++;
@@ -2098,6 +2100,10 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
+	if (job->base.s_fence) {
+		fence->sched_ctx = job->base.s_fence->finished.context;
+		fence->sched_seqno = job->base.s_fence->finished.seqno;
+	}
 	return pvr_apple_job_fence(apple, fence, engine, apple->chip->submit(apple, job));
 }
 

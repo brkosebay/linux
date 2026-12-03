@@ -328,8 +328,9 @@ struct pvr_apple {
  *	of the licence-checked bank read (pvr_apple_report_mmu_fault()); optional.
  * @debugfs_show: More lines for debugfs apple_jobs; optional.
  * @debugfs_reset: Zero the chip's statistics with apple_jobs'; optional.
- * @job_retired: Job @seq of @engine left the pending list, under fence_lock
- *	with interrupts off (statistics); optional.
+ * @job_retired: Job @seq of @engine (scheduler fence @sched_ctx:@sched_seqno)
+ *	left the pending list, under fence_lock with interrupts off (statistics,
+ *	trace); optional.
  * @poll_us: The backup check period with the interrupt taken, in place of
  *	@irq_poll_us (a tunable); optional.
  * @recheck_us: After an interrupt whose check found nothing, the delay of
@@ -397,7 +398,8 @@ struct pvr_apple_chip {
 	void (*report_fault)(struct pvr_apple *apple);
 	void (*debugfs_show)(struct pvr_apple *apple, struct seq_file *s);
 	void (*debugfs_reset)(struct pvr_apple *apple);
-	void (*job_retired)(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq);
+	void (*job_retired)(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq,
+			    u64 sched_ctx, u64 sched_seqno);
 	unsigned int (*poll_us)(struct pvr_apple *apple);
 	unsigned int (*recheck_us)(struct pvr_apple *apple);
 	void (*irq_checked)(struct pvr_apple *apple, unsigned int retired, bool polled);
