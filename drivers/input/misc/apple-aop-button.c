@@ -40,6 +40,9 @@
  *
  * Writing 1 or 0 to the "simulate" attribute hands the firmware a click
  * result of its own format (command 0x25): a report without the sensor.
+ * It shares the firmware's one result buffer with the sensor, which plays no
+ * click here; "simulate_press" asks for Apple's simulated press (0x2a), which
+ * goes through the click algorithm and plays the click like a real press.
  */
 
 #include <linux/array_size.h>
@@ -72,6 +75,7 @@
 #define AOP_BUTTON_CMD_ENABLE		0x24	/* u8: button sensor on or off */
 #define AOP_BUTTON_CMD_INJECT		0x25	/* one click-algorithm result */
 #define AOP_BUTTON_CMD_MAGGIE_READY	0x26	/* u8 1: the haptics FPGA is configured */
+#define AOP_BUTTON_CMD_SIMULATE_PRESS	0x2a	/* none, or le32 delay s, le32 duration ms */
 #define AOP_BUTTON_INJECT_LEN		0x78
 
 /* Offsets in a click-algorithm result (the firmware's copy at Button+0x528) */
@@ -395,8 +399,47 @@ static ssize_t simulate_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_WO(simulate);
 
+/*
+ * Apple's own simulated press (command 0x2a, logged by the firmware as
+ * "Simulate Button Press after %d seconds"): the firmware queues a touch, the
+ * press 25 ms later, the release after the duration (at least 30 ms) and the
+ * lift 25 ms later, and runs them through its click algorithm as it does a
+ * real press, haptic click included. Write "<delay s> <duration ms>", or
+ * nothing for no delay and the shortest press. Refused until Maggie holds
+ * the waveforms, as there is nothing to play before.
+ */
+static ssize_t simulate_press_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct apple_aop_button *button = dev_get_drvdata(dev);
+	u32 delay_s = 0, duration_ms = 0;
+	u8 msg[12] = { };	/* le32 0, then the two values */
+	int n, ret;
+
+	n = sscanf(buf, "%u %u", &delay_s, &duration_ms);
+	if (n == 1 || delay_s > 60 || duration_ms > 10000)
+		return -EINVAL;
+	if (!READ_ONCE(button->maggie_ready) || !READ_ONCE(button->waveforms)) {
+		dev_warn(dev, "simulated press refused: Maggie holds no waveforms\n");
+		return -EPERM;
+	}
+
+	put_unaligned_le32(delay_s, msg + 4);
+	put_unaligned_le32(duration_ms, msg + 8);
+	ret = apple_aop_call(button->service, AOP_BUTTON_CMD_SIMULATE_PRESS, msg, sizeof(msg),
+			     NULL, 0);
+	if (ret) {
+		dev_warn(dev, "simulated press returned %#x\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	dev_info(dev, "simulated press: after %u s, %u ms\n", delay_s, duration_ms);
+	return count;
+}
+static DEVICE_ATTR_WO(simulate_press);
+
 static struct attribute *apple_aop_button_attrs[] = {
 	&dev_attr_simulate.attr,
+	&dev_attr_simulate_press.attr,
 	&dev_attr_haptics.attr,
 	NULL
 };
