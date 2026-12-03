@@ -36,6 +36,64 @@
 		/* Slot 5 requires SoC boost and a thermal time budget. */
 	};
 
+	thermal-zones {
+		tg0b-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&battery>;
+		};
+
+		tp1a-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 2>;
+		};
+
+		tp3r-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 4>;
+		};
+
+		tp4h-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 5>;
+		};
+
+		pmu-junc-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&pmu_temp 6>;
+		};
+
+		die-average-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <5000>;
+			thermal-sensors = <&die_temp 1>;
+
+			trips {
+				die_target: passive {
+					temperature = <75000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+
+				die-load {
+					temperature = <100000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+
+				die-sleep {
+					temperature = <115000>;
+					hysteresis = <3000>;
+					type = "hot";
+				};
+			};
+		};
+	};
+
 	aliases {
 		serial0 = &uart6;
 		bluetooth0 = &bluetooth;
@@ -308,6 +366,9 @@
 		pmu: pmu@74 {
 			compatible = "apple,pmu-d1972";
 			reg = <0x74>;
+			interrupts-extended = <&gpio 6 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
 			system-power-controller;
 			gpio-controller;
 			#gpio-cells = <2>;
@@ -359,6 +420,13 @@
 				compatible = "apple,pmu-d1972-charger";
 				reg = <0x3f>;
 				apple,charge-limits = <900 570 420 270>;
+			};
+
+			pmu_temp: temperature-sensor {
+				compatible = "apple,d1972-temperature";
+				interrupt-parent = <&pmu>;
+				interrupts = <13>;
+				#thermal-sensor-cells = <1>;
 			};
 
 			/*
@@ -477,6 +545,7 @@
 	 * threshold, hi-lo-hi 16-bit reads.
 	 */
 	battery: hdq@2a00000 {
+		#thermal-sensor-cells = <0>;
 		compatible = "apple,s5l8950x-hdq-battery", "apple,s5l8940x-hdq-battery";
 		reg = <0x2a00000 0x1000>;
 		clocks = <&uart5_ps>;
@@ -619,5 +688,9 @@
 };
 
 &cpufreq {
+	status = "okay";
+};
+
+&die_temp {
 	status = "okay";
 };
