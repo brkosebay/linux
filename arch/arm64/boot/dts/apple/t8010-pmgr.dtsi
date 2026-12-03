@@ -762,6 +762,12 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "aop_gpio";
+		/*
+		 * The AOP firmware's own pins and their interrupts (Apple's
+		 * aop-gpio: role AOP, wake-events, no-resume-restore). The AOP
+		 * keeps using them while the AP sleeps.
+		 */
+		apple,always-on;
 	};
 
 	ps_aop_cpu: power-controller@80048 {
