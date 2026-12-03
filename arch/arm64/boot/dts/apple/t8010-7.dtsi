@@ -344,6 +344,7 @@
 
 	aop_button: aop-button {
 		compatible = "apple,t8010-aop-button";
+		apple,haptics = <&maggie>;
 	};
 
 	/*
