@@ -458,7 +458,14 @@ int pvr_apple_firmware_irq_init(struct pvr_apple *apple, int irq);
 void pvr_apple_firmware_event(struct pvr_apple *apple);
 void pvr_apple_firmware_progress(struct pvr_apple *apple);
 bool pvr_apple_sched_is_render(struct drm_gpu_scheduler *sched);
-int pvr_apple_job_fw_deps(struct pvr_job *job, u32 *geom, u32 *frag,
-			  bool *has_geom, bool *has_frag);
+struct pvr_apple_fw_deps {
+	u32 geom;
+	u32 frag;
+	bool has_geom;
+	bool has_frag;
+};
+
+int pvr_apple_job_fw_deps(struct pvr_job *job, struct pvr_apple_fw_deps *deps,
+			  struct dma_fence **wait_fence);
 
 #endif /* PVR_APPLE_CHIP_H */
