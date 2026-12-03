@@ -3347,6 +3347,10 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	seq_printf(m, "a9 depth pm_scenes %u records %u (param %u)\n",
 		   clamp(READ_ONCE(s8003_pm_scenes), 2u, (unsigned int)S8003_VM_SETS), s->records,
 		   READ_ONCE(s8003_records));
+	seq_printf(m, "a9 layout channels %s pm_sets %s (0x%llx) touch %d\n",
+		   s->ch_root ? "uncached" : "cached",
+		   s8003_meta_addr(s->pm_sets_va) < 0xc0000000 ? "uncached" : "cached",
+		   s->pm_sets_va, s->v->touch);
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
