@@ -4,7 +4,7 @@
  *
  * On N42 (S5L8950X), the Dialog D1972 PMU has no white-LED strings; the display
  * backlight is driven by an external TI LM3534 on I2C0 (0x63, ADT "backlight,lm3534",
- * using-LM3534 = 1) paired with the SoC's DWI block (0x3f107000, version = 1):
+ * using-LM3534 = 1) paired with the SoC's DWI block (0x3f700000, version = 1):
  *
  *   - Enable/disable (AppleLMBacklight, 14G61 0x80e0c914): I2C register 0x10
  *     bit 0 switches the output; enabling is followed by a 600 us delay.
