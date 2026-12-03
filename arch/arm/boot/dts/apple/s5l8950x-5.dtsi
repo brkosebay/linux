@@ -33,7 +33,11 @@
 			opp-level = <4>;
 		};
 
-		/* Slot 5 requires SoC boost and a thermal time budget. */
+		opp-1296000000 {
+			opp-hz = /bits/ 64 <1296000000>;
+			opp-level = <5>;
+			turbo-mode;
+		};
 	};
 
 	thermal-zones {
