@@ -262,6 +262,13 @@ properties:
       compatible:
         const: apple,t8010-aop-button
 
+      apple,haptics:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          The haptics FPGA (Maggie) that plays the click. The service is
+          told when the FPGA is ready and its click table names the FPGA's
+          waveform slots once they are loaded.
+
     required:
       - compatible
     additionalProperties: false
