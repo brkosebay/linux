@@ -202,7 +202,8 @@
 			compatible = "apple,d2333-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
-			gpio-reserved-ranges = <0 8>, <9 1>, <12 9>;
+			/* GPIO 19 is the reset of the Taptic Engine sensor controller */
+			gpio-reserved-ranges = <0 8>, <9 1>, <12 7>, <20 1>;
 			/* the PMU's interrupt line: AOP GPIO 26, active low */
 			interrupt-controller;
 			#interrupt-cells = <2>;
@@ -480,6 +481,22 @@
 			compatible = "ti,bq27545-hdq";
 			monitored-battery = <&battery_info>;
 		};
+	};
+};
+
+/*
+ * The Taptic Engine's position sensor controller ("Homer", ADT uart7/homer),
+ * which Maggie's control loop reads. iBoot leaves the UART pins muxed. Not
+ * described: the trigger type of the controller's reset notification (AOP
+ * GPIO 28) and the polarity of its bootstrap line (GPIO 203), which only a
+ * flash rewrite needs.
+ */
+&serial7 {
+	status = "okay";
+
+	homer: mcu {
+		compatible = "apple,t8010-homer";
+		reset-gpios = <&pmu_gpio 19 GPIO_ACTIVE_LOW>;
 	};
 };
 
