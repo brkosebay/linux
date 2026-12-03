@@ -129,6 +129,17 @@ TRACE_EVENT(pvr_apple_job_times,
 		      __entry->kick_to_start_us, __entry->run_us, __entry->tail_us)
 );
 
+TRACE_EVENT(pvr_apple_fw_trace,
+	    TP_PROTO(u32 id, u64 fw_ts, u32 a1, u32 a2, u32 a3, u32 a4, u32 w20),
+	    TP_ARGS(id, fw_ts, a1, a2, a3, a4, w20),
+	    TP_STRUCT__entry(__field(u32, id) __field(u64, fw_ts) __field(u32, a1) __field(u32, a2)
+			     __field(u32, a3) __field(u32, a4) __field(u32, w20)),
+	    TP_fast_assign(__entry->id = id; __entry->fw_ts = fw_ts; __entry->a1 = a1; __entry->a2 = a2;
+			   __entry->a3 = a3; __entry->a4 = a4; __entry->w20 = w20;),
+	    TP_printk("id=%#x fw_ts=%llu a1=%#x a2=%#x a3=%#x a4=%#x w20=%#x", __entry->id, __entry->fw_ts,
+		      __entry->a1, __entry->a2, __entry->a3, __entry->a4, __entry->w20)
+);
+
 #endif /* PVR_TRACE_H */
 
 /* This part must be outside protection */

@@ -613,6 +613,7 @@ struct pvr_apple_s8003 {
 	ktime_t touched;		/* s8003_touch() */
 	bool failed;			/* its rings' indices are not ours any more */
 	bool stamped;			/* it posted a job's stamp since events() last looked */
+	u32 fw_trace_written;		/* the trace mask last put in boot-control +0 (A9) */
 
 	/*
 	 * Per VM (struct s8003_vm, by its VM context) and per start of the
@@ -1026,6 +1027,8 @@ static void s8003_init_clocks(struct pvr_apple_s8003 *s, u32 slot5_mhz)
 	if (slot5_mhz)
 		put32(platform + 0x718 + 4 * i, slot5_mhz);
 }
+/* apple_fw_trace: the firmware's trace class mask, A9 only (0 = off) */
+static unsigned int s8003_fw_trace;
 
 /* The A9's PLATFORM, its clock table and CONTROL +0x104c */
 static void s8003_init_chip(struct pvr_apple *apple)
@@ -1139,6 +1142,10 @@ static void s8003_init_build(struct pvr_apple *apple, u32 q)
 
 	put32(control + 0x24, 0x78);
 	put32(control + 0x30, 1);
+	if (s->v->objects == s8003_objects_a9) {
+		s->fw_trace_written = READ_ONCE(s8003_fw_trace) & 0x3ff;
+		put32(control, s->fw_trace_written);
+	}
 	put32(control + 0x1044, s8003_object_addr(layout, 0x84));
 	put32(control + 0x1048, s8003_object_addr(layout, S8003_MMU_ROOT));
 	put64(s8003_object(s, S8003_MMU_ROOT),
@@ -1480,6 +1487,42 @@ static int s8003_ring_discard(u8 *ctl)
 	return 0;
 }
 
+/* The firmware's trace ring: 10017688 writes init +48/+52, which is S8003_STATS: 256 records of 0x2c, type 5 */
+#define S8003_FW_TRACE_SIZE	0x2c
+
+static int s8003_fw_trace_drain(struct pvr_apple_s8003 *s)
+{
+	u8 *ctl = s8003_object(s, S8003_STATS_CTL), *ring = s8003_object(s, S8003_STATS);
+	u32 mask = READ_ONCE(s8003_fw_trace) & 0x3ff, consumer, producer;
+
+	if (s->v->objects != s8003_objects_a9)
+		return s8003_ring_discard(ctl);
+	if (mask != s->fw_trace_written) {	/* the firmware copies it on its next tick */
+		put32(s8003_object(s, S8003_CONTROL), mask);
+		wmb();
+		s->fw_trace_written = mask;
+	}
+	consumer = ring_read(ctl, S8003_RING_CONSUMER);
+	producer = ring_read(ctl, S8003_RING_PRODUCER);
+	if (consumer >= APPLE_RING_ENTRIES || producer >= APPLE_RING_ENTRIES)
+		return -EPROTO;
+	if (!mask || !trace_pvr_apple_fw_trace_enabled())
+		return s8003_ring_discard(ctl);
+	rmb();	/* the index before the entries it covers */
+	for (; consumer != producer; consumer = (consumer + 1) % APPLE_RING_ENTRIES) {
+		const u8 *r = ring + consumer * S8003_FW_TRACE_SIZE;
+
+		if (get_unaligned_le32(r) != 5)
+			continue;
+		trace_pvr_apple_fw_trace(get_unaligned_le32(r + 0x1c), get_unaligned_le64(r + 4),
+					 get_unaligned_le32(r + 0xc), get_unaligned_le32(r + 0x10),
+					 get_unaligned_le32(r + 0x14), get_unaligned_le32(r + 0x18),
+					 get_unaligned_le32(r + 0x20));
+	}
+	ring_consume(ctl, producer);
+	return 0;
+}
+
 /*
  * Read what the firmware posted, in the order Apple's kext does: the log
  * lanes, the events, statistics, trace. A full ring stalls the firmware.
@@ -1541,7 +1584,7 @@ static int s8003_drain(struct pvr_apple *apple, bool *alive)
 		ring_consume(ctl, consumer);
 	}
 
-	err = s8003_ring_discard(s8003_object(s, S8003_STATS_CTL));
+	err = s8003_fw_trace_drain(s);
 	if (!err)
 		err = s8003_ring_discard(s8003_object(s, S8003_TRACE_CTL));
 	return err;
@@ -1746,6 +1789,10 @@ static void s8003_channels_init(struct pvr_apple_s8003 *s)
 
 /* How often s8003_touch() runs while the firmware works for the host */
 #define S8003_TOUCH_US			1000
+
+module_param_named(apple_fw_trace, s8003_fw_trace, uint, 0644);
+MODULE_PARM_DESC(apple_fw_trace,
+		 "A9: firmware trace class mask in boot-control +0 (bit k = CSC 0x85(0x90+k); use 1; 0 = off)");
 
 static u32 pvr_apple_s8003_engine_done(struct pvr_apple *apple, enum pvr_apple_engine engine);
 
@@ -3347,10 +3394,10 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	seq_printf(m, "a9 depth pm_scenes %u records %u (param %u)\n",
 		   clamp(READ_ONCE(s8003_pm_scenes), 2u, (unsigned int)S8003_VM_SETS), s->records,
 		   READ_ONCE(s8003_records));
-	seq_printf(m, "a9 layout channels %s pm_sets %s (0x%llx) touch %d\n",
+	seq_printf(m, "a9 layout channels %s pm_sets %s (0x%llx) touch %d fw_trace %#x\n",
 		   s->ch_root ? "uncached" : "cached",
 		   s8003_meta_addr(s->pm_sets_va) < 0xc0000000 ? "uncached" : "cached",
-		   s->pm_sets_va, s->v->touch);
+		   s->pm_sets_va, s->v->touch, READ_ONCE(s->fw_trace_written));
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
