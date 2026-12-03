@@ -2823,7 +2823,6 @@ static bool pvr_apple_s8003_vm_evictable(struct pvr_apple *apple,
 	return true;
 }
 
-
 #define S8003_FW_TICKS_PER_US		24
 
 static bool s8003_pick_end(u64 w0, u64 w1, u64 kick, u64 now, u64 run_ticks,
@@ -3059,6 +3058,10 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		seq_printf(m, "; end_w0 %llu end_w1 %llu bad %llu skipped %llu\n",
 			   w0, w1, bad, skipped);
 	}
+	seq_printf(m, "a9 layout channels %s pm_sets %s (0x%llx) touch %d\n",
+		   s->ch_root ? "uncached" : "cached",
+		   s8003_meta_addr(s->pm_sets_va) < 0xc0000000 ? "uncached" : "cached",
+		   s->pm_sets_va, READ_ONCE(s8003_touch_on));
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld shared %d (pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s8003_pm_shared_param),
