@@ -353,13 +353,13 @@
  */
 &{/thermal-zones/soc0-thermal/trips} {
 	soc0_gpu: gpu-passive {
-		temperature = <60000>;
+		temperature = <80000>;
 		hysteresis = <3000>;
 		type = "passive";
 	};
 
 	soc0_cpu: cpu-passive {
-		temperature = <70000>;
+		temperature = <80000>;
 		hysteresis = <3000>;
 		type = "passive";
 	};
@@ -379,13 +379,13 @@
 
 &{/thermal-zones/soc1-thermal/trips} {
 	soc1_gpu: gpu-passive {
-		temperature = <60000>;
+		temperature = <80000>;
 		hysteresis = <3000>;
 		type = "passive";
 	};
 
 	soc1_cpu: cpu-passive {
-		temperature = <70000>;
+		temperature = <80000>;
 		hysteresis = <3000>;
 		type = "passive";
 	};
