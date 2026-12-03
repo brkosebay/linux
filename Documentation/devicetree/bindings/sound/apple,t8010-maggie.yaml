@@ -8,6 +8,7 @@ title: Apple Maggie FPGA of the iPhone 7
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
 
 description: |
   A Lattice iCE5LP4K FPGA on SPI, between the iPhone 7's loudspeaker link
@@ -17,13 +18,27 @@ description: |
   Always-On Processor provides its MCLK and its enable, and the AOP also
   drives the bottom speaker's amplifier.
 
+  The FPGA also runs the Taptic Engine's control loop and holds the Home
+  button's click waveforms, which the AOP plays. The control loop is
+  regulated on a position sensor that the Homer controller samples, and is
+  calibrated from the unit's factory data, which the boot loader copies
+  from the Apple device tree.
+
 allOf:
   - $ref: dai-common.yaml#
   - $ref: /schemas/spi/spi-peripheral-props.yaml#
 
 properties:
   compatible:
-    const: apple,t8010-maggie
+    oneOf:
+      - const: apple,t8010-maggie
+      - items:
+          - const: apple,d11-maggie
+          - const: apple,t8010-maggie
+        description:
+          The iPhone 7 Plus, whose Apple device tree names the other
+          bitstream variant (MaggieBitstream_D11.bin). iOS calibrates it
+          from the other half of its tables.
 
   reg:
     maxItems: 1
@@ -60,6 +75,50 @@ properties:
   '#sound-dai-cells':
     const: 0
 
+  apple,homer:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The Taptic Engine's position sensor controller, which the FPGA's
+      control loop reads. Without it the Taptic Engine is not set up.
+
+  apple,maggie-coefficients:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 512
+    maxItems: 512
+    description:
+      The control loop's filter coefficients, the Apple device tree's
+      spi1/maggie-arc maggie_coefficients. Filled in by the boot loader.
+
+  apple,maggie-calibration:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 592
+    maxItems: 592
+    description:
+      The unit's position sensor calibration (syscfg PSCl), the Apple device
+      tree's spi1/maggie-arc maggie-calibration. Filled in by the boot
+      loader.
+
+  apple,actuator-calibration:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 80
+    maxItems: 80
+    description:
+      The unit's actuator calibration (syscfg TCal), the Apple device tree's
+      spi1/maggie-arc actuator-calibration. Filled in by the boot loader.
+
+  apple,aop-i2s-route:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 4
+    items:
+      items:
+        - description: phandle of an AOP i2s-switch syscon
+        - description: register offset
+        - description: value
+    description:
+      Words of the AOP's i2s-switch that the Taptic Engine's path needs,
+      the Apple device tree's aop-i2s-switch reg-defaults and
+      aop_i2s_oe_reg_val. Written before the Taptic Engine is set up.
+
 required:
   - compatible
   - reg
@@ -94,5 +153,9 @@ examples:
             apple,spuapp = <&aop_spuapp>;
             firmware-name = "apple/maggie-t8010.bin";
             #sound-dai-cells = <0>;
+            apple,homer = <&homer>;
+            apple,aop-i2s-route = <&aop_i2s_switch 0x0 0x0>,
+                                  <&aop_i2s_switch 0x8 0x00080808>,
+                                  <&aop_i2s_oe 0x0 0x8>;
         };
     };
