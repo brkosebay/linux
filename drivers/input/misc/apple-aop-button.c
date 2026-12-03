@@ -43,6 +43,15 @@
  * It shares the firmware's one result buffer with the sensor, which plays no
  * click here; "simulate_press" asks for Apple's simulated press (0x2a), which
  * goes through the click algorithm and plays the click like a real press.
+ *
+ * The AOP runs on while the system sleeps (suspend-to-idle), and so do its
+ * mailbox interrupts, so a report reaches this driver in sleep as it does
+ * awake. A press wakes the system. iOS instead sets the report interval to 0
+ * for sleep (AppleSPUHIDDriver's power state 0), so that the firmware only
+ * samples after a finger-detect event, and restores it on wake; with
+ * sleep_sampling=0 this driver does the same, wakes the system on the first
+ * report that sees the finger and restores the interval at once, so that the
+ * press that follows is sampled and clicks.
  */
 
 #include <linux/array_size.h>
@@ -59,6 +68,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
@@ -70,6 +80,7 @@
 #include <linux/sysfs.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 /* EPIC commands of the service (the subtype; data follows a le32 0) */
 #define AOP_BUTTON_CMD_ENABLE		0x24	/* u8: button sensor on or off */
@@ -173,12 +184,18 @@ static bool verbose;
 module_param(verbose, bool, 0444);
 MODULE_PARM_DESC(verbose, "Make the AOP firmware log every click event to its syslog");
 
+static bool sleep_sampling = true;
+module_param(sleep_sampling, bool, 0644);
+MODULE_PARM_DESC(sleep_sampling,
+		 "Keep sampling the button while the system sleeps; 0: iOS's way, sampling stops and a finger on the button wakes the system");
+
 struct apple_aop_button {
 	struct device *dev;
 	const struct apple_aop_service *service;
 	struct input_dev *keys;
 	struct input_dev *force;
 	unsigned long reports;
+	unsigned long wakes;
 	bool dumped;
 
 	/* The click, from Maggie's notifier */
@@ -189,12 +206,30 @@ struct apple_aop_button {
 	bool waveforms;
 	bool haptics;
 	bool warned_id;
+	bool down;		/* the last report's button state */
+	bool asleep;		/* between suspend and resume */
+	bool woke;		/* this sleep's wake was asked for */
+	struct mutex interval_lock; /* the report interval and "stopped" */
+	bool stopped;		/* report interval 0 for sleep */
+	struct work_struct resample;
 };
+
+/* Wake the system, once per sleep in the log */
+static void apple_aop_button_wake(struct apple_aop_button *button, const char *why)
+{
+	pm_wakeup_hard_event(button->dev);
+	if (READ_ONCE(button->asleep) && !button->woke) {
+		button->woke = true;
+		button->wakes++;
+		dev_info(button->dev, "%s woke the system\n", why);
+	}
+}
 
 static void apple_aop_button_report(void *cookie, u16 subtype, const void *data, size_t len)
 {
 	struct apple_aop_button *button = cookie;
 	const u8 *report = data;
+	bool down, finger;
 	s32 force;
 
 	if (subtype != AOP_BUTTON_REPORT)
@@ -230,7 +265,26 @@ static void apple_aop_button_report(void *cookie, u16 subtype, const void *data,
 		get_unaligned_le32(report + AOP_BUTTON_OFF_PROGRESS),
 		(s32)get_unaligned_le32(report + AOP_BUTTON_OFF_FORCE));
 
-	input_report_key(button->keys, KEY_HOMEPAGE, report[AOP_BUTTON_OFF_MENU] != 0);
+	/*
+	 * A press wakes the system, also a press that comes while it is going
+	 * to sleep. With sampling stopped for sleep, the firmware only reports
+	 * after a finger-detect event: the finger wakes the system, and
+	 * sampling starts again for the press that follows; not in a sleep
+	 * the button may not wake. Neither waits for the AOP here: its
+	 * replies come through this same path.
+	 */
+	down = report[AOP_BUTTON_OFF_MENU] != 0;
+	finger = report[AOP_BUTTON_OFF_TOUCH] != 0;
+	if (READ_ONCE(button->stopped) && (finger || down) &&
+	    (!READ_ONCE(button->asleep) || device_may_wakeup(button->dev))) {
+		queue_work(system_highpri_wq, &button->resample);
+		apple_aop_button_wake(button, down ? "press" : "finger");
+	} else if (down && !button->down) {
+		apple_aop_button_wake(button, "press");
+	}
+	button->down = down;
+
+	input_report_key(button->keys, KEY_HOMEPAGE, down);
 	input_sync(button->keys);
 
 	force = (s32)get_unaligned_le32(report + AOP_BUTTON_OFF_FORCE);
@@ -496,7 +550,8 @@ static int apple_aop_button_props_show(struct seq_file *s, void *unused)
 	struct apple_aop_button *button = dev_get_drvdata(s->private);
 
 	apple_aop_show_properties(s, button->service, keys, ARRAY_SIZE(keys), 9);
-	seq_printf(s, "reports %lu\n", button->reports);
+	seq_printf(s, "reports %lu\nwakes %lu\nsampling %s\n", button->reports, button->wakes,
+		   READ_ONCE(button->stopped) ? "stopped" : "on");
 	return 0;
 }
 
@@ -512,10 +567,68 @@ static void apple_aop_button_put_maggie(void *data)
 	of_node_put(data);
 }
 
+/* Sampling back on, after a sleep that stopped it */
+static void apple_aop_button_resample(struct work_struct *work)
+{
+	struct apple_aop_button *button = container_of(work, struct apple_aop_button, resample);
+	int ret;
+
+	mutex_lock(&button->interval_lock);
+	if (button->stopped) {
+		ret = apple_aop_button_set_u32(button, AOP_BUTTON_PROP_REPORT_INTERVAL,
+					       report_interval_us);
+		if (ret)
+			dev_err(button->dev, "sampling not restarted: %d\n", ret);
+		else
+			WRITE_ONCE(button->stopped, false);
+	}
+	mutex_unlock(&button->interval_lock);
+}
+
+static int apple_aop_button_suspend(struct device *dev)
+{
+	struct apple_aop_button *button = dev_get_drvdata(dev);
+	int ret;
+
+	button->woke = false;
+	WRITE_ONCE(button->asleep, true);
+	if (sleep_sampling && device_may_wakeup(dev))
+		return 0;
+
+	/*
+	 * iOS's power state 0. Without wake, nothing needs the samples. A
+	 * failure only costs power: sampling goes on as awake.
+	 */
+	mutex_lock(&button->interval_lock);
+	ret = apple_aop_button_set_u32(button, AOP_BUTTON_PROP_REPORT_INTERVAL, 0);
+	if (ret)
+		dev_warn(dev, "sampling not stopped for sleep: %d\n", ret);
+	else
+		WRITE_ONCE(button->stopped, true);
+	mutex_unlock(&button->interval_lock);
+	return 0;
+}
+
+static int apple_aop_button_resume(struct device *dev)
+{
+	struct apple_aop_button *button = dev_get_drvdata(dev);
+
+	WRITE_ONCE(button->asleep, false);
+	/* Not inline: resume does not wait for the AOP */
+	if (READ_ONCE(button->stopped))
+		queue_work(system_highpri_wq, &button->resample);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_button_pm, apple_aop_button_suspend,
+				apple_aop_button_resume);
+
 static void apple_aop_button_stop(void *data)
 {
 	struct apple_aop_button *button = data;
 
+	apple_aop_unlisten(button->service);
+	cancel_work_sync(&button->resample);
 	/* As iOS does when the service powers down: stop the sampling timer */
 	apple_aop_button_set_u32(button, AOP_BUTTON_PROP_REPORT_INTERVAL, 0);
 
@@ -523,7 +636,6 @@ static void apple_aop_button_stop(void *data)
 	 * The service stays enabled and the table stays filled: the firmware
 	 * keeps both until the AOP restarts, and a later probe sets them again.
 	 */
-	apple_aop_unlisten(button->service);
 	dev_info(button->dev, "%lu reports\n", button->reports);
 }
 
@@ -544,6 +656,10 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	button->dev = dev;
 	button->service = service;
+	INIT_WORK(&button->resample, apple_aop_button_resample);
+	ret = devm_mutex_init(dev, &button->interval_lock);
+	if (ret)
+		return ret;
 	platform_set_drvdata(pdev, button);
 	mutex_init(&button->haptics_lock);
 	button->haptics = true;
@@ -582,6 +698,11 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = input_register_device(button->force);
+	if (ret)
+		return ret;
+
+	/* Home wakes the phone; power/wakeup in sysfs turns that off */
+	ret = devm_device_init_wakeup(dev);
 	if (ret)
 		return ret;
 
@@ -1054,6 +1175,7 @@ static struct platform_driver apple_aop_button_driver = {
 		.name = "apple-aop-button",
 		.of_match_table = apple_aop_button_of_match,
 		.dev_groups = apple_aop_button_groups,
+		.pm = pm_sleep_ptr(&apple_aop_button_pm),
 	},
 	.probe = apple_aop_button_probe,
 };
