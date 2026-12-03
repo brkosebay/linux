@@ -36,15 +36,23 @@ config SND_SOC_APPLE_T8010_PDM
 	  microphones of the iPad 6 and iPad 7.
 
 config SND_SOC_APPLE_MAGGIE
-	tristate "Apple Maggie FPGA (iPhone 7 loudspeakers)"
+	tristate "Apple Maggie FPGA (iPhone 7 loudspeakers and Taptic Engine)"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on SPI && GPIOLIB && COMMON_CLK
 	depends on APPLE_AOP_SPUAPP
+	depends on ARCH_HAS_KERNEL_FPU_SUPPORT
+	depends on APPLE_HOMER || !APPLE_HOMER
+	select CRC32
+	select MFD_SYSCON
 	help
 	  The FPGA behind the iPhone 7's loudspeakers, which clocks their
 	  frame on MCA1. The driver loads its bitstream, provides the
 	  frame while the loudspeakers play, and drives the bottom
 	  speaker's amplifier through the Always-On Processor.
+
+	  It also runs the Taptic Engine for the Home button's click: the
+	  driver calibrates its control loop and loads the click's
+	  waveforms.
 
 config SND_SOC_APPLE_T8020_SPEAKERS
 	tristate "Apple A12 speaker card"

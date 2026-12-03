@@ -2,7 +2,9 @@
 snd-soc-apple-mca-y	:= mca.o
 snd-soc-apple-s8000-mca-y	:= s8000-mca.o
 snd-soc-apple-t8010-pdm-y	:= t8010-pdm.o
-snd-soc-apple-maggie-y	:= maggie.o
+snd-soc-apple-maggie-y	:= maggie.o maggie-cal.o
+CFLAGS_maggie-cal.o	+= $(CC_FLAGS_FPU)
+CFLAGS_REMOVE_maggie-cal.o	+= $(CC_FLAGS_NO_FPU)
 
 obj-$(CONFIG_SND_SOC_APPLE_MCA)	+= snd-soc-apple-mca.o
 obj-$(CONFIG_SND_SOC_APPLE_S8000_MCA)	+= snd-soc-apple-s8000-mca.o
