@@ -83,7 +83,7 @@
  * poll; the charge current is rewritten when it flips.
  *
  * Common rules:
- *  - Nothing is written until armed (module parameter, default off); until
+ *  - Nothing is written until armed (module parameter, default on); until
  *    then the driver logs what it would set.  Disarming puts back what it
  *    found at probe.
  *  - pmu_chg_write() refuses every register outside the chip's list (D1946:
@@ -220,9 +220,9 @@ static const struct pmu_chg_chip pmu_chg_d1972 = {
 	.ios_policy = true,
 };
 
-static bool d1972_armed;
+static bool d1972_armed = true;
 module_param(d1972_armed, bool, 0644);
-MODULE_PARM_DESC(d1972_armed, "enable D1972 charger writes (default off)");
+MODULE_PARM_DESC(d1972_armed, "enable D1972 charger writes (default on)");
 
 static bool armed = true;
 module_param(armed, bool, 0644);
@@ -824,7 +824,7 @@ static unsigned int d1972_work(struct pmu_chg *c, bool *changed)
 	}
 	if (time_before(jiffies, c->step_at + msecs_to_jiffies(D1972_SAG_WINDOW_MS)))
 		return D1972_SAG_POLL_MS;
-	return POLL_MS;
+	return online ? POLL_MS : 30000;
 }
 
 static void pmu_chg_work(struct work_struct *w)
