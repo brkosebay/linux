@@ -62,6 +62,19 @@ config APPLE_AOP_SPUAPP
 
 	  Say 'y' or 'm' here if you have an iPhone 7.
 
+config APPLE_HOMER
+	tristate "Apple iPhone 7 Taptic Engine position sensor controller"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on OF && SERIAL_DEV_BUS && GPIOLIB && HWMON
+	help
+	  The iPhone 7's and 7 Plus's Taptic Engine is regulated on a
+	  position sensor that a small controller ("Homer") samples
+	  behind a UART. This driver starts the controller's firmware and
+	  its sampling, which the Home button's click needs, and reports
+	  the sensor's temperature through hwmon.
+
+	  Say 'y' or 'm' here if you have an iPhone 7 or 7 Plus.
+
 config APPLE_AOP_SMC
 	tristate "Apple AOP-SMC link"
 	depends on APPLE_AOP_T8010 && MFD_MACSMC
