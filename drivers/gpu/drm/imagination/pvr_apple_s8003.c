@@ -3056,6 +3056,7 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	struct s8003_vm *vm;
 	unsigned long index, flags;
 	unsigned int i;
+	const u8 *pol;
 
 	if (!s)
 		return;
@@ -3110,6 +3111,10 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   s->ch_root ? "uncached" : "cached",
 		   s8003_meta_addr(s->pm_sets_va) < 0xc0000000 ? "uncached" : "cached",
 		   s->pm_sets_va, READ_ONCE(s8003_touch_on), READ_ONCE(s->fw_trace_written));
+	pol = s8003_object(s, S8003_POLICY);
+	seq_printf(m, "a9 governor p4 %u p8 %u p34 %u deadline %#llx last %#llx\n", get32(pol + 4),
+		   get32(pol + 8), get32(pol + 0x34), get_unaligned_le64(pol + 0x900),
+		   get_unaligned_le64(pol + 0x8f8));
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld shared %d (pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s8003_pm_shared_param),
