@@ -16,6 +16,7 @@ if INPUT_MISC
 config INPUT_APPLE_AOP_BUTTON
 	tristate "Apple iPhone 7 Home button (AOP)"
 	depends on APPLE_AOP_T8010
+	depends on SND_SOC_APPLE_MAGGIE || !SND_SOC_APPLE_MAGGIE
 	help
 	  Report the solid-state Home button of the iPhone 7 and 7 Plus,
 	  whose press the Always-On Processor's firmware decides and sends,

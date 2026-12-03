@@ -26,7 +26,12 @@
  * click-state table (property 0xd8, one entry per state and speed) is
  * enabled, and the table starts out empty; on iOS user space fills it, and
  * this driver sends the table iOS uses. The slot of an entry is the haptic
- * asset the AOP plays for that state; this driver leaves it at -1, no click.
+ * asset the AOP plays for that state: one of the four waveforms the haptics
+ * FPGA ("Maggie") holds. This driver writes it with -1, no click, until
+ * Maggie's driver reports the waveforms loaded (<linux/soc/apple/maggie.h>),
+ * and then with iOS's slots; before that it tells the AOP that Maggie is
+ * ready (command 0x26), as iOS's button driver does. The "haptics" attribute
+ * turns the click off (0) and on again (1).
  * The button's touch path and its sensor setup only run once the service is
  * enabled (command 0x24), the sensor is only sampled periodically with a
  * report interval (property 0) set, and not at all before the AOP has seen
@@ -48,6 +53,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
@@ -55,7 +61,9 @@
 #include <linux/regulator/consumer.h>
 #include <linux/printk.h>
 #include <linux/seq_file.h>
+#include <linux/sprintf.h>
 #include <linux/soc/apple/aop.h>
+#include <linux/soc/apple/maggie.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
@@ -63,6 +71,7 @@
 /* EPIC commands of the service (the subtype; data follows a le32 0) */
 #define AOP_BUTTON_CMD_ENABLE		0x24	/* u8: button sensor on or off */
 #define AOP_BUTTON_CMD_INJECT		0x25	/* one click-algorithm result */
+#define AOP_BUTTON_CMD_MAGGIE_READY	0x26	/* u8 1: the haptics FPGA is configured */
 #define AOP_BUTTON_INJECT_LEN		0x78
 
 /* Offsets in a click-algorithm result (the firmware's copy at Button+0x528) */
@@ -119,25 +128,28 @@ struct aop_button_click_state {
  * microseconds, gains 16.16. Every entry holds at all three speeds. The
  * firmware takes the double-click window from state 2, the long-press time
  * from state 14's maximum and the maximum click count (2) from states 2 and
- * 4 (disabled). iOS gives the press states haptic assets 0 to 3 (the click);
- * they stay at -1 until the haptics driver has loaded the waveforms.
+ * 4 (disabled). iOS gives the press states haptic assets 0 to 3 (the click),
+ * per speed: 0 and 1 the first click (slow press, faster press), 2 and 3 the
+ * second click of a double click. They stay at -1 until the haptics driver
+ * has loaded the waveforms and the "haptics" attribute asks for them.
  */
 static const struct {
 	u8 state;
 	u32 gain;
 	u32 min_time;
 	u32 max_time;
+	s8 slot[AOP_BUTTON_SPEEDS];
 } apple_aop_button_click_table[] = {
-	{  0, 0x10000,      0,      0 },
-	{  1, 0x08000,      0,      0 },
-	{  2, 0x10000, 250000, 349999 },
-	{  3, 0x08000,      0,      0 },
-	{  6,       0,      0,      0 },
-	{  7,       0,      0,      0 },
-	{  8,       0, 250000, 349999 },
-	{  9,       0,      0,      0 },
-	{ 14,       0, 200000, 400000 },
-	{ 15, 0x08000,      0,      0 },
+	{  0, 0x10000,      0,      0, {  0,  1,  1 } },
+	{  1, 0x08000,      0,      0, {  0,  1,  1 } },
+	{  2, 0x10000, 250000, 349999, {  2,  3,  3 } },
+	{  3, 0x08000,      0,      0, {  2,  3,  3 } },
+	{  6,       0,      0,      0, { -1, -1, -1 } },
+	{  7,       0,      0,      0, { -1, -1, -1 } },
+	{  8,       0, 250000, 349999, { -1, -1, -1 } },
+	{  9,       0,      0,      0, { -1, -1, -1 } },
+	{ 14,       0, 200000, 400000, { -1, -1, -1 } },
+	{ 15, 0x08000,      0,      0, {  0,  1,  1 } },
 };
 
 static bool activate = true;
@@ -164,6 +176,14 @@ struct apple_aop_button {
 	struct input_dev *force;
 	unsigned long reports;
 	bool dumped;
+
+	/* The click, from Maggie's notifier */
+	struct device_node *maggie;
+	struct notifier_block maggie_nb;
+	struct mutex haptics_lock;	/* the click table and the flags below */
+	bool maggie_ready;
+	bool waveforms;
+	bool haptics;
 	bool warned_id;
 };
 
@@ -225,7 +245,8 @@ static int apple_aop_button_command(struct apple_aop_button *button, u16 command
 	return apple_aop_call(button->service, command, buf, sizeof(buf), NULL, 0);
 }
 
-static int apple_aop_button_configure(struct apple_aop_button *button)
+/* Write the click table; with @slots, iOS's haptic slots, else -1 (no click) */
+static int apple_aop_button_configure(struct apple_aop_button *button, bool slots)
 {
 	struct aop_button_click_state entry = {
 		.enable = 1,
@@ -242,6 +263,9 @@ static int apple_aop_button_configure(struct apple_aop_button *button)
 
 		for (speed = 0; speed < AOP_BUTTON_SPEEDS; speed++) {
 			entry.speed = cpu_to_le32(speed);
+			entry.slot = cpu_to_le32((u32)(slots ?
+					apple_aop_button_click_table[i].slot[speed] :
+					AOP_BUTTON_NO_HAPTIC));
 			ret = apple_aop_set_property(button->service, AOP_BUTTON_PROP_CLICK_STATE,
 						     &entry, sizeof(entry));
 			if (ret)
@@ -252,6 +276,83 @@ static int apple_aop_button_configure(struct apple_aop_button *button)
 
 	return 0;
 }
+
+/*
+ * Maggie's steps: once it is calibrated, tell the AOP that it is ready, as
+ * iOS's button driver does; once its slots hold the waveforms, write the
+ * click table with iOS's slots, unless the click was turned off.
+ */
+static int apple_aop_button_maggie_event(struct notifier_block *nb, unsigned long event,
+					 void *data)
+{
+	struct apple_aop_button *button = container_of(nb, struct apple_aop_button, maggie_nb);
+	int ret = 0;
+
+	mutex_lock(&button->haptics_lock);
+	switch (event) {
+	case APPLE_MAGGIE_CALIBRATED:
+		ret = apple_aop_button_command(button, AOP_BUTTON_CMD_MAGGIE_READY, 1);
+		if (ret) {
+			dev_err(button->dev, "Maggie ready returned %#x\n", ret);
+			ret = ret < 0 ? ret : -EIO;
+			break;
+		}
+		button->maggie_ready = true;
+		dev_info(button->dev, "told the AOP that Maggie is ready\n");
+		break;
+	case APPLE_MAGGIE_WAVEFORMS:
+		button->waveforms = true;
+		if (!button->haptics)
+			break;
+		ret = apple_aop_button_configure(button, true);
+		if (ret)
+			ret = ret < 0 ? ret : -EIO;
+		else
+			dev_info(button->dev, "click table written with iOS's slots\n");
+		break;
+	case APPLE_MAGGIE_STOPPED:
+		button->waveforms = false;
+		button->maggie_ready = false;
+		apple_aop_button_configure(button, false);
+		break;
+	}
+	mutex_unlock(&button->haptics_lock);
+	return notifier_from_errno(ret);
+}
+
+/*
+ * 1: the click (iOS's slots, once Maggie holds the waveforms), the default;
+ * 0: no click, every slot -1.
+ */
+static ssize_t haptics_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct apple_aop_button *button = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(button->haptics));
+}
+
+static ssize_t haptics_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct apple_aop_button *button = dev_get_drvdata(dev);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+	mutex_lock(&button->haptics_lock);
+	ret = 0;
+	if (button->waveforms || !on)
+		ret = apple_aop_button_configure(button, on && button->waveforms);
+	if (!ret)
+		WRITE_ONCE(button->haptics, on);
+	mutex_unlock(&button->haptics_lock);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	return count;
+}
+static DEVICE_ATTR_RW(haptics);
 
 static int apple_aop_button_set_u32(struct apple_aop_button *button, u32 key, u32 value)
 {
@@ -296,6 +397,7 @@ static DEVICE_ATTR_WO(simulate);
 
 static struct attribute *apple_aop_button_attrs[] = {
 	&dev_attr_simulate.attr,
+	&dev_attr_haptics.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(apple_aop_button);
@@ -355,6 +457,18 @@ static int apple_aop_button_props_show(struct seq_file *s, void *unused)
 	return 0;
 }
 
+static void apple_aop_button_unfollow(void *data)
+{
+	struct apple_aop_button *button = data;
+
+	apple_maggie_unregister_notifier(button->maggie, &button->maggie_nb);
+}
+
+static void apple_aop_button_put_maggie(void *data)
+{
+	of_node_put(data);
+}
+
 static void apple_aop_button_stop(void *data)
 {
 	struct apple_aop_button *button = data;
@@ -388,6 +502,16 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 	button->dev = dev;
 	button->service = service;
 	platform_set_drvdata(pdev, button);
+	mutex_init(&button->haptics_lock);
+	button->haptics = true;
+
+	/* The haptics FPGA whose waveforms the AOP plays for the click */
+	button->maggie = of_parse_phandle(dev->of_node, "apple,haptics", 0);
+	if (button->maggie) {
+		ret = devm_add_action_or_reset(dev, apple_aop_button_put_maggie, button->maggie);
+		if (ret)
+			return ret;
+	}
 
 	button->keys = devm_input_allocate_device(dev);
 	if (!button->keys)
@@ -431,7 +555,7 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 			dev_warn(dev, "verbose logging not enabled: %d\n", ret);
 	}
 
-	ret = apple_aop_button_configure(button);
+	ret = apple_aop_button_configure(button, false);
 	if (ret)
 		return ret;
 
@@ -449,6 +573,19 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 	dir = apple_aop_debugfs_dir(dev);
 	if (dir)
 		debugfs_create_devm_seqfile(dev, "properties", dir, apple_aop_button_props_show);
+
+	if (button->maggie) {
+		button->maggie_nb.notifier_call = apple_aop_button_maggie_event;
+		ret = apple_maggie_register_notifier(button->maggie, &button->maggie_nb);
+		if (ret) {
+			/* The button works without its click */
+			dev_warn(dev, "no click: cannot follow Maggie: %d\n", ret);
+		} else {
+			ret = devm_add_action_or_reset(dev, apple_aop_button_unfollow, button);
+			if (ret)
+				return ret;
+		}
+	}
 
 	dev_info(dev, "Home button ready on endpoint %#x channel %u%s\n",
 		 service->endpoint, service->channel, activate ? ", enabled" : "");
