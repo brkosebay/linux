@@ -47,6 +47,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/thermal.h>
+#include <linux/soc/apple/n42-boost.h>
 
 #define ULCON		0x00
 #define UCON		0x04
@@ -343,6 +344,7 @@ static int hdq_apple_refresh(struct hdq_battery *b)
 		{ BQ_FLAGS, &r.flags }, { BQ_CYCT, &r.cyct }, { BQ_DCAP, &r.dcap },
 	};
 	const struct hdq_trace *t = &b->trace;
+	ktime_t sampled;
 	const char *bad;
 	int i, v;
 
@@ -351,6 +353,7 @@ static int hdq_apple_refresh(struct hdq_battery *b)
 	if (b->fail_ret && time_before(jiffies, b->fail_stamp + 5 * HZ))
 		goto stale;
 
+	sampled = ktime_get_boottime();
 	for (i = 0; i < ARRAY_SIZE(m); i++) {
 		v = hdq_apple_read16(b, m[i].reg);
 		if (v < 0) {
@@ -388,10 +391,13 @@ static int hdq_apple_refresh(struct hdq_battery *b)
 	b->stamp = jiffies;
 	b->valid = true;
 	b->fail_ret = 0;
-	b->sampled = ktime_get_boottime();
+	b->sampled = sampled;
+	n42_boost_sample(N42_BATTERY, (b->temp - 2731) * 100,
+			 ktime_add_ms(b->sampled, 5000));
 	return 0;
 
 failed:
+	n42_boost_sample(N42_BATTERY, 0, 0);
 	b->fail_stamp = jiffies;
 stale:
 	if (b->valid && time_before(jiffies, b->stamp + HDQ_STALE_OK))
@@ -538,6 +544,11 @@ static const struct power_supply_desc hdq_desc = {
 	.get_property = hdq_get_property,
 };
 
+static void hdq_invalidate(void *unused)
+{
+	n42_boost_sample(N42_BATTERY, 0, 0);
+}
+
 static int hdq_probe(struct platform_device *pdev)
 {
 	struct power_supply_config cfg = {};
@@ -562,8 +573,13 @@ static int hdq_probe(struct platform_device *pdev)
 	if (IS_ERR(clk))
 		return dev_err_probe(&pdev->dev, PTR_ERR(clk), "UART5 power\n");
 
-	if (b->var->apple_txn)
+	if (b->var->apple_txn) {
+		int ret = devm_add_action_or_reset(&pdev->dev, hdq_invalidate, NULL);
+
+		if (ret)
+			return ret;
 		hdq_apple_probe_log(b);
+	}
 
 	writel(HDQ_ULCON, b->base + ULCON);
 	writel(HDQ_UFCON, b->base + UFCON);
