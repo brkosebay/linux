@@ -21,6 +21,7 @@
 #include <linux/of_address.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/a9-undervolt.h>
 
 #define APPLE_DVFS_CMD				0x20
 #define APPLE_DVFS_CMD_BUSY			BIT(31)
@@ -73,6 +74,19 @@
 #define APPLE_RAIL_BUSY			BIT(31)
 #define APPLE_RAIL_TIMEOUT_US		2000
 
+/* j71t PSINFO1 has separate banks for slots 0..7 and 8..15. */
+#define A9_PSINFO1(n)		(0x68 + 8 * (n))
+#define A9_PSINFO1_EXT(n)	(0x368 + 8 * ((n) - 8))
+#define A9_PSINFO2(n)		(0x868 + 8 * (n))
+#define A9_CORE_BASE_UV		450000
+#define A9_UV_FIRST		3
+#define A9_UV_LAST		7
+#define A9_UV_SLOT_DELTA	6	/* states 3..7 use dormant slots 9..13 */
+
+static int cpu_uv_offset_uv;
+module_param_cb(cpu_uv_offset_uv, &a9_uv_offset_ops, &cpu_uv_offset_uv, 0600);
+MODULE_PARM_DESC(cpu_uv_offset_uv, "j71t CPU core offset in uV (-100000..0), on next target");
+
 struct apple_soc_cpufreq_info {
 	bool has_ps2;
 	bool no_fast_switch;
@@ -88,6 +102,8 @@ struct apple_cpu_priv {
 	struct device *cpu_dev;
 	void __iomem *reg_base;
 	void __iomem *rail;
+	bool j71t;
+	u8 uv_steps[A9_UV_LAST + 1];
 	const struct apple_soc_cpufreq_info *info;
 };
 
@@ -203,6 +219,11 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 		pstate = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
 	}
 
+	if (priv->j71t && pstate >= A9_UV_FIRST + A9_UV_SLOT_DELTA &&
+	    pstate <= A9_UV_LAST + A9_UV_SLOT_DELTA &&
+	    READ_ONCE(priv->uv_steps[pstate - A9_UV_SLOT_DELTA]))
+		pstate -= A9_UV_SLOT_DELTA;
+
 	cpufreq_for_each_valid_entry(p, policy->freq_table)
 		if (p->driver_data == pstate)
 			return p->frequency;
@@ -266,6 +287,60 @@ static int apple_soc_cpufreq_set_target_rail(struct apple_cpu_priv *priv,
 	return 0;
 }
 
+/* Called on the policy's serialized target path, after CMD is idle. Leave
+ * native slots intact so disabling the offset selects the original row.
+ */
+static int a9_uv_target(struct apple_cpu_priv *priv, unsigned int *target, u64 cmd,
+			int offset)
+{
+	unsigned int state = *target, slot = state + A9_UV_SLOT_DELTA;
+	void __iomem *base = priv->reg_base;
+	u64 stock = readq(base + A9_PSINFO1(state));
+	u64 floor = readq(base + A9_PSINFO1(2));
+	int code = FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, stock);
+	int floor_code = FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, floor);
+	int steps = min(-offset / A9_DAC_STEP_UV, max(code - floor_code, 0));
+	int old = priv->uv_steps[state];
+	u64 stock2, word, prev, prev2;
+	u32 status;
+
+	if (steps) {
+		stock2 = readq(base + A9_PSINFO2(state));
+		word = stock;
+		FIELD_MODIFY(APPLE_DVFS_ROW_VOLTAGE, &word, code - steps);
+		prev = readq(base + A9_PSINFO1_EXT(slot));
+		prev2 = readq(base + A9_PSINFO2(slot));
+		if (prev != word || prev2 != stock2) {
+			int prev_code = FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, prev);
+
+			/* Accept the boot placeholder or a previous undervolt clone. */
+			if (!(prev == floor && prev2 == readq(base + A9_PSINFO2(2))) &&
+			    ((prev ^ stock) & ~APPLE_DVFS_ROW_VOLTAGE || prev2 != stock2 ||
+			     prev_code < floor_code || prev_code > code ||
+			     code - prev_code > A9_UV_LIMIT / A9_DAC_STEP_UV))
+				return -EBUSY;
+			status = readl(base + APPLE_DVFS_STATUS);
+			if (FIELD_GET(APPLE_DVFS_STATUS_CUR_PS_T8103, status) == slot ||
+			    FIELD_GET(APPLE_DVFS_STATUS_TGT_PS_T8103, status) == slot ||
+			    FIELD_GET(APPLE_DVFS_CMD_PS1, cmd) == slot)
+				return -EBUSY;
+			writeq(stock2, base + A9_PSINFO2(slot));
+			writeq(word, base + A9_PSINFO1_EXT(slot));
+			if (readq(base + A9_PSINFO1_EXT(slot)) != word ||
+			    readq(base + A9_PSINFO2(slot)) != stock2)
+				return -EIO;
+		}
+		*target = slot;
+	}
+	if (old != steps) {
+		WRITE_ONCE(priv->uv_steps[state], steps);
+		dev_info(priv->cpu_dev, "CPU core state %u: %d -> %d uV\n", state,
+			 A9_CORE_BASE_UV + (code - old) * A9_DAC_STEP_UV,
+			 A9_CORE_BASE_UV + (code - steps) * A9_DAC_STEP_UV);
+	}
+	return 0;
+}
+
 static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 					unsigned int index)
 {
@@ -281,6 +356,17 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 				      !(reg & APPLE_DVFS_CMD_BUSY), 2,
 				      APPLE_DVFS_TRANSITION_TIMEOUT)) {
 		return -EIO;
+	}
+
+	if (priv->j71t && pstate >= A9_UV_FIRST && pstate <= A9_UV_LAST) {
+		int offset = READ_ONCE(cpu_uv_offset_uv);
+
+		if (offset || priv->uv_steps[pstate]) {
+			int ret = a9_uv_target(priv, &pstate, reg, offset);
+
+			if (ret)
+				return ret;
+		}
 	}
 
 	reg &= ~priv->info->ps1_mask;
@@ -398,6 +484,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		dev_pm_opp_put(opp);
 	}
 
+	priv->j71t = of_machine_is_compatible("apple,j71t");
 	priv->cpu_dev = cpu_dev;
 	priv->reg_base = reg_base;
 	priv->rail = rail;
