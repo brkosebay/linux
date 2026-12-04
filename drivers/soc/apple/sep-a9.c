@@ -6865,6 +6865,58 @@ static void sep_boot_log_bpr(struct sep_a9 *sep, const char *when)
 	sep_boot_read_bpr(sep, when, &val);
 }
 
+/*
+ * cat bpr: the Boot Progress Register as it reads now, for a check after a
+ * step that has no transcript line of its own.  One read of the register
+ * and nothing else: no power state is switched for it, and the register is
+ * not touched unless the PMGR word says that the SEP's domain is on and out
+ * of reset, which is the condition of every other access here.
+ */
+static ssize_t sep_dbg_bpr_read(struct file *file, char __user *ubuf,
+				size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	struct platform_device *pdev = to_platform_device(sep->dev);
+	struct resource *res;
+	void __iomem *bpr;
+	char buf[32];
+	u32 ps = 0, val = 0;
+	int ret, len;
+
+	if (*ppos)
+		return 0;
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "boot-progress");
+	if (!res)
+		return -ENXIO;
+
+	mutex_lock(&sep->cfg_lock);
+	ret = sep_pwrstate_read(&ps);
+	if (!ret && (FIELD_GET(SEP_PS_ACTUAL, ps) != SEP_PS_ACTIVE ||
+		     (ps & SEP_PS_RESET)))
+		ret = -EIO;
+	if (!ret) {
+		bpr = ioremap(res->start, resource_size(res));
+		if (bpr) {
+			val = readl(bpr);
+			iounmap(bpr);
+		} else {
+			ret = -ENOMEM;
+		}
+	}
+	mutex_unlock(&sep->cfg_lock);
+	if (ret)
+		return ret;
+
+	len = scnprintf(buf, sizeof(buf), "bpr=%08x bit0=%u\n", val, val & 1);
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations sep_dbg_bpr_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sep_dbg_bpr_read,
+};
+
 static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 {
 	struct platform_device *pdev = to_platform_device(sep->dev);
@@ -7825,6 +7877,7 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 	debugfs_create_file("boot-firmware", 0200, sep->dbg, sep, &sep_upload_fops);
 	debugfs_create_file("boot", 0600, sep->dbg, sep, &sep_boot_fops);
 	debugfs_create_file("boot-wake", 0200, sep->dbg, sep, &sep_boot_wake_fops);
+	debugfs_create_file("bpr", 0400, sep->dbg, sep, &sep_dbg_bpr_fops);
 	debugfs_create_file("status", 0444, sep->dbg, sep, &sep_dbg_status_fops);
 	debugfs_create_file("log", 0444, sep->dbg, sep, &sep_dbg_log_fops);
 	debugfs_create_file("endpoints", 0444, sep->dbg, sep,
