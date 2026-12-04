@@ -5940,6 +5940,20 @@ static int sep_arm(struct sep_a9 *sep)
 	return 0;
 }
 
+/* Activate the wrapper and start draining the mailbox; sends nothing. */
+static int sep_start(struct sep_a9 *sep)
+{
+	int ret;
+
+	lockdep_assert_held(&sep->cfg_lock);
+	ret = sep_arm(sep);
+	if (ret)
+		return ret;
+	sep->running = true;
+	schedule_delayed_work(&sep->poll, 0);
+	return 0;
+}
+
 /*
  * Arming control. Nothing writes the SEP registers until the user writes 1
  * here, and before that they are only read once at probe, and only while the
@@ -5973,11 +5987,7 @@ static ssize_t sep_dbg_start_write(struct file *file, const char __user *ubuf,
 		goto out;
 	}
 	if (on && !sep->running) {
-		ret = sep_arm(sep);
-		if (!ret) {
-			sep->running = true;
-			schedule_delayed_work(&sep->poll, 0);
-		}
+		ret = sep_start(sep);
 	} else if (!on && sep->running) {
 		mutex_lock(&sep->lock);
 		if (sep->xart_enabled)
@@ -6446,6 +6456,23 @@ static const struct file_operations sep_dbg_xfer_fops = {
 };
 
 
+/* Select the sbio endpoint, if its complete advertisement names it so. */
+static bool sep_sbio_select(struct sep_a9 *sep, u8 ep)
+{
+	bool ok;
+
+	lockdep_assert_held(&sep->cfg_lock);
+	mutex_lock(&sep->lock);
+	ok = sep_ep_complete(&sep->eps[ep]) &&
+	     sep->eps[ep].name == SEP_NAME_SBIO;
+	if (ok) {
+		sep->sbio_ep = ep;
+		sep->sbio_ready = false;
+	}
+	mutex_unlock(&sep->lock);
+	return ok;
+}
+
 /*
  * echo EP > sbio : select the sbio endpoint (hex). Accepted only for an
  * endpoint whose complete advertisement names it 'sbio'.
@@ -6474,14 +6501,7 @@ static ssize_t sep_dbg_sbio_write(struct file *file, const char __user *ubuf,
 		mutex_unlock(&sep->cfg_lock);
 		return -EBUSY;
 	}
-	mutex_lock(&sep->lock);
-	ok = sep_ep_complete(&sep->eps[ep]) &&
-	     sep->eps[ep].name == 0x7362696f;	/* 'sbio' */
-	if (ok) {
-		sep->sbio_ep = ep;
-		sep->sbio_ready = false;
-	}
-	mutex_unlock(&sep->lock);
+	ok = sep_sbio_select(sep, ep);
 	mutex_unlock(&sep->cfg_lock);
 	if (!ok)
 		return -ENOENT;
@@ -7108,35 +7128,25 @@ static bool sep_boot_go(const char __user *buf, size_t count)
 	       !memcmp(cmd, "go", 2) && (count == 2 || cmd[2] == '\n');
 }
 
-static ssize_t sep_boot_write(struct file *file, const char __user *buf,
-			      size_t count, loff_t *pos)
+/* The one cold boot of this Linux boot, with the image in sep->upload. */
+static int sep_boot_run(struct sep_a9 *sep)
 {
-	struct sep_a9 *sep = file->private_data;
 	char *log;
 	int ret;
 
-	if (!sep_boot_go(buf, count))
-		return -EINVAL;
-	mutex_lock(&sep->cfg_lock);
-	if (sep_boot_attempted) {
-		ret = -EALREADY;
-		goto out;
-	}
-	if (sep->uploading) {
-		ret = -EBUSY;
-		goto out;
-	}
+	lockdep_assert_held(&sep->cfg_lock);
+	if (sep_boot_attempted)
+		return -EALREADY;
+	if (sep->uploading)
+		return -EBUSY;
 	/* 4096 raw rows, 256 decoded rows and 256 endpoint rows fit. */
 	log = vzalloc(SZ_256K);
-	if (!log) {
-		ret = -ENOMEM;
-		goto out;
-	}
+	if (!log)
+		return -ENOMEM;
 	sep->boot = devm_kzalloc(sep->dev, sizeof(*sep->boot), GFP_KERNEL);
 	if (!sep->boot) {
 		vfree(log);
-		ret = -ENOMEM;
-		goto out;
+		return -ENOMEM;
 	}
 	seq_buf_init(&sep->boot->log, log, SZ_256K);
 	sep_boot_attempted = true;
@@ -7145,7 +7155,19 @@ static ssize_t sep_boot_write(struct file *file, const char __user *buf,
 	seq_buf_printf(&sep->boot->log, "boot result=%d\n", ret);
 	vfree(sep->upload);
 	sep->upload = NULL;
-out:
+	return ret;
+}
+
+static ssize_t sep_boot_write(struct file *file, const char __user *buf,
+			      size_t count, loff_t *pos)
+{
+	struct sep_a9 *sep = file->private_data;
+	int ret;
+
+	if (!sep_boot_go(buf, count))
+		return -EINVAL;
+	mutex_lock(&sep->cfg_lock);
+	ret = sep_boot_run(sep);
 	mutex_unlock(&sep->cfg_lock);
 	return ret ?: count;
 }
