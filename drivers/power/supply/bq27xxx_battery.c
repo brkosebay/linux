@@ -1981,7 +1981,7 @@ static int bq27xxx_battery_current_and_status(
 {
 	bool single_flags = (di->opts & BQ27XXX_O_ZERO);
 	int curr;
-	int flags;
+	int flags = 0;
 
 	curr = bq27xxx_read(di, BQ27XXX_REG_AI, false);
 	if (curr < 0) {
@@ -1991,7 +1991,8 @@ static int bq27xxx_battery_current_and_status(
 
 	if (cache) {
 		flags = cache->flags;
-	} else {
+	} else if (single_flags || val_status) {
+		/* Signed-current gauges need flags only to determine status. */
 		flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, single_flags);
 		if (flags < 0) {
 			dev_err(di->dev, "error reading flags\n");
