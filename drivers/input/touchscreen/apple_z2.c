@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hrtimer.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
@@ -26,6 +27,8 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/apple/display-sync.h>
+#include <linux/spinlock.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -381,7 +384,234 @@ struct apple_z2 {
 	size_t rx_buf_size;
 	u16 max_packet_size;	/* DeviceInfo's runtime window, J171a */
 	bool runtime_resync;	/* J171a: query the result length twice */
+#if IS_ENABLED(CONFIG_DRM_APPLE_ADBE_REFRESH_TUNING)
+	/* Own display sync while the panel runs above its stock rate. */
+	struct apple_display_sync_client sync_client;
+	struct mutex soft_lock;		/* the pin's route and the rate */
+	raw_spinlock_t soft_spin;	/* the line, against the frame boundaries */
+	struct hrtimer soft_timer;
+	struct gpio_desc *soft_gpio;
+	bool soft_registered;
+	bool sync_selected;	/* the driver has chosen a route at least once */
+	bool sync_wanted;	/* and wants the display sync on */
+	u32 soft_num, soft_den, soft_frame_ns;
+	bool soft_run;		/* under soft_spin, with the two below */
+	u32 soft_acc;
+	int soft_level;
+#endif
 };
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_ADBE_REFRESH_TUNING)
+/*
+ * The display sync of the J71/J72 panels is the timing generator's frame
+ * toggle: one edge per frame, 16.667 ms apart at the panel's 60 Hz. The
+ * controller's firmware stops reporting when the edges come faster, and
+ * accepts a 60 Hz toggle that is not the display's. So while the display
+ * driver runs the panel above its stock rate, the pin leaves the display's
+ * route for its GPIO function and this driver toggles it, still 16.667 ms
+ * apart, from the display's frame boundaries: with the panel num/den times
+ * faster, one edge every num/den frames. An edge that falls between two
+ * boundaries comes from a timer started at the boundary before it, so the
+ * edges keep their phase to the panel's blanking. soft_sync_snap moves every
+ * edge to the boundary before it instead (at 1.5 times: one and two frames
+ * alternating); soft_sync_phase_us delays all edges after the boundary.
+ */
+static bool soft_sync_snap;
+module_param(soft_sync_snap, bool, 0644);
+MODULE_PARM_DESC(soft_sync_snap,
+		 "Own display sync: edges only at frame boundaries (default: exact 60 Hz spacing)");
+
+static unsigned int soft_sync_phase_us;
+module_param(soft_sync_phase_us, uint, 0644);
+MODULE_PARM_DESC(soft_sync_phase_us,
+		 "Own display sync: delay of every edge after the frame boundary, in microseconds");
+
+/* Caller holds soft_spin. */
+static void apple_z2_soft_toggle(struct apple_z2 *z2)
+{
+	z2->soft_level = !z2->soft_level;
+	gpiod_set_raw_value(z2->soft_gpio, z2->soft_level);
+}
+
+static enum hrtimer_restart apple_z2_soft_timer(struct hrtimer *timer)
+{
+	struct apple_z2 *z2 = container_of(timer, struct apple_z2, soft_timer);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&z2->soft_spin, flags);
+	if (z2->soft_run)
+		apple_z2_soft_toggle(z2);
+	raw_spin_unlock_irqrestore(&z2->soft_spin, flags);
+
+	return HRTIMER_NORESTART;
+}
+
+/*
+ * A frame boundary, in the display's interrupt. soft_acc is the time from
+ * this boundary to the next edge in units of frame / soft_den; an edge is
+ * due in this frame when it is below soft_den, and the next one follows
+ * soft_num units later.
+ */
+static void apple_z2_soft_vblank(struct apple_display_sync_client *client,
+				 ktime_t now)
+{
+	struct apple_z2 *z2 = container_of(client, struct apple_z2, sync_client);
+	u64 delay = 0;
+	bool edge = false;
+
+	raw_spin_lock(&z2->soft_spin);
+	if (z2->soft_run) {
+		if (z2->soft_acc < z2->soft_den) {
+			edge = true;
+			if (!READ_ONCE(soft_sync_snap))
+				delay = mul_u64_u32_div(z2->soft_frame_ns,
+							z2->soft_acc, z2->soft_den);
+			delay += (u64)min(READ_ONCE(soft_sync_phase_us),
+					  z2->soft_frame_ns / 1000) * 1000;
+			z2->soft_acc += z2->soft_num;
+		}
+		z2->soft_acc -= z2->soft_den;
+		if (edge && !delay)
+			apple_z2_soft_toggle(z2);
+	}
+	raw_spin_unlock(&z2->soft_spin);
+	if (edge && delay)
+		hrtimer_start(&z2->soft_timer, ktime_add_ns(now, delay),
+			      HRTIMER_MODE_ABS_HARD);
+}
+
+/*
+ * Caller holds soft_lock. Put the pin where the driver's wish and the
+ * display's rate say: off, on the display's route, or under our own toggle
+ * (held still while the display changes its clock, soft_num 0).
+ */
+static int apple_z2_sync_apply(struct apple_z2 *z2)
+{
+	struct device *dev = &z2->spidev->dev;
+	struct gpio_desc *gpio;
+	unsigned long flags;
+	int error;
+
+	raw_spin_lock_irqsave(&z2->soft_spin, flags);
+	z2->soft_run = false;
+	raw_spin_unlock_irqrestore(&z2->soft_spin, flags);
+	hrtimer_cancel(&z2->soft_timer);
+
+	if (!z2->sync_wanted || z2->soft_num == z2->soft_den) {
+		/* The pin cannot take the display's route while it is a GPIO. */
+		if (z2->soft_gpio) {
+			devm_gpiod_put(dev, z2->soft_gpio);
+			z2->soft_gpio = NULL;
+		}
+		return pinctrl_select_state(z2->sync_pinctrl,
+					    z2->sync_wanted ? z2->sync_active :
+					    z2->sync_inactive);
+	}
+
+	error = pinctrl_select_state(z2->sync_pinctrl, z2->sync_inactive);
+	if (error)
+		return error;
+	if (!z2->soft_gpio) {
+		gpio = devm_gpiod_get(dev, "sync", GPIOD_ASIS);
+		if (IS_ERR(gpio)) {
+			dev_warn(dev, "no display sync above the stock refresh rate: %pe\n",
+				 gpio);
+			return 0;
+		}
+		z2->soft_level = gpiod_get_raw_value(gpio) > 0;
+		gpiod_direction_output_raw(gpio, z2->soft_level);
+		z2->soft_gpio = gpio;
+	}
+	if (z2->soft_num > z2->soft_den) {
+		raw_spin_lock_irqsave(&z2->soft_spin, flags);
+		z2->soft_acc = 0;
+		z2->soft_run = true;
+		raw_spin_unlock_irqrestore(&z2->soft_spin, flags);
+	}
+	return 0;
+}
+
+static void apple_z2_soft_rate(struct apple_display_sync_client *client,
+			       u32 num, u32 den, u32 frame_ns)
+{
+	struct apple_z2 *z2 = container_of(client, struct apple_z2, sync_client);
+	int error;
+
+	guard(mutex)(&z2->soft_lock);
+	z2->soft_num = num;
+	z2->soft_den = den;
+	z2->soft_frame_ns = frame_ns;
+	if (!z2->sync_selected)
+		return;
+	error = apple_z2_sync_apply(z2);
+	if (error)
+		dev_warn(&z2->spidev->dev, "display sync route: %d\n", error);
+	else if (num > den)
+		dev_info(&z2->spidev->dev,
+			 "own display sync, panel at %u/%u of its rate\n", num, den);
+	else if (num == den)
+		dev_info(&z2->spidev->dev, "display sync from the display\n");
+}
+
+static void apple_z2_soft_sync_exit(void *data)
+{
+	struct apple_z2 *z2 = data;
+	unsigned long flags;
+
+	apple_display_sync_unregister(&z2->sync_client);
+	raw_spin_lock_irqsave(&z2->soft_spin, flags);
+	z2->soft_run = false;
+	raw_spin_unlock_irqrestore(&z2->soft_spin, flags);
+	hrtimer_cancel(&z2->soft_timer);
+}
+
+/* Only where the device tree names the sync pin as a GPIO as well. */
+static int apple_z2_soft_sync_init(struct apple_z2 *z2)
+{
+	struct device *dev = &z2->spidev->dev;
+	int error;
+
+	if (!z2->sync_active || !z2->sync_inactive ||
+	    !device_property_present(dev, "sync-gpios"))
+		return 0;
+	mutex_init(&z2->soft_lock);
+	raw_spin_lock_init(&z2->soft_spin);
+	hrtimer_setup(&z2->soft_timer, apple_z2_soft_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS_HARD);
+	z2->soft_num = 1;
+	z2->soft_den = 1;
+	z2->sync_client.vblank = apple_z2_soft_vblank;
+	z2->sync_client.rate = apple_z2_soft_rate;
+	error = apple_display_sync_register(&z2->sync_client);
+	if (error) {
+		dev_warn(dev, "display sync client not registered: %d\n", error);
+		return 0;
+	}
+	z2->soft_registered = true;
+	return devm_add_action_or_reset(dev, apple_z2_soft_sync_exit, z2);
+}
+
+static int apple_z2_sync_select(struct apple_z2 *z2, struct pinctrl_state *state)
+{
+	if (!z2->soft_registered)
+		return pinctrl_select_state(z2->sync_pinctrl, state);
+
+	guard(mutex)(&z2->soft_lock);
+	z2->sync_selected = true;
+	z2->sync_wanted = state == z2->sync_active;
+	return apple_z2_sync_apply(z2);
+}
+#else
+static int apple_z2_soft_sync_init(struct apple_z2 *z2)
+{
+	return 0;
+}
+
+static int apple_z2_sync_select(struct apple_z2 *z2, struct pinctrl_state *state)
+{
+	return pinctrl_select_state(z2->sync_pinctrl, state);
+}
+#endif
 
 static bool apple_z2_uses_ipad_protocol(const struct apple_z2 *z2)
 {
@@ -3112,8 +3342,7 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 			clk_disable_unprepare(z2->clk);
 			z2->clk_enabled = false;
 		}
-		error = pinctrl_select_state(z2->sync_pinctrl,
-					     z2->sync_inactive);
+		error = apple_z2_sync_select(z2, z2->sync_inactive);
 		if (error)
 			dev_warn(&z2->spidev->dev,
 				 "failed to stop display sync: %d\n", error);
@@ -3136,8 +3365,7 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 	if (apple_z2_uses_n1(z2)) {
 		gpiod_set_value_cansleep(z2->reset_gpio, 1);
 		error = z2->sync_active ?
-			pinctrl_select_state(z2->sync_pinctrl,
-					     z2->sync_inactive) : 0;
+			apple_z2_sync_select(z2, z2->sync_inactive) : 0;
 		if (error)
 			dev_warn(&z2->spidev->dev,
 				 "failed to stop display sync: %d\n", error);
@@ -3258,7 +3486,7 @@ static int apple_z2_k1_power_on(struct apple_z2 *z2)
 				     "analog supply enable failed\n");
 	z2->ana_enabled = true;
 	apple_z2_set_gpio(z2->power_ldo_gpio, 1);
-	error = pinctrl_select_state(z2->sync_pinctrl, z2->sync_active);
+	error = apple_z2_sync_select(z2, z2->sync_active);
 	if (error)
 		goto err_power_off;
 	error = apple_z2_enable_clock(z2);
@@ -3413,8 +3641,7 @@ static int apple_z2_j71t_power_on(struct apple_z2 *z2)
 	usleep_range(10000, 11000);
 
 	if (z2->sync_active) {
-		error = pinctrl_select_state(z2->sync_pinctrl,
-					     z2->sync_active);
+		error = apple_z2_sync_select(z2, z2->sync_active);
 		if (error)
 			goto err_power_off;
 	}
@@ -5201,7 +5428,7 @@ static void apple_z2_j72_power_off(struct apple_z2 *z2)
 	error = gpiod_set_value_cansleep(z2->reset_gpio, 1);
 	if (error)
 		goto failed;
-	error = pinctrl_select_state(z2->sync_pinctrl, z2->sync_inactive);
+	error = apple_z2_sync_select(z2, z2->sync_inactive);
 	if (error)
 		goto failed;
 	if (z2->core_enabled) {
@@ -5253,7 +5480,7 @@ static int apple_z2_j72_power_on(struct apple_z2 *z2)
 	error = apple_z2_hbpp_xfer(z2, 2);
 	if (error)
 		goto stop;
-	error = pinctrl_select_state(z2->sync_pinctrl, z2->sync_active);
+	error = apple_z2_sync_select(z2, z2->sync_active);
 	if (error)
 		goto stop;
 	usleep_range(10000, 11000);
@@ -6286,6 +6513,9 @@ static int apple_z2_probe(struct spi_device *spi)
 
 	if (apple_z2_is_j72(z2) && (!z2->sync_active || !z2->sync_inactive))
 		return dev_err_probe(dev, -EINVAL, "missing J72 display-sync states\n");
+	error = apple_z2_soft_sync_init(z2);
+	if (error)
+		return error;
 	if (apple_z2_is_j171a(z2)) {
 		z2->ana_supply = devm_regulator_get(dev, "ana");
 		if (IS_ERR(z2->ana_supply))
