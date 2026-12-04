@@ -31,6 +31,7 @@
 #include <linux/xarray.h>
 
 struct devfreq;
+struct dev_pm_opp;
 struct drm_gpu_scheduler;
 struct pvr_gem_object;
 struct pvr_stream_cmd_defs;
@@ -212,6 +213,7 @@ struct pvr_apple {
 	u32 perf_state_min;
 	u32 perf_state_max;
 	bool devfreq_failed;
+	u32 gpu_oc_mhz;
 	int gpu_uv_offset;		/* j71t: 723 MHz uses PSINFO slot 5 when nonzero */
 	struct devfreq *devfreq;
 	struct devfreq_simple_ondemand_data ondemand_data;
@@ -520,6 +522,8 @@ static inline struct device *apple_dev(struct pvr_apple *apple)
 	return from_pvr_device(apple->pvr_dev)->dev;
 }
 
+void pvr_apple_s8003_oc_init(struct pvr_apple *apple, struct dev_pm_opp *stock);
+void pvr_apple_s8003_oc_monitor(struct pvr_apple *apple);
 void pvr_apple_report_mmu_fault(struct pvr_apple *apple);
 void pvr_apple_firmware_fault(struct pvr_apple *apple);
 bool pvr_apple_fence_faulted(struct dma_fence *fence);

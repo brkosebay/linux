@@ -69,14 +69,17 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/soc/apple/a9-undervolt.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/thermal.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
 #include <linux/workqueue.h>
@@ -603,7 +606,15 @@ struct t7000_phases {
 	u64 start_stamp_none, start_stamp_off;
 };
 
+struct s8003_oc {
+	struct platform_device *sensor;
+	struct dev_pm_qos_request cap;
+	struct delayed_work work;
+	bool allowed;
+};
+
 struct pvr_apple_s8003 {
+	struct s8003_oc oc;
 	struct pvr_apple *apple;
 	const struct s8003_variant *v;
 	bool ch_root;			/* the channels are in the root memory: META's uncached window */
@@ -1369,10 +1380,174 @@ static int gpu_uv_offset_uv;
 module_param_cb(gpu_uv_offset_uv, &a9_uv_offset_ops, &gpu_uv_offset_uv, 0600);
 MODULE_PARM_DESC(gpu_uv_offset_uv, "j71t 723 MHz core and buck8 offset in uV (-100000..0), latched at firmware start");
 
+static unsigned int gpu_oc_mhz;
+module_param(gpu_oc_mhz, uint, 0400);
+MODULE_PARM_DESC(gpu_oc_mhz, "j71t stock-voltage GPU boost MHz: 726..948 in steps of 3, or 850 (default off)");
+
+/* PSINFO record 4 uses a 24 MHz reference, predivider 4 and postdivider 2.
+ * Three clocks have their own Apple LLB descriptor instead.
+ */
+static u32 s8003_oc_pll(u32 mhz)
+{
+	u32 mult, prediv;
+
+	switch (mhz) {
+	case 804:
+		mult = 67;
+		prediv = 1;
+		break;
+	case 850:
+		mult = 425;
+		prediv = 6;
+		break;
+	case 900:
+		mult = 75;
+		prediv = 1;
+		break;
+	default:
+		if (mhz < 726 || mhz > 948 || mhz % 3)
+			return 0;
+		mult = mhz / 3;
+		prediv = 4;
+	}
+	return FIELD_PREP(GENMASK(20, 12), mult) | FIELD_PREP(GENMASK(8, 4), prediv) | 1;
+}
+
+#define S8003_GPU_PLL (GENMASK(20, 12) | GENMASK(8, 0))
+
+/* Recognize a stock-voltage OC left by an earlier boot, including its
+ * reserved bits and all three untouched words, before reusing the slot.
+ */
+static bool s8003_oc_record_owned(const u32 *stock, const u32 *prev)
+{
+	u32 prediv = FIELD_GET(GENMASK(8, 4), prev[0]);
+	u32 mhz, pll;
+
+	if (!prediv || memcmp(prev + 1, stock + 1, 3 * sizeof(*stock)))
+		return false;
+	mhz = 12 * FIELD_GET(GENMASK(20, 12), prev[0]) / prediv;
+	pll = s8003_oc_pll(mhz);
+	return pll && prev[0] == ((stock[0] & ~S8003_GPU_PLL) | pll);
+}
+
+static int s8003_oc_hottest(struct platform_device *sensor)
+{
+	static const char * const zones[] = { "soc0-thermal", "soc1-thermal", "tcc2-thermal" };
+	int i, temp, hottest = INT_MIN;
+
+	/* The sensor owns the zones. Keep it bound through the three reads. */
+	if (!device_trylock(&sensor->dev))
+		return INT_MIN;
+	if (sensor->dev.driver) {
+		for (i = 0; i < ARRAY_SIZE(zones); i++) {
+			struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(zones[i]);
+
+			if (IS_ERR(tz) || thermal_zone_get_temp(tz, &temp) ||
+			    temp < -40000 || temp > 150000) {
+				hottest = INT_MIN;
+				break;
+			}
+			hottest = max(hottest, temp);
+		}
+	}
+	device_unlock(&sensor->dev);
+	return hottest;
+}
+
+static void s8003_oc_work(struct work_struct *work)
+{
+	struct s8003_oc *oc = container_of(to_delayed_work(work), struct s8003_oc, work);
+	int hottest = s8003_oc_hottest(oc->sensor);
+	bool allowed = hottest != INT_MIN && hottest < (oc->allowed ? 90000 : 85000);
+
+	if (allowed != oc->allowed) {
+		dev_pm_qos_update_request(&oc->cap, allowed ?
+					  PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE : 723000);
+		oc->allowed = allowed;
+	}
+	if (hottest != INT_MIN && hottest < 105000)
+		queue_delayed_work(system_freezable_wq, &oc->work, msecs_to_jiffies(500));
+	else
+		dev_warn(oc->cap.dev, "GPU boost disabled after die temperature check (%d)\n",
+			 hottest);
+}
+
+static void s8003_oc_remove(void *data)
+{
+	struct pvr_apple *apple = data;
+	struct pvr_apple_s8003 *s = apple->chip_data;
+
+	dev_pm_opp_remove(apple_dev(apple), apple->gpu_oc_mhz * 1000000UL);
+	dev_pm_qos_remove_request(&s->oc.cap);
+	put_device(&s->oc.sensor->dev);
+	apple->gpu_oc_mhz = 0;
+}
+
+void pvr_apple_s8003_oc_init(struct pvr_apple *apple, struct dev_pm_opp *stock)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	struct device *dev = apple_dev(apple);
+	struct dev_pm_opp_data opp = {
+		.level = 5,
+		.freq = gpu_oc_mhz * 1000000UL,
+		.u_volt = 881250,
+	};
+	struct device_node *np;
+	int err;
+
+	if (!gpu_oc_mhz || !of_machine_is_compatible("apple,j71t"))
+		return;
+	if (!s8003_oc_pll(gpu_oc_mhz) || dev_pm_opp_get_freq(stock) != 723000000 ||
+	    dev_pm_opp_get_level(stock) != 4) {
+		dev_warn(dev, "GPU boost %u MHz unavailable for this OPP table\n", gpu_oc_mhz);
+		return;
+	}
+	np = of_find_compatible_node(NULL, NULL, "apple,s8003-thermal");
+	s->oc.sensor = np ? of_find_device_by_node(np) : NULL;
+	of_node_put(np);
+	if (!s->oc.sensor) {
+		dev_warn(dev, "GPU boost unavailable without die sensors\n");
+		return;
+	}
+	err = dev_pm_qos_add_request(dev, &s->oc.cap, DEV_PM_QOS_MAX_FREQUENCY, 723000);
+	if (err < 0)
+		goto put_sensor;
+	/* At stock voltage, the optional DT dynamic power estimate scales with f. */
+	opp.u_watt = mult_frac(dev_pm_opp_get_power(stock), gpu_oc_mhz, 723);
+	err = dev_pm_opp_add_dynamic(dev, &opp);
+	if (err) {
+		dev_pm_qos_remove_request(&s->oc.cap);
+		goto put_sensor;
+	}
+	apple->gpu_oc_mhz = gpu_oc_mhz;
+	if (!devm_add_action_or_reset(dev, s8003_oc_remove, apple))
+		dev_info(dev, "GPU boost OPP %u MHz at stock voltage\n", gpu_oc_mhz);
+	return;
+
+put_sensor:
+	dev_warn(dev, "GPU boost OPP unavailable: %d\n", err);
+	put_device(&s->oc.sensor->dev);
+}
+
+static void s8003_oc_cancel(void *data)
+{
+	cancel_delayed_work_sync(data);
+}
+
+void pvr_apple_s8003_oc_monitor(struct pvr_apple *apple)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+
+	/* Only release the stock cap once devfreq and its cooler are registered. */
+	INIT_DELAYED_WORK(&s->oc.work, s8003_oc_work);
+	if (!devm_add_action(apple_dev(apple), s8003_oc_cancel, &s->oc.work))
+		queue_delayed_work(system_freezable_wq, &s->oc.work, 0);
+}
+
 /* Slot 5 is dormant while the META is held. Copy the native 723 MHz row,
  * publishing word 0 last, and accept only an empty slot or our own encoding.
  */
-static int s8003_uv_record(struct pvr_apple *apple, int steps)
+static int s8003_slot5_record(struct pvr_apple *apple, int steps, u32 pll)
 {
 	struct device *dev = apple_dev(apple);
 	struct device_node *domain, *pmgr;
@@ -1400,7 +1575,7 @@ static int s8003_uv_record(struct pvr_apple *apple, int steps)
 	buck8 = FIELD_GET(S8003_GPU_BUCK8_CODE, stock[1]);
 	if (stock[0] != 0x8a2f1041 || buck8 != 124)
 		return -EINVAL;
-	if (memchr_inv(prev, 0, sizeof(prev))) {
+	if (memchr_inv(prev, 0, sizeof(prev)) && !s8003_oc_record_owned(stock, prev)) {
 		delta = core - (int)FIELD_GET(S8003_GPU_CORE_CODE, prev[0]);
 		if (delta <= 0 || delta > A9_UV_LIMIT / A9_DAC_STEP_UV ||
 		    buck8 - (int)FIELD_GET(S8003_GPU_BUCK8_CODE, prev[1]) != delta ||
@@ -1410,6 +1585,8 @@ static int s8003_uv_record(struct pvr_apple *apple, int steps)
 			return -EBUSY;
 	}
 	memcpy(want, stock, sizeof(want));
+	if (pll)
+		want[0] = (stock[0] & ~S8003_GPU_PLL) | pll;
 	FIELD_MODIFY(S8003_GPU_CORE_CODE, &want[0], core - steps);
 	FIELD_MODIFY(S8003_GPU_BUCK8_CODE, &want[1], buck8 - steps);
 	if (!memcmp(prev, want, sizeof(want)))
@@ -1428,7 +1605,7 @@ static int s8003_uv_record(struct pvr_apple *apple, int steps)
 	return err ?: -EIO;
 }
 
-static int s8003_latch_uv(struct pvr_apple *apple, u32 q, int offset)
+static int s8003_latch_slot5(struct pvr_apple *apple, u32 q, int offset)
 {
 	int old = apple->gpu_uv_offset;
 	int err;
@@ -1439,12 +1616,17 @@ static int s8003_latch_uv(struct pvr_apple *apple, u32 q, int offset)
 	if (readl(apple->fender + FENDER_POWER_STATE) &
 	    (FENDER_POWER_REQUEST | FENDER_POWER_STATE_MASK))
 		return -EBUSY;
-	if (offset) {
-		err = s8003_uv_record(apple, -offset / A9_DAC_STEP_UV);
+	if (apple->gpu_oc_mhz && offset) {
+		dev_warn_once(apple_dev(apple), "GPU boost owns slot 5, ignoring undervolt\n");
+		offset = 0;
+	}
+	if (offset || apple->gpu_oc_mhz) {
+		err = s8003_slot5_record(apple, -offset / A9_DAC_STEP_UV,
+					 s8003_oc_pll(apple->gpu_oc_mhz));
 		if (err)
 			return err;
-		s8003_init_clocks(apple->chip_data, 723);
-		s8003_init_pins(apple->chip_data, q == 4 ? 5 : q, ARRAY_SIZE(s8003_mhz));
+		s8003_init_clocks(apple->chip_data, apple->gpu_oc_mhz ?: 723);
+		s8003_init_pins(apple->chip_data, offset && q == 4 ? 5 : q, ARRAY_SIZE(s8003_mhz));
 	}
 	apple->gpu_uv_offset = offset;
 	if (old != offset) {
@@ -1484,10 +1666,15 @@ static int s8003_release(struct pvr_apple *apple, u32 q)
 	if (err)
 		return err;
 
-	if ((offset || apple->gpu_uv_offset) && of_machine_is_compatible("apple,j71t")) {
-		err = s8003_latch_uv(apple, q, offset);
+	if ((offset || apple->gpu_uv_offset || apple->gpu_oc_mhz) && of_machine_is_compatible("apple,j71t")) {
+		err = s8003_latch_slot5(apple, q, offset);
+		if (err && apple->gpu_oc_mhz && !apple->fw_ready) {
+			dev_warn(apple_dev(apple), "GPU boost record refused: %d\n", err);
+			devm_release_action(apple_dev(apple), s8003_oc_remove, apple);
+			err = offset ? s8003_latch_slot5(apple, q, offset) : 0;
+		}
 		if (err)
-			return dev_err_probe(apple_dev(apple), err, "GPU undervolt relatch failed\n");
+			return dev_err_probe(apple_dev(apple), err, "GPU slot 5 relatch failed\n");
 	}
 
 	fender_write(apple, FENDER_STREAM_STATE, 0);
