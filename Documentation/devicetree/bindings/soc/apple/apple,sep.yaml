@@ -15,6 +15,10 @@ description: |
   sepOS, the AP also reads the SoC's TZ0 range registers and sets the AP
   fuse lock, and hands sepOS a root shared-memory page.
 
+  A boot loader that starts sepOS itself, before the kernel runs, says so
+  with the apple,sepos-* properties. The kernel then takes the running
+  sepOS over and must not boot one.
+
 properties:
   compatible:
     oneOf:
@@ -72,6 +76,32 @@ properties:
       it, an IMG4 that holds the device's own ticket. The image is personal
       to one device and is installed from that device's own iOS.
 
+  apple,sepos-started:
+    type: boolean
+    description:
+      The boot loader has started sepOS and has handed it the root
+      shared-memory page. Nothing was sent to sepOS after that page, and
+      the mailbox holds no message. The SEP's boot ROM no longer answers,
+      so the AP must not boot the SEP again.
+
+  apple,sepos-boot-rx:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 1
+    maxItems: 256
+    description:
+      Every mailbox message sepOS sent between the root shared-memory page
+      and the start of the kernel, in the order received, one 64-bit word
+      per message. Replies of the SEP's boot ROM are not part of it. The
+      boot loader took these messages out of the mailbox, so this property
+      is the only place where the AP can still learn sepOS's endpoints.
+
+  apple,sepos-root-shmem:
+    $ref: /schemas/types.yaml#/definitions/uint64
+    description:
+      Physical address of the root shared-memory page the boot loader gave
+      sepOS. sepOS keeps using the page, so it lies outside the memory
+      handed to the kernel and outside the TZ0 window.
+
 required:
   - compatible
   - reg
@@ -80,6 +110,9 @@ required:
 
 dependencies:
   memory-region: [ memory-region-names ]
+  apple,sepos-started: [ "apple,sepos-boot-rx", "apple,sepos-root-shmem" ]
+  apple,sepos-boot-rx: [ "apple,sepos-started" ]
+  apple,sepos-root-shmem: [ "apple,sepos-started" ]
 
 additionalProperties: false
 
