@@ -451,6 +451,8 @@
 		pinctrl-names = "display-sync-active", "display-sync-inactive";
 		pinctrl-0 = <&touch_display_sync_active>;
 		pinctrl-1 = <&touch_display_sync_inactive>;
+		/* The same pin as a GPIO, only used in its inactive state */
+		sync-gpios = <&pinctrl_ap 74 GPIO_ACTIVE_HIGH>;
 		touchscreen-size-x = <1536>;
 		touchscreen-size-y = <2048>;
 		/* Raw Y grows upward (corner taps on J71t) */
