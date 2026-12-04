@@ -89,6 +89,12 @@ properties:
   display-sync-gpios:
     maxItems: 1
 
+  sync-gpios:
+    maxItems: 1
+    description:
+      The display-sync pin as a GPIO, where its pinctrl states route it. The
+      driver uses it only in the display-sync-inactive state.
+
   display-sync1-gpios:
     maxItems: 1
 
