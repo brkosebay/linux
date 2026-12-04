@@ -90,12 +90,14 @@ struct dev_pm_opp_config {
  * level field isn't used.
  * @freq: The clock rate in Hz for the OPP.
  * @u_volt: The voltage in uV for the OPP.
+ * @u_watt: Optional power in uW for the OPP.
  */
 struct dev_pm_opp_data {
 	bool turbo;
 	unsigned int level;
 	unsigned long freq;
 	unsigned long u_volt;
+	unsigned long u_watt;
 };
 
 /**
