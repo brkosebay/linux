@@ -419,7 +419,7 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	if (of_property_present(dev->of_node, "#cooling-cells")) {
 		struct thermal_cooling_device *cdev;
 
-		cdev = of_devfreq_cooling_register(dev->of_node, apple->devfreq);
+		cdev = devfreq_cooling_em_register(apple->devfreq, NULL);
 		if (IS_ERR(cdev))
 			dev_warn(dev, "GPU is not a cooling device: %pe\n", cdev);
 		else if (!devm_add_action_or_reset(dev, pvr_apple_cooling_unregister, cdev) &&
