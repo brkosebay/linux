@@ -148,12 +148,13 @@ static void pvr_apple_stat_show(struct seq_file *s, const char *name, const stru
 /* Ask Fender for power state @state and wait until it reports it */
 int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state)
 {
+	u32 slot = state == 4 && apple->gpu_uv_offset ? 5 : state;
 	u32 val;
 	int err;
 
-	writel(FENDER_POWER_REQUEST | state, apple->fender + FENDER_POWER_STATE);
+	writel(FENDER_POWER_REQUEST | slot, apple->fender + FENDER_POWER_STATE);
 	err = readl_poll_timeout(apple->fender + FENDER_POWER_STATE, val,
-				 (val & FENDER_POWER_STATE_MASK) == state, 100, 100000);
+				 (val & FENDER_POWER_STATE_MASK) == slot, 100, 100000);
 	if (err)
 		dev_err(apple_dev(apple), "Fender power state %u not reached (%#x)\n", state, val);
 	else
