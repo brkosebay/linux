@@ -76,13 +76,16 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
-#include <linux/soc/apple/a9-undervolt.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
 #include <linux/workqueue.h>
+
+#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
+#include <linux/soc/apple/a9-undervolt.h>
+#endif
 #include <linux/xarray.h>
 
 /*
@@ -606,15 +609,19 @@ struct t7000_phases {
 	u64 start_stamp_none, start_stamp_off;
 };
 
+#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
 struct s8003_oc {
 	struct platform_device *sensor;
 	struct dev_pm_qos_request cap;
 	struct delayed_work work;
 	bool allowed;
 };
+#endif
 
 struct pvr_apple_s8003 {
+#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
 	struct s8003_oc oc;
+#endif
 	struct pvr_apple *apple;
 	const struct s8003_variant *v;
 	bool ch_root;			/* the channels are in the root memory: META's uncached window */
@@ -1376,12 +1383,13 @@ static void stream_write64(struct s8003_stream *stream, u32 reg, u64 value)
 	stream_write32(stream, reg, lower_32_bits(value), true);
 }
 
+#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
 static int gpu_uv_offset_uv;
 module_param_cb(gpu_uv_offset_uv, &a9_uv_offset_ops, &gpu_uv_offset_uv, 0600);
-MODULE_PARM_DESC(gpu_uv_offset_uv, "j71t 723 MHz core and buck8 offset in uV (-100000..0), latched at firmware start");
+MODULE_PARM_DESC(gpu_uv_offset_uv, "j71t 723 MHz core and buck8 offset in uV (-250000..0), latched at firmware start");
 
 static unsigned int gpu_oc_mhz;
-module_param(gpu_oc_mhz, uint, 0400);
+module_param_cb(gpu_oc_mhz, &a9_oc_mhz_ops, &gpu_oc_mhz, 0400);
 MODULE_PARM_DESC(gpu_oc_mhz, "j71t stock-voltage GPU boost MHz: 726..948 in steps of 3, or 850 (default off)");
 
 /* PSINFO record 4 uses a 24 MHz reference, predivider 4 and postdivider 2.
@@ -1638,6 +1646,27 @@ static int s8003_latch_slot5(struct pvr_apple *apple, u32 q, int offset)
 	return 0;
 }
 
+static int s8003_prepare_slot5(struct pvr_apple *apple, u32 q)
+{
+	int offset = READ_ONCE(gpu_uv_offset_uv);
+	int err;
+
+	if ((offset || apple->gpu_uv_offset || apple->gpu_oc_mhz) && of_machine_is_compatible("apple,j71t")) {
+		err = s8003_latch_slot5(apple, q, offset);
+		if (err && apple->gpu_oc_mhz && !apple->fw_ready) {
+			dev_warn(apple_dev(apple), "GPU boost record refused: %d\n", err);
+			devm_release_action(apple_dev(apple), s8003_oc_remove, apple);
+			err = offset ? s8003_latch_slot5(apple, q, offset) : 0;
+		}
+		if (err)
+			return dev_err_probe(apple_dev(apple), err, "GPU slot 5 relatch failed\n");
+	}
+	return 0;
+}
+#else
+static inline int s8003_prepare_slot5(struct pvr_apple *apple, u32 q) { return 0; }
+#endif
+
 /*
  * Boot the META: with the core off and held in reset, store the boot stream,
  * then let go and power the core up in state @q. Fender replays the stream,
@@ -1649,7 +1678,6 @@ static int s8003_release(struct pvr_apple *apple, u32 q)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	struct s8003_stream stream = { .apple = apple };
 	dma_addr_t spare;
-	int offset = READ_ONCE(gpu_uv_offset_uv);
 	int err;
 
 	err = pvr_gem_get_dma_addr(s->spare, 0, &spare);
@@ -1666,16 +1694,9 @@ static int s8003_release(struct pvr_apple *apple, u32 q)
 	if (err)
 		return err;
 
-	if ((offset || apple->gpu_uv_offset || apple->gpu_oc_mhz) && of_machine_is_compatible("apple,j71t")) {
-		err = s8003_latch_slot5(apple, q, offset);
-		if (err && apple->gpu_oc_mhz && !apple->fw_ready) {
-			dev_warn(apple_dev(apple), "GPU boost record refused: %d\n", err);
-			devm_release_action(apple_dev(apple), s8003_oc_remove, apple);
-			err = offset ? s8003_latch_slot5(apple, q, offset) : 0;
-		}
-		if (err)
-			return dev_err_probe(apple_dev(apple), err, "GPU slot 5 relatch failed\n");
-	}
+	err = s8003_prepare_slot5(apple, q);
+	if (err)
+		return err;
 
 	fender_write(apple, FENDER_STREAM_STATE, 0);
 	fender_write(apple, FENDER_CTRL, FENDER_CTRL_BOOT);

@@ -23,9 +23,12 @@
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
-#include <linux/soc/apple/a9-undervolt.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
+
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
+#include <linux/soc/apple/a9-undervolt.h>
+#endif
 
 #define APPLE_DVFS_CMD				0x20
 #define APPLE_DVFS_CMD_BUSY			BIT(31)
@@ -78,6 +81,7 @@
 #define APPLE_RAIL_BUSY			BIT(31)
 #define APPLE_RAIL_TIMEOUT_US		2000
 
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
 /* j71t PSINFO1 has separate banks for slots 0..7 and 8..15. */
 #define A9_PSINFO1(n)		(0x68 + 8 * (n))
 #define A9_PSINFO1_EXT(n)	(0x368 + 8 * ((n) - 8))
@@ -89,14 +93,14 @@
 
 static int cpu_uv_offset_uv;
 module_param_cb(cpu_uv_offset_uv, &a9_uv_offset_ops, &cpu_uv_offset_uv, 0600);
-MODULE_PARM_DESC(cpu_uv_offset_uv, "j71t CPU core offset in uV (-100000..0), on next target");
+MODULE_PARM_DESC(cpu_uv_offset_uv, "j71t CPU core offset in uV (-250000..0), on next target");
 
 #define A9_OC_SLOT		15
 #define A9_OC_MULT		GENMASK_ULL(12, 4)
 #define A9_STOCK_KHZ		1800000
 
 static unsigned int cpu_oc_mhz;
-module_param(cpu_oc_mhz, uint, 0400);
+module_param_cb(cpu_oc_mhz, &a9_oc_mhz_ops, &cpu_oc_mhz, 0400);
 MODULE_PARM_DESC(cpu_oc_mhz, "j71t all-core boost MHz: 1848..2088 in 48 MHz steps (default off)");
 
 struct a9_cpu_oc {
@@ -106,6 +110,7 @@ struct a9_cpu_oc {
 	void __iomem *voltage;
 	bool allowed;
 };
+#endif
 
 struct apple_soc_cpufreq_info {
 	bool has_ps2;
@@ -122,9 +127,11 @@ struct apple_cpu_priv {
 	struct device *cpu_dev;
 	void __iomem *reg_base;
 	void __iomem *rail;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
 	bool j71t;
 	struct a9_cpu_oc *oc;
 	u8 uv_steps[A9_UV_LAST + 1];
+#endif
 	const struct apple_soc_cpufreq_info *info;
 };
 
@@ -240,10 +247,12 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 		pstate = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
 	}
 
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
 	if (priv->j71t && pstate >= A9_UV_FIRST + A9_UV_SLOT_DELTA &&
 	    pstate <= A9_UV_LAST + A9_UV_SLOT_DELTA &&
 	    READ_ONCE(priv->uv_steps[pstate - A9_UV_SLOT_DELTA]))
 		pstate -= A9_UV_SLOT_DELTA;
+#endif
 
 	cpufreq_for_each_valid_entry(p, policy->freq_table)
 		if (p->driver_data == pstate)
@@ -308,6 +317,7 @@ static int apple_soc_cpufreq_set_target_rail(struct apple_cpu_priv *priv,
 	return 0;
 }
 
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
 /* Called on the policy's serialized target path, after CMD is idle. Leave
  * native slots intact so disabling the offset selects the original row.
  */
@@ -410,6 +420,7 @@ static int a9_oc_target(struct apple_cpu_priv *priv, u64 cmd)
 
 	return 0;
 }
+#endif
 
 static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 					unsigned int index)
@@ -428,6 +439,7 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 		return -EIO;
 	}
 
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
 	if (priv->oc && pstate == A9_OC_SLOT) {
 		int ret = a9_oc_target(priv, reg);
 
@@ -445,6 +457,7 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 				return ret;
 		}
 	}
+#endif
 
 	reg &= ~priv->info->ps1_mask;
 	reg |= pstate << priv->info->ps1_shift;
@@ -503,6 +516,7 @@ static int apple_soc_cpufreq_find_cluster(struct cpufreq_policy *policy,
 	return 0;
 }
 
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
 /* Keep the sensor driver bound while using its device-managed zones. */
 static int a9_oc_hottest(struct platform_device *sensor)
 {
@@ -628,6 +642,10 @@ static void a9_oc_exit(struct apple_cpu_priv *priv)
 	kfree(oc);
 }
 
+#else
+static inline void a9_oc_exit(struct apple_cpu_priv *priv) {}
+#endif
+
 static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 {
 	int ret, i;
@@ -667,14 +685,16 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		goto out_free_table;
 	}
 
-	priv->j71t = of_machine_is_compatible("apple,j71t");
 	priv->cpu_dev = cpu_dev;
 	priv->reg_base = reg_base;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
+	priv->j71t = of_machine_is_compatible("apple,j71t");
 	if (priv->j71t && cpu_oc_mhz) {
 		ret = a9_oc_init(policy, priv);
 		if (ret)
 			dev_warn(cpu_dev, "CPU overclock %u MHz unavailable: %d\n", cpu_oc_mhz, ret);
 	}
+#endif
 
 	ret = dev_pm_opp_init_cpufreq_table(cpu_dev, &freq_table);
 	if (ret) {
