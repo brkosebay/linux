@@ -64,6 +64,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
@@ -613,6 +614,11 @@ struct pvr_apple_s8003 {
 	u64 ring_last_ns;		/* when the last render doorbell was rung */
 	bool ring_owed;			/* a geometry doorbell is held (apple_ring_pair) */
 	u64 ring_held, ring_fallback;	/* counters for apple_jobs */
+	struct hrtimer ring_defer_timer; /* wakes ring_defer_work after firmware kick service */
+	struct work_struct ring_defer_work; /* rings deferred doorbells under submit_lock */
+	u32 ring_defer_mask;		/* bit 0 = DM0 (GEOM/COMP), bit 1 = DM1 (FRAG) */
+	ktime_t ring_defer_since;	/* when the current deferred batch started */
+	u64 ring_defer_held, ring_defer_ring, ring_defer_cap;
 	struct mutex event_lock;	/* the rings the firmware posts to */
 	ktime_t touched;		/* s8003_touch() */
 	bool failed;			/* its rings' indices are not ours any more */
@@ -1806,7 +1812,15 @@ static unsigned int s8003_ring_pair;
 module_param_named(apple_ring_pair, s8003_ring_pair, uint, 0644);
 MODULE_PARM_DESC(apple_ring_pair, "A9: hold a geometry job's doorbell and ring it right after the next one, Apple's 3D-then-TA order (0 = off, 1 = jobs with a paired fragment job, 2 = every geometry job)");
 
+static unsigned int s8003_ring_defer_us;
+module_param_named(apple_ring_defer_us, s8003_ring_defer_us, uint, 0644);
+MODULE_PARM_DESC(apple_ring_defer_us, "A9: defer render doorbells until this many us after an in-flight job's start timestamp w0 (0 = off, at most 200)");
+
 static u32 pvr_apple_s8003_engine_done(struct pvr_apple *apple, enum pvr_apple_engine engine);
+static void s8003_ring_defer_flush(struct pvr_apple *apple);
+static int s8003_ring_defer_or_now(struct pvr_apple *apple, u32 dm_mask);
+static enum hrtimer_restart s8003_ring_defer_timer(struct hrtimer *timer);
+static void s8003_ring_defer_work(struct work_struct *work);
 
 /*
  * The PM sets the firmware may be writing: those with a geometry or fragment
@@ -1949,9 +1963,12 @@ static u32 s8003_done_poll(struct pvr_apple *apple, enum pvr_apple_engine engine
 
 static int s8003_wait_done(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq)
 {
+	struct pvr_apple_s8003 *s = apple->chip_data;
 	u32 done;
 	int err;
 
+	if (s->ring_defer_mask && (s32)(pvr_apple_s8003_engine_done(apple, engine) - seq) < 0)
+		s8003_ring_defer_flush(apple);
 	err = read_poll_timeout(s8003_done_poll, done,
 				(s32)(done - seq) >= 0 || READ_ONCE(apple->fault), 20,
 				S8003_JOB_TIMEOUT_US, false, apple, engine);
@@ -2025,7 +2042,7 @@ static void s8003_ring_work(struct work_struct *work)
 	    !pm_runtime_status_suspended(apple_dev(apple))) {
 		s->ring_owed = false;
 		s->ring_fallback++;
-		s8003_ring(apple, ROGUE_CR_MTS_SCHEDULE_DM_DM0);
+		s8003_ring_defer_or_now(apple, BIT(0));
 	}
 	mutex_unlock(&apple->submit_lock);
 }
@@ -3038,6 +3055,206 @@ static void s8003_job_write(struct pvr_apple_s8003 *s, u8 *p, u32 addr, u32 glob
 }
 
 /*
+ * Section 9.7 option b (apple_ring_defer_us): hold new host render doorbells
+ * while an in-flight TA or 3D job is in its firmware kick-service window
+ * [start - ~100, start + defer_us] us. The firmware microsequence writes the
+ * 64-bit 24 MHz start timestamp (at.times w0, in META's uncached window) right
+ * after start23/start25 and before the post-service TXSTAT = 0x20 ack at
+ * 0x8000a26c. Returns 0 when safe to ring now, else microseconds to defer.
+ * Called under submit_lock.
+ */
+static u32 s8003_ring_service_wait_us(struct pvr_apple *apple, u32 defer_us, u32 incoming_mask)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u32 freq = arch_timer_get_cntfrq() / 1000000;
+	u32 done_geom, done_frag, pending_mask, wait_us = 0;
+	u64 now_ticks, defer_ticks;
+	int frag;
+
+	if (!freq || !defer_us)
+		return 0;
+	now_ticks = arch_timer_read_counter();
+	defer_ticks = (u64)defer_us * freq;
+	done_geom = s8003_engine_done(apple, APPLE_ENGINE_GEOM);
+	done_frag = s8003_engine_done(apple, APPLE_ENGINE_FRAG);
+	pending_mask = s->ring_defer_mask | incoming_mask;
+	dma_rmb();
+
+	for (frag = 0; frag < 2; frag++) {
+		enum pvr_apple_engine eng = frag ? APPLE_ENGINE_FRAG : APPLE_ENGINE_GEOM;
+		u32 last = frag ? apple->frag_seq : apple->ta_seq;
+		u32 done = frag ? done_frag : done_geom;
+		const u8 *p = s8003_channel(s, eng);
+		u32 q;
+		int n;
+
+		for (n = 0, q = done + 1; n < s->records && (s32)(last - q) >= 0; n++, q++) {
+			struct s8003_job_slot at = s8003_slot_of(s, q, frag);
+			u64 w0, w1;
+
+			if (get32(p + at.w + (frag ? 0x890 : 0x534)) != q)
+				continue;
+			w0 = get_unaligned_le64(p + at.times);
+			w1 = get_unaligned_le64(p + at.times + 8);
+			if (w1 != 0)
+				continue;
+			if (w0 != 0) {
+				s64 elapsed = (s64)(now_ticks - w0);
+
+				if (elapsed >= 0 && (u64)elapsed < defer_ticks) {
+					u32 rem = max_t(u32, (defer_ticks - elapsed) / freq, 5u);
+
+					wait_us = max(wait_us, rem);
+				}
+				break;
+			}
+			/* Not started yet (w0 == 0): ignore a job whose own bell is still held. */
+			if (q == last && ((pending_mask & BIT(frag)) || (!frag && s->ring_owed)))
+				break;
+			if (!frag) {
+				u32 dep = READ_ONCE(s->a9_ta_dep[q % s->records]);
+				bool unblocked = !dep || (s32)(done_frag - dep) >= 0;
+
+				if (!unblocked) {
+					const u8 *fp = s8003_channel(s, APPLE_ENGINE_FRAG);
+					struct s8003_job_slot fat = s8003_slot_of(s, dep, true);
+
+					if (get32(fp + fat.w + 0x890) == dep &&
+					    get_unaligned_le64(fp + fat.times + 8) != 0)
+						unblocked = true;
+				}
+				if (unblocked)
+					wait_us = max(wait_us, 30u);
+			} else {
+				u32 ta = READ_ONCE(s->a9_frag_ta[q % s->records]);
+				bool unblocked = !ta || (s32)(done_geom - ta) >= 0;
+
+				if (!unblocked) {
+					const u8 *gp = s8003_channel(s, APPLE_ENGINE_GEOM);
+					struct s8003_job_slot gat = s8003_slot_of(s, ta, false);
+
+					if (get32(gp + gat.w + 0x534) == ta &&
+					    get_unaligned_le64(gp + gat.times + 8) != 0)
+						unblocked = true;
+				}
+				if (unblocked)
+					wait_us = max(wait_us, 30u);
+			}
+			break;
+		}
+	}
+	return wait_us;
+}
+
+/* Ring dm_mask (bit 1 = DM1/FRAG, bit 0 = DM0/GEOM) in Apple order; submit_lock held. */
+static int s8003_ring_mask(struct pvr_apple *apple, u32 dm_mask)
+{
+	int err = 0;
+
+	if (dm_mask & BIT(1)) {
+		err = s8003_ring(apple, ROGUE_CR_MTS_SCHEDULE_DM_DM1);
+		if (err)
+			return err;
+	}
+	if (dm_mask & BIT(0))
+		err = s8003_ring(apple, ROGUE_CR_MTS_SCHEDULE_DM_DM0);
+	return err;
+}
+
+/* Flush any deferred doorbells now (before blocking under submit_lock). */
+static void s8003_ring_defer_flush(struct pvr_apple *apple)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u32 mask = s->ring_defer_mask;
+
+	if (!mask)
+		return;
+	s->ring_defer_mask = 0;
+	s->ring_defer_since = 0;
+	hrtimer_try_to_cancel(&s->ring_defer_timer);
+	s->ring_defer_ring++;
+	s8003_ring_mask(apple, mask);
+}
+
+static int s8003_ring_defer_or_now(struct pvr_apple *apple, u32 dm_mask)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u32 defer_us = min(READ_ONCE(s8003_ring_defer_us), 200u);
+	u32 wait_us;
+
+	if (!dm_mask)
+		return 0;
+	if (!defer_us) {
+		dm_mask |= s->ring_defer_mask;
+		s->ring_defer_mask = 0;
+		s->ring_defer_since = 0;
+		return s8003_ring_mask(apple, dm_mask);
+	}
+	wait_us = s8003_ring_service_wait_us(apple, defer_us, dm_mask);
+	if (!wait_us) {
+		dm_mask |= s->ring_defer_mask;
+		s->ring_defer_mask = 0;
+		s->ring_defer_since = 0;
+		hrtimer_try_to_cancel(&s->ring_defer_timer);
+		return s8003_ring_mask(apple, dm_mask);
+	}
+	if (!s->ring_defer_mask)
+		s->ring_defer_since = ktime_get();
+	s->ring_defer_mask |= dm_mask;
+	s->ring_defer_held++;
+	hrtimer_start(&s->ring_defer_timer, us_to_ktime(wait_us), HRTIMER_MODE_REL);
+	return 0;
+}
+
+static enum hrtimer_restart s8003_ring_defer_timer(struct hrtimer *timer)
+{
+	struct pvr_apple_s8003 *s = container_of(timer, struct pvr_apple_s8003, ring_defer_timer);
+
+	if (!READ_ONCE(s->apple->stopping))
+		queue_work(system_highpri_wq, &s->ring_defer_work);
+	return HRTIMER_NORESTART;
+}
+
+static void s8003_ring_defer_work(struct work_struct *work)
+{
+	struct pvr_apple_s8003 *s = container_of(work, struct pvr_apple_s8003, ring_defer_work);
+	struct pvr_apple *apple = s->apple;
+	u32 defer_us, max_us, wait_us, mask;
+	s64 held_us;
+
+	/* trylock: pvr_apple_s8003_stop() may cancel this work synchronously under submit_lock */
+	if (!mutex_trylock(&apple->submit_lock)) {
+		if (!READ_ONCE(apple->stopping) && READ_ONCE(s->ring_defer_mask))
+			hrtimer_start(&s->ring_defer_timer, us_to_ktime(20), HRTIMER_MODE_REL);
+		return;
+	}
+	if (!s->ring_defer_mask || !READ_ONCE(apple->booted) || READ_ONCE(apple->stopping) ||
+	    pm_runtime_status_suspended(apple_dev(apple))) {
+		mutex_unlock(&apple->submit_lock);
+		return;
+	}
+	defer_us = min(READ_ONCE(s8003_ring_defer_us), 200u);
+	max_us = max(defer_us * 4u, 300u);
+	held_us = s->ring_defer_since ? ktime_us_delta(ktime_get(), s->ring_defer_since) : max_us;
+	wait_us = (defer_us && held_us < max_us) ? s8003_ring_service_wait_us(apple, defer_us, 0) : 0;
+	if (wait_us) {
+		u32 rem_cap = (u32)max_t(s64, max_us - held_us, 1);
+
+		hrtimer_start(&s->ring_defer_timer, us_to_ktime(min(wait_us, rem_cap)),
+			      HRTIMER_MODE_REL);
+	} else {
+		mask = s->ring_defer_mask;
+		s->ring_defer_mask = 0;
+		s->ring_defer_since = 0;
+		if (defer_us && held_us >= max_us)
+			s->ring_defer_cap++;
+		s->ring_defer_ring++;
+		s8003_ring_mask(apple, mask);
+	}
+	mutex_unlock(&apple->submit_lock);
+}
+
+/*
  * Tell the firmware that @engine's pointer ring is filled up to @end: an
  * entry of the engine's work ring, the host's watermark, the work ring's
  * producer index, the doorbell. The doorbell is rung unless the job's own
@@ -3055,12 +3272,15 @@ static int s8003_publish(struct pvr_apple *apple, enum pvr_apple_engine engine, 
 	u8 *ring = s8003_object(s, S8003_WORK_RING + 4 * fw_engine);
 	u32 stamp = engine == APPLE_ENGINE_COMPUTE ? S8003_CU_STAMP : S8003_CH_STAMP;
 	u8 *p = s8003_channel(s, engine), *entry;
-	u32 start = ring_read(ctl, S8003_RING_PRODUCER), consumer;
+	u32 start = ring_read(ctl, S8003_RING_PRODUCER), consumer, dm_mask = 0;
 	bool done;
 	int err;
 
 	if (start >= APPLE_RING_ENTRIES)
 		return -EPROTO;
+	/* Flush a held bell if the firmware still has not consumed the prior work-ring entry. */
+	if (s->ring_defer_mask && ring_read(ctl, S8003_RING_CONSUMER) != start)
+		s8003_ring_defer_flush(apple);
 	/* The firmware takes a work-ring entry at once; the ring never holds two */
 	err = read_poll_timeout(s8003_ring_consumer, consumer, consumer == start, 20,
 				S8003_RING_TIMEOUT_US, false, apple, ctl);
@@ -3087,22 +3307,15 @@ static int s8003_publish(struct pvr_apple *apple, enum pvr_apple_engine engine, 
 		mod_delayed_work(system_highpri_wq, &s->ring_work, 1);
 		return 0;
 	}
-	if (s->ring_owed && engine == APPLE_ENGINE_FRAG) {
+	if (s->ring_owed) {
 		/* Apple's order (the kext's enqueueTA3D): the fragment job's doorbell, then its geometry job's */
 		s->ring_owed = false;
-		if (!done) {
-			err = s8003_ring(apple, ROGUE_CR_MTS_SCHEDULE_DM_DM1);
-			if (err)
-				return err;
-		}
-		return s8003_ring(apple, ROGUE_CR_MTS_SCHEDULE_DM_DM0);
+		dm_mask |= BIT(0);
 	}
-	s8003_ring_owed(apple);
-	if (done)
-		return 0;
-	/* Compute has no doorbell of its own in Apple's kext: the geometry engine's wakes the scheduler */
-	return s8003_ring(apple, engine == APPLE_ENGINE_FRAG ? ROGUE_CR_MTS_SCHEDULE_DM_DM1 :
-							 ROGUE_CR_MTS_SCHEDULE_DM_DM0);
+	if (!done)
+		/* Compute has no doorbell of its own in Apple's kext: the geometry engine's wakes the scheduler */
+		dm_mask |= engine == APPLE_ENGINE_FRAG ? BIT(1) : BIT(0);
+	return s8003_ring_defer_or_now(apple, dm_mask);
 }
 
 /* Whether a PM set holds no scene the firmware still works on */
@@ -3484,9 +3697,10 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	seq_printf(m, "a9 governor p4 %u p8 %u p34 %u deadline %#llx last %#llx\n", get32(pol + 4),
 		   get32(pol + 8), get32(pol + 0x34), get_unaligned_le64(pol + 0x900),
 		   get_unaligned_le64(pol + 0x8f8));
-	seq_printf(m, "a9 ring gap_us %u pair %d held %llu fallback %llu\n",
-		   READ_ONCE(s8003_ring_gap_us), READ_ONCE(s8003_ring_pair), s->ring_held,
-		   s->ring_fallback);
+	seq_printf(m, "a9 ring gap_us %u pair %d defer_us %u held %llu fallback %llu defer_held %llu defer_ring %llu defer_cap %llu\n",
+		   READ_ONCE(s8003_ring_gap_us), READ_ONCE(s8003_ring_pair),
+		   READ_ONCE(s8003_ring_defer_us), s->ring_held, s->ring_fallback,
+		   s->ring_defer_held, s->ring_defer_ring, s->ring_defer_cap);
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
@@ -4166,6 +4380,9 @@ static void s8003_jobs_reset(struct pvr_apple_s8003 *s)
 	memset(s->a9_kick, 0, sizeof(s->a9_kick));
 	memset(s->a9_ta_dep, 0, sizeof(s->a9_ta_dep));
 	memset(s->a9_frag_ta, 0, sizeof(s->a9_frag_ta));
+	s->ring_owed = false;
+	s->ring_defer_mask = 0;
+	s->ring_defer_since = 0;
 	spin_lock_irqsave(&s->apple->fence_lock, flags);
 	memset(s->a9_ta_end_seq, 0, sizeof(s->a9_ta_end_seq));
 	memset(s->a9_frag_end_seq, 0, sizeof(s->a9_frag_end_seq));
@@ -4298,6 +4515,9 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	s->pm_sets_va = v->root_channel[0] ? S8003_PM_SETS_ROOT_VA : S8003_PM_SETS_VA;
 	INIT_DELAYED_WORK(&s->drain_work, s8003_drain_work);
 	INIT_DELAYED_WORK(&s->ring_work, s8003_ring_work);
+	INIT_WORK(&s->ring_defer_work, s8003_ring_defer_work);
+	hrtimer_setup(&s->ring_defer_timer, s8003_ring_defer_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 	spin_lock_init(&s->tag_lock);
 	spin_lock_init(&s->set_lock);
 	mutex_init(&s->pm_shared_lock);
@@ -4450,12 +4670,18 @@ static void pvr_apple_s8003_stop(struct pvr_apple *apple, bool recover)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 
 	WRITE_ONCE(s->ring_owed, false);
+	WRITE_ONCE(s->ring_defer_mask, 0);
 	if (READ_ONCE(apple->stopping)) {
 		cancel_delayed_work(&s->drain_work);
 		cancel_delayed_work(&s->ring_work);
+		hrtimer_try_to_cancel(&s->ring_defer_timer);
+		cancel_work(&s->ring_defer_work);
 	} else {
 		cancel_delayed_work_sync(&s->drain_work);
 		cancel_delayed_work_sync(&s->ring_work);
+		hrtimer_cancel(&s->ring_defer_timer);
+		cancel_work_sync(&s->ring_defer_work);
+		hrtimer_cancel(&s->ring_defer_timer);
 	}
 	if (pm_runtime_status_suspended(apple_dev(apple)))
 		return;
