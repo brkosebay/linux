@@ -2226,61 +2226,56 @@ static void sep_boot_rx(struct sep_boot *boot, u64 msg)
  * GenericTransfer only accepts 0xfc..0xff for the endpoint of the transaction in
  * flight; everything else on the selected async endpoint is captured read-only.
  */
+static void sep_rx_word(struct sep_a9 *sep, struct sep_boot *boot, u64 msg)
+{
+	enum sep_gt_rx_kind kind;
+
+	lockdep_assert_held(&sep->lock);
+	if (boot)
+		sep_boot_rx(boot, msg);
+	sep_wake_rx(sep, msg);
+	if (SEP_MSG_GET_EP(msg) == SEP_EP_DISCOVERY) {
+		sep_discovery_rx(sep, msg);
+		sep_log_push(sep, msg);
+		return;
+	}
+	if (sep_xart_capture_prearm_rx(sep, msg) || sep_xart_rx(sep, msg)) {
+		sep->rx_count++;
+		sep->last_rx = jiffies;
+		return;
+	}
+	sep_log_push(sep, msg);
+	sep_arts_rx(sep, msg);
+	sep_raw_rx(sep, msg);
+	kind = sep_gt_classify(msg, sep->gt_active, sep->gt_ep, sep->sbio_ep);
+	switch (kind) {
+	case SEP_GT_RX_CHUNK:
+	case SEP_GT_RX_CREDIT:
+	case SEP_GT_RX_ERROR:
+		sep_gt_rx(sep, kind, msg);
+		break;
+	case SEP_GT_RX_STALE:
+		sep_gt_stale(sep, msg);
+		break;
+	case SEP_GT_RX_NOTIFY:
+		sep_notify_push(sep, msg);
+		break;
+	default:
+		break;
+	}
+}
+
 static int sep_drain_capture(struct sep_a9 *sep, struct sep_boot *boot)
 {
 	unsigned int drained = 0;
 
 	mutex_lock(&sep->lock);
 	while (!(readl(sep->mbox + SEP_MBOX_RECV_STS) & SEP_MBOX_STS_EMPTY)) {
-		u64 msg;
-		enum sep_gt_rx_kind kind;
-
 		if (boot && boot->count >= SEP_BOOT_RX_LIMIT) {
 			mutex_unlock(&sep->lock);
 			return -EOVERFLOW;
 		}
-		msg = sep_read_msg(sep);
-		if (boot)
-			sep_boot_rx(boot, msg);
-		sep_wake_rx(sep, msg);
-		if (SEP_MSG_GET_EP(msg) == SEP_EP_DISCOVERY) {
-			sep_discovery_rx(sep, msg);
-		} else {
-			if (sep_xart_capture_prearm_rx(sep, msg)) {
-				sep->rx_count++;
-				sep->last_rx = jiffies;
-				goto next;
-			}
-			if (sep_xart_rx(sep, msg)) {
-				sep->rx_count++;
-				sep->last_rx = jiffies;
-				goto next;
-			}
-			sep_log_push(sep, msg);
-			sep_arts_rx(sep, msg);
-			sep_raw_rx(sep, msg);
-			kind = sep_gt_classify(msg, sep->gt_active, sep->gt_ep,
-					       sep->sbio_ep);
-			switch (kind) {
-			case SEP_GT_RX_CHUNK:
-			case SEP_GT_RX_CREDIT:
-			case SEP_GT_RX_ERROR:
-				sep_gt_rx(sep, kind, msg);
-				break;
-			case SEP_GT_RX_STALE:
-				sep_gt_stale(sep, msg);
-				break;
-			case SEP_GT_RX_NOTIFY:
-				sep_notify_push(sep, msg);
-				break;
-			default:
-				break;
-			}
-		}
-		if (SEP_MSG_GET_EP(msg) == SEP_EP_DISCOVERY)
-			sep_log_push(sep, msg);
-
-next:
+		sep_rx_word(sep, boot, sep_read_msg(sep));
 		if (++drained > SEP_LOG_ENTRIES) {
 			sep->dropped++;
 			break;
