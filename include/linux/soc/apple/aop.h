@@ -30,7 +30,7 @@ struct apple_aop_service {
 /*
  * Called from the AOP's message work, in process context, for each report of
  * the service; @subtype is its EPIC report subtype (e.g. 0xc2 for motion
- * samples, 0xc4 for fake-HID reports).
+ * samples, 0xc4 for fake-HID reports, 0xe1 for a service's error status).
  */
 typedef void (*apple_aop_report_fn)(void *cookie, u16 subtype, const void *data, size_t len);
 
