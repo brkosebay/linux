@@ -84,6 +84,7 @@
 };
 
 &sep {
+	firmware-name = "apple/sep-firmware-d101.img4";
 	status = "okay";
 };
 
