@@ -36,6 +36,7 @@
 #include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/completion.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
@@ -56,6 +57,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
@@ -81,7 +83,13 @@ struct tristar_charge_band {
 } __packed;
 
 struct tristar_charger;
-struct tristar_pack;
+struct tristar_pack {
+	int capacity;
+	int temp;
+	int voltage_uv;
+	int current_ua;
+	bool full;
+};
 
 /* How the source holds up under the present grant, as a chip can tell. */
 enum tristar_sag {
@@ -407,6 +415,9 @@ struct tristar_charger {
 	const struct tristar_charge_band *bands, *bands_end, *band;
 	unsigned int boot_charge_code, charge_cap;
 	bool charge_verified;
+	unsigned int charge_code;
+	struct tristar_pack last_pack;
+	int last_pack_error;
 	unsigned int epoch_seen;
 	/* Lightning accessory policy, on boards with a role switch */
 	struct tristar_accessory *acc;
@@ -544,14 +555,6 @@ static void tristar_withdraw(struct tristar_charger *chg, unsigned int code)
 
 /* ---- Battery ---- */
 
-struct tristar_pack {
-	int capacity;
-	int temp;
-	int voltage_uv;
-	int current_ua;
-	bool full;
-};
-
 static const struct tristar_charge_band *tristar_next_band(const struct tristar_charge_band *band)
 {
 	return (const void *)&band->tiers[le32_to_cpu(band->count)];
@@ -656,6 +659,8 @@ static int tristar_update_charge_current(struct tristar_charger *chg, const stru
 	int ret;
 
 	ret = tristar_set_charge_code(chg, code, &changed);
+	if (!ret)
+		chg->charge_code = code;
 	if (changed)
 		dev_info(chg->dev, "charge current %u mA (temp %d dC, vbat %d mV)\n",
 			 code * D2365_CHARGE_CURRENT_STEP_MA, pack->temp, mv);
@@ -668,8 +673,10 @@ static int tristar_read_pack(struct tristar_charger *chg, struct tristar_pack *p
 	union power_supply_propval val;
 	int ret;
 
-	if (!battery)
+	if (!battery) {
+		chg->last_pack_error = -ENODEV;
 		return -ENODEV;
+	}
 	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_PRESENT, &val);
 	if (!ret && val.intval != 1)
 		ret = -ENODEV;
@@ -698,6 +705,9 @@ static int tristar_read_pack(struct tristar_charger *chg, struct tristar_pack *p
 			pack->full = val.intval == POWER_SUPPLY_CAPACITY_LEVEL_FULL;
 	}
 	power_supply_put(battery);
+	chg->last_pack_error = ret;
+	if (!ret)
+		chg->last_pack = *pack;
 	return ret;
 }
 
@@ -2279,6 +2289,73 @@ static bool tristar_has_plug_irq(const struct tristar_charger *chg, int irq)
 	return false;
 }
 
+static void tristar_show_reg(struct seq_file *s, struct tristar_charger *chg, unsigned int reg)
+{
+	unsigned int value;
+	int ret;
+
+	ret = regmap_read_bypassed(chg->regmap, reg, &value);
+	if (ret)
+		seq_printf(s, "0x%x err %d\n", reg, ret);
+	else
+		seq_printf(s, "0x%x 0x%02x\n", reg, value);
+}
+
+static int tristar_charger_regs_show(struct seq_file *s, void *unused)
+{
+	struct tristar_charger *chg = s->private;
+	const unsigned int regs[] = {
+		chg->control_base, chg->control_base + chg->pmic->input_limit,
+		0xa04, D2365_CHARGE_CURRENT, 0xa0b, D2365_CHARGE_CURRENT_CAP,
+		0xa0d, 0xa10, 0xa14,
+	};
+	unsigned int i;
+
+	mutex_lock(&chg->lock);
+	/* The 30-byte D2365 live status bank is separate from pending events. */
+	for (i = 0; i < 30; i++)
+		tristar_show_reg(s, chg, chg->status_base + i);
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		tristar_show_reg(s, chg, regs[i]);
+	seq_printf(s, "code 0x%02x\ntarget_code 0x%02x\nusb_ma %u\nmax_ma %u\n",
+		   READ_ONCE(chg->code), chg->target_code, chg->usb_ma, chg->max_ma);
+	if (chg->band)
+		seq_printf(s, "charge_band_centi_c %d %d\n",
+			   (s16)le16_to_cpu(chg->band->lo), (s16)le16_to_cpu(chg->band->hi));
+	else
+		seq_printf(s, "charge_band %s\n", chg->bands ? "none" : "no table");
+	if (chg->charge_verified)
+		seq_printf(s, "charge_code 0x%02x\n", chg->charge_code);
+	else
+		seq_puts(s, "charge_code unverified\n");
+	if (chg->last_pack_error)
+		seq_printf(s, "pack err %d\n", chg->last_pack_error);
+	else
+		seq_printf(s, "pack_temp_deci_c %d\npack_voltage_uv %d\npack_current_ua %d\n",
+			   chg->last_pack.temp, chg->last_pack.voltage_uv,
+			   chg->last_pack.current_ua);
+	mutex_unlock(&chg->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tristar_charger_regs);
+
+static void tristar_remove_debugfs(void *dir)
+{
+	debugfs_remove(dir);
+}
+
+static void tristar_init_debugfs(struct tristar_charger *chg)
+{
+	struct dentry *dir;
+
+	if (chg->pmic != &tristar_d2365)
+		return;
+	dir = debugfs_create_dir("apple-tristar-charger", NULL);
+	if (IS_ERR(dir) || devm_add_action_or_reset(chg->dev, tristar_remove_debugfs, dir))
+		return;
+	debugfs_create_file("charger_regs", 0444, dir, chg, &tristar_charger_regs_fops);
+}
+
 static int tristar_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2293,6 +2370,7 @@ static int tristar_probe(struct platform_device *pdev)
 	if (!chg)
 		return -ENOMEM;
 	chg->dev = dev;
+	chg->last_pack_error = -ENODATA;
 	atomic_set(&chg->epoch, 0);
 	chg->pmic = device_get_match_data(dev);
 	if (!chg->pmic)
@@ -2467,6 +2545,7 @@ static int tristar_probe(struct platform_device *pdev)
 
 	mod_delayed_work(chg->wq, &chg->poll_work, 0);
 	tristar_accessory_start(chg->acc);
+	tristar_init_debugfs(chg);
 	return 0;
 }
 
