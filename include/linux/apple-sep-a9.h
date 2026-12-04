@@ -54,6 +54,13 @@ void apple_sep_a9_bio_dirty(void);
 void apple_sep_a9_bio_sensor_ready(void);
 
 /*
+ * Cold boot sepOS, decline the xART service (capability 0) and bring up the
+ * biometric endpoint, for a sensor session that needs no storage.  Once per
+ * boot; nothing is sent when the firmware is missing.
+ */
+int apple_sep_a9_cap0_start(void);
+
+/*
  * Shared mode: this boot serves the xART store of an installed iOS, so the
  * templates in the SEP are iOS's.  Enrolling, deleting or saving one would
  * seal them to keys iOS does not have.

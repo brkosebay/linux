@@ -56,6 +56,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pagemap.h>
 #include <linux/seq_buf.h>
@@ -73,6 +74,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -146,17 +148,43 @@
  * under pongoOS with the word at 0x4f0000ff. Arm and wake-test therefore only
  * warn about bit 28, and refuse any other difference from this value.
  */
+/* One endpoint a sepOS advertises before the AP has sent anything. */
+struct sep_boot_ep {
+	u8 id;
+	u32 name;	/* big-endian 4CC */
+	u32 ool;	/* in min, in max, out min, out max pages, low byte first */
+};
+
 struct sep_soc_data {
 	u32 handoff;
 	u64 dram_base;
 	bool alloc_root;
+	/*
+	 * The boot table of the sepOS the driver may start a capability-0
+	 * session on by itself (apple_sep_a9_cap0_start()); none: it may not.
+	 */
+	const struct sep_boot_ep *cap0_eps;
+	unsigned int cap0_n_eps;
 };
 
 static const struct sep_soc_data sep_s800x = {
 	.handoff = 0x4f0000ff, .dram_base = 0x800000000ULL,
 };
+
+/*
+ * iPhone 7, iOS 14.1: 'cntl', 'xars' and 'xarm'. The ticket endpoint 'arts'
+ * is not among them and does not come up later either.
+ */
+static const struct sep_boot_ep sep_t8010_cap0_eps[] = {
+	{ 0x00, 0x636e746c, 0x00000000 },
+	{ 0x10, 0x78617273, 0x08080808 },
+	{ 0x13, 0x7861726d, 0x08080808 },
+};
+
 static const struct sep_soc_data sep_t8010 = {
 	.handoff = 0x5f0000ff, .dram_base = 0x800000000ULL, .alloc_root = true,
+	.cap0_eps = sep_t8010_cap0_eps,
+	.cap0_n_eps = ARRAY_SIZE(sep_t8010_cap0_eps),
 };
 
 /*
@@ -1389,6 +1417,13 @@ struct sep_a9 {
 	bool xart_stopped;		/* terminal protocol fault, under lock */
 	bool xart_ran;			/* one-shot gate, writer holds cfg_lock + lock */
 	bool xart_no_ios;		/* xart-no-ios override, one-way per boot */
+	/*
+	 * This boot belongs to the capability-0 session the kernel starts by
+	 * itself: sepOS is told that there is no xART service, and no store
+	 * may be opened or served afterwards.  One-way per boot, set under
+	 * cfg_lock and lock before anything is sent.
+	 */
+	bool cap0;
 	/*
 	 * The iOS gigalocker.  The mode is set once by xart-gl under cfg_lock
 	 * and lock before the opt-in, and constant afterwards.
@@ -3766,7 +3801,8 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 	bool has_name;
 	u32 name;
 
-	if (READ_ONCE(sep->gl_mode) == SEP_GL_OFF || ep > SEP_EP_CLIENT_MAX)
+	if ((READ_ONCE(sep->gl_mode) == SEP_GL_OFF && !READ_ONCE(sep->cap0)) ||
+	    ep > SEP_EP_CLIENT_MAX)
 		return 0;
 	mutex_lock(&sep->lock);
 	has_name = sep->eps[ep].has_name;
@@ -3774,6 +3810,9 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 	mutex_unlock(&sep->lock);
 	if (!has_name)
 		return 0;
+	/* A capability-0 boot: the xART storage endpoint gets no word at all. */
+	if (READ_ONCE(sep->gl_mode) == SEP_GL_OFF)
+		return name == SEP_NAME_XARS ? -EPERM : 0;
 	if (name == SEP_NAME_XARS)
 		return -EPERM;
 	if (name == SEP_NAME_SBIO &&
@@ -4391,8 +4430,10 @@ static ssize_t sep_dbg_xart_no_ios_write(struct file *file,
 
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);
-	if (sep->gl_mode != SEP_GL_OFF ||
-	    (sep->xart_ran && !sep->xart_no_ios)) {
+	if (sep->cap0) {
+		ret = -EPERM;
+	} else if (sep->gl_mode != SEP_GL_OFF ||
+		   (sep->xart_ran && !sep->xart_no_ios)) {
 		ret = -EBUSY;
 	} else if (!sep->xart_no_ios) {
 		WRITE_ONCE(sep->xart_no_ios, true);
@@ -4416,6 +4457,8 @@ static int sep_gl_select_check(struct sep_a9 *sep)
 	unsigned int i;
 
 	lockdep_assert_held(&sep->lock);
+	if (sep->cap0)
+		return -EPERM;
 	if (sep->gl_mode != SEP_GL_OFF)
 		return -EALREADY;
 	if (sep->xart_ran || sep->xart_no_ios ||
@@ -4696,7 +4739,7 @@ static ssize_t sep_dbg_xart_ram_write(struct file *file,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);
-	if (sep->gl_mode == SEP_GL_OFF && !sep->xart_no_ios) {
+	if (sep->cap0 || (sep->gl_mode == SEP_GL_OFF && !sep->xart_no_ios)) {
 		ret = -EPERM;
 		goto out;
 	}
@@ -5239,6 +5282,10 @@ static ssize_t sep_dbg_xart_store_write(struct file *file,
 		return PTR_ERR(in);
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);
+	if (sep->cap0) {
+		ret = -EPERM;
+		goto out;
+	}
 	if (sep->xart_ran || sep->gl_mode != SEP_GL_OFF) {
 		ret = -EBUSY;
 		goto out;
@@ -7200,6 +7247,306 @@ static const struct file_operations sep_boot_wake_fops = {
 	.open = simple_open,
 	.write = sep_boot_wake_write,
 };
+
+/*
+ * The capability-0 session, started by the kernel.
+ *
+ * sepOS is cold booted with the firmware the device tree names, woken, and
+ * told that the AP offers no xART service (capability 0): from then on its
+ * xART app answers every storage request itself and never asks the AP to
+ * read or write a store.  The biometric endpoint is then initialized, which
+ * is all the Touch ID sensor's session needs.  Nothing here opens a store,
+ * and once this path has started, the debugfs files that could do so refuse
+ * for the rest of the boot.
+ *
+ * Every step is the one the bring-up tooling ran through debugfs, with its
+ * checks.  A step that fails ends the sequence: sepOS boots once per Linux
+ * boot, and no step is repeated.
+ */
+static int sep_cap0_idle(struct sep_a9 *sep)
+{
+	u32 snd, rx;
+
+	sep_drain(sep);
+	snd = readl(sep->mbox + SEP_MBOX_SND_STS);
+	rx = readl(sep->mbox + SEP_MBOX_RECV_STS);
+	if (sep->tx_busy || sep->dropped)
+		return -EIO;
+	if (!(snd & SEP_MBOX_STS_EMPTY) || !(rx & SEP_MBOX_STS_EMPTY))
+		return -EBUSY;
+	return 0;
+}
+
+/* The discovery that follows a step is over once nothing arrived for 3 s. */
+static int sep_cap0_quiet(struct sep_a9 *sep)
+{
+	ktime_t now = ktime_get(), since = now;
+	ktime_t deadline = ktime_add_ms(now, 30000);
+	u64 rx, last = READ_ONCE(sep->rx_count);
+
+	do {
+		msleep(100);
+		now = ktime_get();
+		rx = READ_ONCE(sep->rx_count);
+		if (rx != last) {
+			last = rx;
+			since = now;
+		} else if (ktime_ms_delta(now, since) >= 3000) {
+			return 0;
+		}
+	} while (ktime_before(now, deadline));
+	return -ETIMEDOUT;
+}
+
+/*
+ * What sepOS sent while it booted must be exactly what this sepOS is known
+ * to send: the pinned endpoints with their sizes and nothing else, one power
+ * notice and one capability query on the xART endpoint.  Anything else is a
+ * sepOS this sequence was not measured with.
+ */
+static int sep_cap0_check_boot(struct sep_a9 *sep, u8 *xarm_ep, u8 *xarm_tag)
+{
+	const struct sep_soc_data *soc = sep->soc;
+	struct sep_boot *b = sep->boot;
+	unsigned int i, j, seen = 0, notices = 0;
+	u32 matches;
+	u64 query;
+	int ret = 0;
+
+	if (!b->booted || !b->discovered || b->count > SEP_BOOT_RING)
+		return -EIO;
+	/* Five boot ROM words, the cntl word, the notice and the query. */
+	if (b->count != 8 + 2 * soc->cap0_n_eps)
+		return -EPROTO;
+	for (i = 0; i < b->count; i++)
+		notices += b->ring[i] == SEP_MSG(0, 0, 0x10, 0, 0);
+	if (notices != 1)
+		return -EPROTO;
+
+	mutex_lock(&sep->lock);
+	for (i = 0; i < SEP_EP_COUNT && !ret; i++) {
+		const struct sep_ep *e = &sep->eps[i];
+
+		if (!e->has_name && !e->has_ool)
+			continue;
+		seen++;
+		for (j = 0; j < soc->cap0_n_eps; j++)
+			if (soc->cap0_eps[j].id == i)
+				break;
+		if (j == soc->cap0_n_eps || !sep_ep_complete(e) ||
+		    e->name_manual || e->ool_manual || e->published ||
+		    e->name != soc->cap0_eps[j].name ||
+		    (e->in_min | e->in_max << 8 | e->out_min << 16 |
+		     (u32)e->out_max << 24) != soc->cap0_eps[j].ool)
+			ret = -EPROTO;
+	}
+	matches = sep->xart_cap_matches;
+	query = sep->xart_cap_query;
+	if (!ret && (seen != soc->cap0_n_eps || matches != 1 ||
+		     sep->eps[SEP_MSG_GET_EP(query)].name != SEP_NAME_XARM))
+		ret = -EPROTO;
+	mutex_unlock(&sep->lock);
+	if (ret)
+		return ret;
+
+	*xarm_ep = SEP_MSG_GET_EP(query);
+	*xarm_tag = SEP_MSG_GET_TAG(query);
+	return 0;
+}
+
+static int sep_cap0_ool(struct sep_a9 *sep, u8 ep)
+{
+	size_t send_len, recv_len;
+	int ret;
+
+	mutex_lock(&sep->lock);
+	send_len = sep->eps[ep].in_max * SEP_OOL_PAGE;
+	recv_len = sep->eps[ep].out_max * SEP_OOL_PAGE;
+	mutex_unlock(&sep->lock);
+	ret = sep_ep_alloc(sep, ep, send_len, recv_len);
+	if (ret)
+		return ret;
+	msleep(200);
+	return sep_cap0_idle(sep);
+}
+
+static int sep_cap0_run(struct sep_a9 *sep, const struct firmware *fw,
+			const char **step)
+{
+	static const u8 init[4] = { 1 };	/* le32 1 */
+	u8 xarm_ep, xarm_tag;
+	size_t replylen;
+	u32 before, status;
+	int ret, ep;
+
+	lockdep_assert_held(&sep->cfg_lock);
+
+	*step = "preconditions";
+	if (!fw->size || fw->size > SEP_BOOT_MAX_FW)
+		return -EFBIG;
+	if (sep_boot_attempted)
+		return -EALREADY;
+	if (sep->uploading || sep->upload || sep->running || sep->armed_once ||
+	    sep->xart_exclusive)
+		return -EBUSY;
+	mutex_lock(&sep->lock);
+	if (sep->gl_mode != SEP_GL_OFF || sep->xart_no_ios || sep->xart_ran)
+		ret = -EPERM;
+	else
+		ret = 0;
+	if (!ret)
+		WRITE_ONCE(sep->cap0, true);
+	mutex_unlock(&sep->lock);
+	if (ret)
+		return ret;
+
+	*step = "cold boot";
+	sep->upload = vmalloc(fw->size);
+	if (!sep->upload)
+		return -ENOMEM;
+	memcpy(sep->upload, fw->data, fw->size);
+	sep->upload_size = fw->size;
+	sep->upload_failed = false;
+	ret = sep_boot_run(sep);
+	if (ret)
+		return ret;
+
+	*step = "boot table";
+	ret = sep_cap0_check_boot(sep, &xarm_ep, &xarm_tag);
+	if (ret)
+		return ret;
+
+	*step = "wake";
+	ret = sep_boot_wake(sep);
+	seq_buf_printf(&sep->boot->log, "wake result=%d\n", ret);
+	if (ret)
+		return ret;
+
+	*step = "mailbox start";
+	ret = sep_start(sep);
+	if (ret)
+		return ret;
+	msleep(100);
+	ret = sep_cap0_idle(sep);
+	if (ret)
+		return ret;
+
+	*step = "xART endpoint buffers";
+	ret = sep_cap0_ool(sep, xarm_ep);
+	if (ret)
+		return ret;
+
+	/*
+	 * The answer to the captured query, with its tag: result 0 and no
+	 * capability bit.  This is the only word the xART endpoint ever gets.
+	 */
+	*step = "capability reply";
+	before = readl(sep->mbox + SEP_MBOX_SND_STS);
+	ret = sep_send_raw(sep, xarm_ep, xarm_tag, 0, 0, 0);
+	if (!ret)
+		ret = sep_tx_drain(sep, before, "capability-0 reply ep %#04x",
+				   xarm_ep);
+	if (ret)
+		return ret;
+
+	*step = "discovery after the reply";
+	ret = sep_cap0_quiet(sep);
+	if (!ret)
+		ret = sep_cap0_idle(sep);
+	if (ret)
+		return ret;
+	/* A sepOS that wants its ticket first is not one this was run with. */
+	if (sep_find_named_ep(sep, SEP_NAME_ARTS) != -1)
+		return -EPROTO;
+
+	*step = "biometric endpoint";
+	ep = sep_find_named_ep(sep, SEP_NAME_SBIO);
+	if (ep < 0)
+		return ep == -1 ? -ENXIO : ep;
+	if (sep->sbio_ep != -1 || sep->sbio_ready)
+		return -EBUSY;
+	if (!sep_sbio_select(sep, ep))
+		return -ENXIO;
+	ret = sep_cap0_ool(sep, ep);
+	if (ret)
+		return ret;
+
+	*step = "biometric endpoint init";
+	ret = sep_gt_transfer(sep, ep, SEP_CMD_SBIO_INIT, init, sizeof(init),
+			      sep->last_out, SEP_GT_MAX_TOTAL, &replylen,
+			      &status);
+	sep->last_ep = ep;
+	sep->last_cmd = SEP_CMD_SBIO_INIT;
+	sep->last_ret = ret < 0 ? ret : 0;
+	sep->last_status = status;
+	sep->last_out_len = ret < 0 ? 0 : replylen;
+	if (ret < 0)
+		return ret;
+	if (ret || status)
+		return -EIO;
+	mutex_lock(&sep->lock);
+	sep->sbio_ready = true;
+	mutex_unlock(&sep->lock);
+	msleep(200);
+	ret = sep_cap0_idle(sep);
+	if (ret)
+		return ret;
+
+	*step = "xART state";
+	mutex_lock(&sep->lock);
+	if (sep->gl_mode != SEP_GL_OFF || sep->xart_enabled || sep->xart_ran)
+		ret = -EPERM;
+	mutex_unlock(&sep->lock);
+	return ret;
+}
+
+/**
+ * apple_sep_a9_cap0_start() - boot sepOS and start a capability-0 session
+ *
+ * For a caller that needs the biometric endpoint and no storage: cold boots
+ * sepOS with the image the SEP's "firmware-name" property names, declines
+ * the xART service and initializes the biometric endpoint.  Afterwards
+ * apple_sep_a9_sbio_transfer() works.
+ *
+ * Nothing is sent to the SEP when the image is missing or a precondition
+ * fails.  May be called once per boot; sleeps for several seconds.
+ *
+ * Return: 0, -ENOENT without a firmware name or image, -EOPNOTSUPP on a SEP
+ * whose boot table is not known, -EALREADY after any earlier cold boot, or
+ * the error of the step that stopped the sequence.
+ */
+int apple_sep_a9_cap0_start(void)
+{
+	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
+	const struct firmware *fw;
+	const char *name, *step = "";
+	int ret;
+
+	if (!sep)
+		return -ENODEV;
+	if (!sep->soc->cap0_eps)
+		return -EOPNOTSUPP;
+	if (device_property_read_string(sep->dev, "firmware-name", &name))
+		return -ENOENT;
+	ret = firmware_request_nowarn(&fw, name, sep->dev);
+	if (ret) {
+		dev_info(sep->dev, "capability-0 session: no firmware %s (%d), nothing sent\n",
+			 name, ret);
+		return -ENOENT;
+	}
+
+	mutex_lock(&sep->cfg_lock);
+	ret = sep_cap0_run(sep, fw, &step);
+	mutex_unlock(&sep->cfg_lock);
+	release_firmware(fw);
+	if (ret)
+		dev_err(sep->dev, "capability-0 session: stopped at %s: %d\n",
+			step, ret);
+	else
+		dev_info(sep->dev, "capability-0 session: biometric endpoint ready, no xART service\n");
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_cap0_start);
 
 static void sep_debugfs_init(struct sep_a9 *sep)
 {
