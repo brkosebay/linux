@@ -7783,6 +7783,27 @@ static bool enable;
 module_param(enable, bool, 0444);
 MODULE_PARM_DESC(enable, "Probe the A9 SEP mailbox (default: off)");
 
+/*
+ * A SEP node that is enabled and names the firmware to boot is the opt-in:
+ * such a board wants sepOS started by Linux.  The probe itself still only
+ * reads, and only while the power domain is on.
+ */
+static bool __init sep_dt_enabled(void)
+{
+	struct device_node *np;
+	bool enabled = false;
+
+	for_each_matching_node(np, sep_of_match) {
+		if (of_device_is_available(np) &&
+		    of_property_present(np, "firmware-name")) {
+			enabled = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	return enabled;
+}
+
 static int __init sep_init(void)
 {
 	struct resource res[] = {
@@ -7791,7 +7812,7 @@ static int __init sep_init(void)
 	struct device_node *np;
 	int ret;
 
-	if (!enable) {
+	if (!enable && !sep_dt_enabled()) {
 		pr_info("sep-a9: disabled; pass sep_a9.enable=1 to probe\n");
 		return 0;
 	}
