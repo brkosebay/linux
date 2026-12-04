@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* Experimental thermal policy for the J71t. */
+#include "s8003-j71t.dts"
+
+/*
+ * Estimated dynamic power per busy core, using nominal PSINFO voltages
+ * and a provisional scale of 1 mW per V^2 MHz.
+ */
+&twister_opp {
+	opp01 { opp-microwatt = <60750>; };
+	opp02 { opp-microwatt = <118433>; };
+	opp03 { opp-microwatt = <198375>; };
+	opp04 { opp-microwatt = <374285>; };
+	opp05 { opp-microwatt = <588000>; };
+	opp06 { opp-microwatt = <908145>; };
+	opp07 { opp-microwatt = <1188281>; };
+};
+
+/* Scale V^2 f to the ADT's 3348 mW GPU maximum at 723 MHz. */
+&gpu_opp {
+	opp1 { opp-microwatt = <923709>; };
+	opp2 { opp-microwatt = <1725072>; };
+	opp3 { opp-microwatt = <2181688>; };
+	opp4 { opp-microwatt = <3348000>; };
+};
+
+/*
+ * Use the hottest verified sensor for one package budget. Retain the
+ * independent SoC zones and all three hot and critical trips.
+ */
+&{/thermal-zones/tcc2-thermal} {
+	sustainable-power = <1323>;
+
+	trips {
+		/* First passive trip switches on the allocator. */
+		passive {
+			temperature = <80000>;
+		};
+
+		/* Apple's thermalmonitord DieTempHS target. */
+		ipa_control: control {
+			temperature = <85000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&ipa_control>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+					 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			contribution = <1024>;
+		};
+	};
+};

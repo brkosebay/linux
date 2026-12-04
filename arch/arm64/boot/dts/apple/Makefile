@@ -24,6 +24,7 @@ dtb-$(CONFIG_ARCH_APPLE) += s8000-n66.dtb
 dtb-$(CONFIG_ARCH_APPLE) += s8000-n69u.dtb
 dtb-$(CONFIG_ARCH_APPLE) += s8000-n71.dtb
 dtb-$(CONFIG_ARCH_APPLE) += s8003-j71t.dtb
+dtb-$(CONFIG_ARCH_APPLE) += s8003-j71t-ipa.dtb
 dtb-$(CONFIG_ARCH_APPLE) += s8003-j72t.dtb
 dtb-$(CONFIG_ARCH_APPLE) += s8003-n66m.dtb
 dtb-$(CONFIG_ARCH_APPLE) += s8003-n69.dtb
