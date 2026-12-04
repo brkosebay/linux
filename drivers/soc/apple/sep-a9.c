@@ -6780,6 +6780,29 @@ static int sep_boot_capture(struct sep_a9 *sep)
 	return seq_buf_has_overflowed(&b->log) ? -EOVERFLOW : 0;
 }
 
+/*
+ * The Boot Progress Register, where the device tree names it. sepOS's boot
+ * stub sets bit 0 when it decides the boot was not a normal one, and sepOS
+ * then withholds a hardware key. Read only, for the boot transcript.
+ */
+static void sep_boot_log_bpr(struct sep_a9 *sep, const char *when)
+{
+	struct platform_device *pdev = to_platform_device(sep->dev);
+	struct resource *res;
+	void __iomem *bpr;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "boot-progress");
+	if (!res)
+		return;
+	bpr = ioremap(res->start, resource_size(res));
+	if (!bpr) {
+		seq_buf_printf(&sep->boot->log, "BPR %s: mapping unavailable\n", when);
+		return;
+	}
+	seq_buf_printf(&sep->boot->log, "BPR %s=%08x\n", when, readl(bpr));
+	iounmap(bpr);
+}
+
 static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 {
 	struct platform_device *pdev = to_platform_device(sep->dev);
@@ -6945,6 +6968,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	dma_sync_single_for_device(sep->dev, dma, size, DMA_TO_DEVICE);
 	seq_buf_printf(&b->log, "sep fw adopted: pa=%pa len=%zx\n", &pa, sep->upload_size);
 	sep_boot_image_info(sep);
+	sep_boot_log_bpr(sep, "before boot");
 	ret = sep_boot_tz(sep, &tz_base, &tz_size);
 	if (ret)
 		goto out;
@@ -7008,6 +7032,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	if (ret)
 		goto out;
 	seq_buf_puts(&b->log, "sep xnu: SEPOS BOOTED\n");
+	sep_boot_log_bpr(sep, "after boot");
 	ret = sep_boot_capture(sep);
 	if (!ret)
 		ret = sep_boot_stat(sep, "sep stat:", &snd, &rx);

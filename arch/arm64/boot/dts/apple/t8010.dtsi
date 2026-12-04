@@ -649,8 +649,9 @@
 			compatible = "apple,t8010-sep";
 			reg = <0x2 0x0da00000 0 0x10000>,
 			      <0x2 0x00000480 0 0x18>,
-			      <0x2 0x102bc004 0 4>;
-			reg-names = "sep", "tz", "fuse-lock";
+			      <0x2 0x102bc004 0 4>,
+			      <0x2 0x102d0030 0 4>;
+			reg-names = "sep", "tz", "fuse-lock", "boot-progress";
 			interrupts = <AIC_IRQ 115 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 114 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 117 IRQ_TYPE_LEVEL_HIGH>,
