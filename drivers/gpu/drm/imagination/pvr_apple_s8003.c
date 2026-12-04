@@ -65,13 +65,16 @@
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/seq_file.h>
+#include <linux/soc/apple/a9-undervolt.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -95,6 +98,11 @@
 #define FENDER_CORE			0x20000
 #define FENDER_CORE_HOLD		BIT(5)		/* keep the core in reset */
 
+#define S8003_GPU_PSINFO(n)	(0x70000 + 0x10 * (n))
+#define S8003_GPU_CORE_CODE		GENMASK(31, 24)
+#define S8003_GPU_BUCK8_CODE		GENMASK(7, 0)
+#define S8003_GPU_CORE_BASE_UV		450000
+#define S8003_GPU_BUCK8_BASE_UV		600000
 #define S8003_PERF_STATE_MAX		4
 
 /* Rogue registers of the boot stream that powervr has no name for */
@@ -975,11 +983,11 @@ static void s8003_image_configure(struct pvr_apple_s8003 *s)
  */
 static const u32 s8003_mhz[] = { 0, 340, 474, 550, 723 };
 
-static void s8003_init_pins(struct pvr_apple_s8003 *s, u32 q)
+static void s8003_init_pins(struct pvr_apple_s8003 *s, u32 q, u32 states)
 {
 	u8 *control = s8003_object(s, S8003_CONTROL);
 	u8 *policy = s8003_object(s, S8003_POLICY);
-	u32 top = 100 * s->v->perf_states, pin = 100 * q;
+	u32 top = 100 * states, pin = 100 * q;
 
 	put32(control + 0x1028, 3348);		/* power envelope, mW */
 	put32(control + 0x102c, pin);		/* floor */
@@ -1000,6 +1008,24 @@ static void s8003_init_pins(struct pvr_apple_s8003 *s, u32 q)
 		put32(policy + 0x30, 0);
 		put32(policy + 8, 0);
 	}
+}
+
+/*
+ * The A9's clock table in PLATFORM: s8003_mhz, and a fifth state at
+ * @slot5_mhz if that is set (the j71t tuning, CONFIG_DRM_POWERVR_APPLE_TUNING)
+ */
+static void s8003_init_clocks(struct pvr_apple_s8003 *s, u32 slot5_mhz)
+{
+	u8 *platform = s8003_object(s, S8003_PLATFORM);
+	u32 count = ARRAY_SIZE(s8003_mhz) + !!slot5_mhz;
+	unsigned int i;
+
+	put32(platform + 0x710, count - 1);
+	put32(platform + 0x714, count);
+	for (i = 0; i < ARRAY_SIZE(s8003_mhz); i++)
+		put32(platform + 0x718 + 4 * i, s8003_mhz[i]);
+	if (slot5_mhz)
+		put32(platform + 0x718 + 4 * i, slot5_mhz);
 }
 
 /* The A9's PLATFORM, its clock table and CONTROL +0x104c */
@@ -1050,10 +1076,7 @@ static void s8003_init_chip(struct pvr_apple *apple)
 	put64(platform + 0x774, S8003_IMAGE_VA);
 	put64(platform + 0x77c, 0x300000);
 	/* +0x784: what the firmware adds to the AIC's time; Linux counts from it */
-	put32(platform + 0x710, ARRAY_SIZE(s8003_mhz) - 1);
-	put32(platform + 0x714, ARRAY_SIZE(s8003_mhz));
-	for (i = 0; i < ARRAY_SIZE(s8003_mhz); i++)
-		put32(platform + 0x718 + 4 * i, s8003_mhz[i]);
+	s8003_init_clocks(s, 0);
 
 	put32(s8003_object(s, S8003_CONTROL) + 0x104c, 1);
 }
@@ -1122,7 +1145,7 @@ static void s8003_init_build(struct pvr_apple *apple, u32 q)
 	put64(s8003_object(s, S8003_MMU_ROOT),
 	      pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx));
 
-	s8003_init_pins(s, q);
+	s8003_init_pins(s, q, s->v->perf_states);
 	v->init_chip(apple);
 }
 
@@ -1342,6 +1365,97 @@ static void stream_write64(struct s8003_stream *stream, u32 reg, u64 value)
 	stream_write32(stream, reg, lower_32_bits(value), true);
 }
 
+static int gpu_uv_offset_uv;
+module_param_cb(gpu_uv_offset_uv, &a9_uv_offset_ops, &gpu_uv_offset_uv, 0600);
+MODULE_PARM_DESC(gpu_uv_offset_uv, "j71t 723 MHz core and buck8 offset in uV (-100000..0), latched at firmware start");
+
+/* Slot 5 is dormant while the META is held. Copy the native 723 MHz row,
+ * publishing word 0 last, and accept only an empty slot or our own encoding.
+ */
+static int s8003_uv_record(struct pvr_apple *apple, int steps)
+{
+	struct device *dev = apple_dev(apple);
+	struct device_node *domain, *pmgr;
+	struct regmap *map;
+	u32 stock[4], prev[4], want[4], rb[4];
+	int core, buck8, delta, i, err;
+
+	domain = of_parse_phandle(dev->of_node, "power-domains", 0);
+	pmgr = of_get_parent(domain);
+	of_node_put(domain);
+	if (!pmgr)
+		return -ENODEV;
+	map = syscon_node_to_regmap(pmgr);
+	of_node_put(pmgr);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+
+	err = regmap_bulk_read(map, S8003_GPU_PSINFO(4), stock, ARRAY_SIZE(stock));
+	if (!err)
+		err = regmap_bulk_read(map, S8003_GPU_PSINFO(5), prev, ARRAY_SIZE(prev));
+	if (err)
+		return err;
+	/* The j71t row validated by oc-opt1. */
+	core = FIELD_GET(S8003_GPU_CORE_CODE, stock[0]);
+	buck8 = FIELD_GET(S8003_GPU_BUCK8_CODE, stock[1]);
+	if (stock[0] != 0x8a2f1041 || buck8 != 124)
+		return -EINVAL;
+	if (memchr_inv(prev, 0, sizeof(prev))) {
+		delta = core - (int)FIELD_GET(S8003_GPU_CORE_CODE, prev[0]);
+		if (delta <= 0 || delta > A9_UV_LIMIT / A9_DAC_STEP_UV ||
+		    buck8 - (int)FIELD_GET(S8003_GPU_BUCK8_CODE, prev[1]) != delta ||
+		    ((stock[0] ^ prev[0]) & ~S8003_GPU_CORE_CODE) ||
+		    ((stock[1] ^ prev[1]) & ~S8003_GPU_BUCK8_CODE) ||
+		    stock[2] != prev[2] || stock[3] != prev[3])
+			return -EBUSY;
+	}
+	memcpy(want, stock, sizeof(want));
+	FIELD_MODIFY(S8003_GPU_CORE_CODE, &want[0], core - steps);
+	FIELD_MODIFY(S8003_GPU_BUCK8_CODE, &want[1], buck8 - steps);
+	if (!memcmp(prev, want, sizeof(want)))
+		return 0;
+	for (i = ARRAY_SIZE(want) - 1; i >= 0; i--) {
+		err = regmap_write(map, S8003_GPU_PSINFO(5) + 4 * i, want[i]);
+		if (err)
+			break;
+	}
+	if (!err)
+		err = regmap_bulk_read(map, S8003_GPU_PSINFO(5), rb, ARRAY_SIZE(rb));
+	if (!err && !memcmp(rb, want, sizeof(rb)))
+		return 0;
+	for (i = ARRAY_SIZE(prev) - 1; i >= 0; i--)
+		regmap_write(map, S8003_GPU_PSINFO(5) + 4 * i, prev[i]);
+	return err ?: -EIO;
+}
+
+static int s8003_latch_uv(struct pvr_apple *apple, u32 q, int offset)
+{
+	int old = apple->gpu_uv_offset;
+	int err;
+	int core_uv = S8003_GPU_CORE_BASE_UV + 138 * A9_DAC_STEP_UV;
+	int buck8_uv = S8003_GPU_BUCK8_BASE_UV + 124 * A9_DAC_STEP_UV;
+
+	guard(mutex)(&apple->perf_lock);
+	if (readl(apple->fender + FENDER_POWER_STATE) &
+	    (FENDER_POWER_REQUEST | FENDER_POWER_STATE_MASK))
+		return -EBUSY;
+	if (offset) {
+		err = s8003_uv_record(apple, -offset / A9_DAC_STEP_UV);
+		if (err)
+			return err;
+		s8003_init_clocks(apple->chip_data, 723);
+		s8003_init_pins(apple->chip_data, q == 4 ? 5 : q, ARRAY_SIZE(s8003_mhz));
+	}
+	apple->gpu_uv_offset = offset;
+	if (old != offset) {
+		dev_info(apple_dev(apple), "GPU core state 4: %d -> %d uV\n",
+			 core_uv + old, core_uv + offset);
+		dev_info(apple_dev(apple), "GPU buck8 state 4: %d -> %d uV\n",
+			 buck8_uv + old, buck8_uv + offset);
+	}
+	return 0;
+}
+
 /*
  * Boot the META: with the core off and held in reset, store the boot stream,
  * then let go and power the core up in state @q. Fender replays the stream,
@@ -1353,6 +1467,7 @@ static int s8003_release(struct pvr_apple *apple, u32 q)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	struct s8003_stream stream = { .apple = apple };
 	dma_addr_t spare;
+	int offset = READ_ONCE(gpu_uv_offset_uv);
 	int err;
 
 	err = pvr_gem_get_dma_addr(s->spare, 0, &spare);
@@ -1368,6 +1483,12 @@ static int s8003_release(struct pvr_apple *apple, u32 q)
 		err = fender_wait(apple, FENDER_POWER_STATE, FENDER_POWER_STATE_MASK, 0);
 	if (err)
 		return err;
+
+	if ((offset || apple->gpu_uv_offset) && of_machine_is_compatible("apple,j71t")) {
+		err = s8003_latch_uv(apple, q, offset);
+		if (err)
+			return dev_err_probe(apple_dev(apple), err, "GPU undervolt relatch failed\n");
+	}
 
 	fender_write(apple, FENDER_STREAM_STATE, 0);
 	fender_write(apple, FENDER_CTRL, FENDER_CTRL_BOOT);

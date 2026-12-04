@@ -212,6 +212,7 @@ struct pvr_apple {
 	u32 perf_state_min;
 	u32 perf_state_max;
 	bool devfreq_failed;
+	int gpu_uv_offset;		/* j71t: 723 MHz uses PSINFO slot 5 when nonzero */
 	struct devfreq *devfreq;
 	struct devfreq_simple_ondemand_data ondemand_data;
 	struct mutex devfreq_lock;	/* serializes our devfreq suspend reference */
