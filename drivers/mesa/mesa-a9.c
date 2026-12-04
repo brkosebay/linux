@@ -4721,11 +4721,33 @@ module_param(capture_wait_ms, uint, 0644);
 MODULE_PARM_DESC(capture_wait_ms, "How long one capture waits for a frame");
 MODULE_PARM_DESC(enable, "Probe the A9 Mesa sensor transport (default: off)");
 
+/*
+ * A board whose device tree hands the sensor's supplies to another owner
+ * needs this driver for more than Touch ID (the iPhone 7's Home button), and
+ * its sensor is powered by that owner either way: there the node is the
+ * opt-in.
+ */
+static bool __init mesa_a9_dt_enabled(void)
+{
+	struct device_node *np;
+	bool enabled = false;
+
+	for_each_matching_node(np, mesa_a9_of_match) {
+		if (of_device_is_available(np) &&
+		    of_property_present(np, "apple,aop-mesa")) {
+			enabled = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	return enabled;
+}
+
 static int __init mesa_a9_init(void)
 {
 	int ret;
 
-	if (!enable) {
+	if (!enable && !mesa_a9_dt_enabled()) {
 		pr_info("mesa-a9: disabled; pass mesa_a9.enable=1 to probe\n");
 		return 0;
 	}
