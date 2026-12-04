@@ -3829,6 +3829,39 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 }
 
 /*
+ * What a debug file may send to 'xarm', the endpoint on which sepOS asks
+ * for xART storage.  sepOS takes the first word that carries the tag of its
+ * request as the answer.  A word written by hand could so answer the
+ * capability query with capability 1 while no store is served, or a SAVE
+ * with result 0 while nothing was written; after either, sepOS rolls its
+ * nonce over a record that iOS's store does not hold.
+ *
+ * The answers on that endpoint are the driver's: the xART responder's and
+ * the capability-0 session's.  A debug file gets through only the all-zero
+ * word, which is the capability-0 answer, and only while this boot has no
+ * store and no capability-0 session.  With the xart-no-ios override there
+ * is no iOS to lose and nothing is refused.
+ *
+ * Called under cfg_lock, which the store selection holds too.
+ */
+static int sep_xarm_debug_check(struct sep_a9 *sep, unsigned int ep, bool zero)
+{
+	bool xarm;
+
+	if (ep > SEP_EP_CLIENT_MAX)
+		return 0;
+	mutex_lock(&sep->lock);
+	xarm = sep->eps[ep].has_name && sep->eps[ep].name == SEP_NAME_XARM;
+	mutex_unlock(&sep->lock);
+	if (!xarm || READ_ONCE(sep->xart_no_ios))
+		return 0;
+	if (!zero || READ_ONCE(sep->cap0) ||
+	    READ_ONCE(sep->gl_mode) != SEP_GL_OFF)
+		return -EPERM;
+	return 0;
+}
+
+/*
  * True once this boot serves iOS's own xART store, read-only or read-write.
  * It does not go back to false while the SEP driver is bound.
  */
@@ -4326,7 +4359,9 @@ static ssize_t sep_dbg_send_write(struct file *file, const char __user *ubuf,
 		ret = -EBUSY;
 	} else if (!sep->running) {
 		ret = -ENXIO;
-	} else if (sep_gl_shared_check(sep, ep & 0xff, -1)) {
+	} else if (sep_gl_shared_check(sep, ep & 0xff, -1) ||
+		   sep_xarm_debug_check(sep, ep & 0xff,
+					!((op | param) & 0xff) && !data)) {
 		ret = -EPERM;
 	} else {
 		before = readl(sep->mbox + SEP_MBOX_SND_STS);
@@ -5116,6 +5151,8 @@ static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 		goto out;
 	}
 	ret = sep_gl_shared_check(sep, hdr[0], -1);
+	if (!ret)
+		ret = sep_xarm_debug_check(sep, hdr[0], false);
 	if (ret)
 		goto out;
 	e = &sep->eps[hdr[0]];
@@ -6382,6 +6419,8 @@ static ssize_t sep_dbg_xfer_write(struct file *file, const char __user *ubuf,
 		goto out;
 	}
 	ret = sep_gl_shared_check(sep, ep, cmd);
+	if (!ret)
+		ret = sep_xarm_debug_check(sep, ep, false);
 	if (ret)
 		goto out;
 	ret = sep_gt_transfer(sep, ep, cmd, payload, n, sep->last_out,
