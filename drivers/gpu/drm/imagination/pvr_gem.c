@@ -513,6 +513,13 @@ struct drm_gem_object *pvr_gem_create_object(struct drm_device *drm_dev, size_t 
 
 	gem_obj = gem_from_pvr_gem(pvr_obj);
 	gem_obj->funcs = &pvr_gem_object_funcs;
+#ifdef CONFIG_DEBUG_FS
+	{
+		static atomic64_t next_id = ATOMIC64_INIT(0);
+
+		pvr_obj->debug_id = atomic64_inc_return(&next_id);
+	}
+#endif
 	/* Counted here and in pvr_gem_object_free(): created and imported alike */
 	atomic_inc(&to_pvr_device(drm_dev)->live.gem_objs);
 	atomic64_add(size, &to_pvr_device(drm_dev)->live.gem_bytes);

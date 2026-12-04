@@ -142,6 +142,10 @@ struct pvr_gem_object {
 	 *    calling shmem_gem_from_pvr_gem().
 	 */
 	struct drm_gem_shmem_object base;
+#ifdef CONFIG_DEBUG_FS
+	/** @debug_id: Boot-local identity shared by every handle to this BO. */
+	u64 debug_id;
+#endif
 
 	/**
 	 * @flags: Options set at creation-time. Some of these options apply to
