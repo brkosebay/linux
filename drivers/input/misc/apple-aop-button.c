@@ -55,10 +55,12 @@
  */
 
 #include <linux/array_size.h>
+#include <linux/bits.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/input.h>
+#include <linux/jiffies.h>
 #include <linux/kstrtox.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
@@ -75,12 +77,14 @@
 #include <linux/regulator/consumer.h>
 #include <linux/printk.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
 #include <linux/sprintf.h>
 #include <linux/soc/apple/aop.h>
 #include <linux/soc/apple/maggie.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 
 /* EPIC commands of the service (the subtype; data follows a le32 0) */
@@ -109,6 +113,15 @@
 #define AOP_BUTTON_REPORT_ID		0x80
 #define AOP_BUTTON_REPORT_LEN		118
 #define AOP_BUTTON_REPORT_MIN		17	/* through the force field */
+
+/*
+ * Error status: six le32 masks, one per component (general, Mesa, AD7149,
+ * Arc, speaker, Maggie), and a le64 time stamp. Sent whenever a component
+ * reports an error bit to the service, set or cleared.
+ */
+#define AOP_BUTTON_REPORT_ERRORS	0xe1
+#define AOP_BUTTON_ERRORS_MESA		4	/* offset of Mesa's mask */
+#define AOP_BUTTON_ERRORS_LEN		24	/* the masks */
 
 #define AOP_BUTTON_OFF_MENU		1
 #define AOP_BUTTON_OFF_TOUCH		2
@@ -215,6 +228,8 @@ struct apple_aop_button {
 	struct work_struct resample;
 };
 
+static void apple_aop_mesa_error_status(u32 errors);
+
 /* Wake the system, once per sleep in the log */
 static void apple_aop_button_wake(struct apple_aop_button *button, const char *why)
 {
@@ -233,6 +248,11 @@ static void apple_aop_button_report(void *cookie, u16 subtype, const void *data,
 	bool down, finger;
 	s32 force;
 
+	if (subtype == AOP_BUTTON_REPORT_ERRORS && len >= AOP_BUTTON_ERRORS_LEN) {
+		dev_dbg(button->dev, "error status %*ph\n", AOP_BUTTON_ERRORS_LEN, report);
+		apple_aop_mesa_error_status(get_unaligned_le32(report + AOP_BUTTON_ERRORS_MESA));
+		return;
+	}
 	if (subtype != AOP_BUTTON_REPORT)
 		return;
 	button->reports++;
@@ -856,6 +876,23 @@ static struct platform_driver apple_aop_turtle_driver = {
  * driver asks for a few reads itself rather than waiting for a cycle. Once a
  * read saw bit 3, later ones do nothing. The AOP logs "reset complete" to
  * its syslog; nothing returns it to the AP.
+ *
+ * A reset begin also starts a watchdog in the AOP (Mesa's timer at +0x1b8,
+ * 10 s measured). Only a status read that sees "reset complete" stops it.
+ * When it runs out (0x01017928), Mesa sets bit 2 of its mask in the button
+ * service's error status, and the button service sends the masks to the AP
+ * (report 0xe1, also on every later change). Once the sensor's heartbeat has
+ * changed twice after a "reset complete", Mesa clears the bit again
+ * ("Heartbeat has recovered" in the AOP's log).
+ *
+ * The sensor sets bit 3 only when it runs the patch that the Secure Enclave
+ * hands out, so the reset at probe never completes and its watchdog always
+ * runs out. A session that the sensor's driver started while that watchdog
+ * was still running (0.5 s before its end) lost its patch load; sessions
+ * started after it had run out loaded the patch. What the AOP does
+ * differently in between is not known. So the sensor's driver is made to
+ * wait until the AOP has given up on the last reset: for the error report,
+ * or for the watchdog's time and a margin if the report does not come.
  */
 #define AOP_MESA_CMD_RESET_BEGIN	0x20
 #define AOP_MESA_CMD_RESET_END		0x21
@@ -863,6 +900,9 @@ static struct platform_driver apple_aop_turtle_driver = {
 #define AOP_MESA_NOTICE_DELAY_MS	10	/* AppleSPUMesaDriver, before reset end */
 #define AOP_MESA_STATUS_READS		10
 #define AOP_MESA_STATUS_PERIOD_MS	100
+#define AOP_MESA_ERR_WATCHDOG		BIT(2)	/* no "reset complete" in time */
+#define AOP_MESA_WATCHDOG_MS		10000
+#define AOP_MESA_WATCHDOG_MARGIN_MS	500
 
 struct apple_aop_mesa_timing {
 	unsigned int on_1v8_3v0_ms;
@@ -894,7 +934,59 @@ struct apple_aop_mesa {
 	struct regulator *vdd30;
 	struct wakeup_source *ws;
 	struct mutex lock; /* one reset at a time */
+
+	/* The AOP's watchdog of the last reset begin, under the watch lock */
+	wait_queue_head_t settled;
+	unsigned long begin;	/* jiffies when the begin was answered */
+	bool pending;		/* neither run out nor stopped yet */
+	u32 errors;		/* Mesa's mask of the last error report */
 };
+
+/* The one Mesa service, for the button service's error reports */
+static DEFINE_SPINLOCK(apple_aop_mesa_watch_lock);
+static struct apple_aop_mesa *apple_aop_mesa_watch;
+
+static void apple_aop_mesa_settle(struct apple_aop_mesa *mesa)
+{
+	mesa->pending = false;
+	wake_up_all(&mesa->settled);
+}
+
+/*
+ * Mesa's mask from the button service. The report comes for every change of
+ * any component, so the bit alone says nothing while it is still set from
+ * an earlier reset: then only a report near the watchdog's end is taken for
+ * this reset's.
+ */
+static void apple_aop_mesa_error_status(u32 errors)
+{
+	bool is = errors & AOP_MESA_ERR_WATCHDOG;
+	struct apple_aop_mesa *mesa;
+	unsigned long late;
+	bool was;
+
+	spin_lock(&apple_aop_mesa_watch_lock);
+	mesa = apple_aop_mesa_watch;
+	if (mesa) {
+		was = mesa->errors & AOP_MESA_ERR_WATCHDOG;
+		mesa->errors = errors;
+		late = mesa->begin + msecs_to_jiffies(AOP_MESA_WATCHDOG_MS -
+						      AOP_MESA_WATCHDOG_MARGIN_MS);
+		if (mesa->pending && (was != is || (is && time_after_eq(jiffies, late))))
+			apple_aop_mesa_settle(mesa);
+	}
+	spin_unlock(&apple_aop_mesa_watch_lock);
+}
+
+static void apple_aop_mesa_unwatch(void *data)
+{
+	struct apple_aop_mesa *mesa = data;
+
+	spin_lock(&apple_aop_mesa_watch_lock);
+	if (apple_aop_mesa_watch == mesa)
+		apple_aop_mesa_watch = NULL;
+	spin_unlock(&apple_aop_mesa_watch_lock);
+}
 
 static int apple_aop_mesa_command(struct apple_aop_mesa *mesa, u16 command)
 {
@@ -962,6 +1054,10 @@ static int apple_aop_mesa_reset(struct apple_aop_mesa *mesa)
 		dev_err(dev, "reset begin returned %d, sensor left on\n", ret);
 		goto out;
 	}
+	spin_lock(&apple_aop_mesa_watch_lock);
+	mesa->begin = jiffies;
+	mesa->pending = true;
+	spin_unlock(&apple_aop_mesa_watch_lock);
 
 	pret = apple_aop_mesa_power_off(mesa);
 	if (!pret)
@@ -985,6 +1081,40 @@ out:
 static int apple_aop_mesa_sensor_reset(void *data)
 {
 	return apple_aop_mesa_reset(data);
+}
+
+/*
+ * For the sensor's own driver, before a session: sleep until the AOP no
+ * longer waits for the last reset to complete. Without the error report
+ * (no driver on the button service) the watchdog's time has to do.
+ */
+static int apple_aop_mesa_sensor_ready(void *data)
+{
+	struct apple_aop_mesa *mesa = data;
+	unsigned long end;
+	bool pending;
+	long left;
+
+	spin_lock(&apple_aop_mesa_watch_lock);
+	pending = mesa->pending;
+	end = mesa->begin + msecs_to_jiffies(AOP_MESA_WATCHDOG_MS +
+					     AOP_MESA_WATCHDOG_MARGIN_MS);
+	spin_unlock(&apple_aop_mesa_watch_lock);
+	if (!pending || time_after_eq(jiffies, end))
+		return 0;
+
+	left = end - jiffies;
+	dev_info(mesa->dev, "the AOP still waits for the last reset, up to %u ms\n",
+		 jiffies_to_msecs(left));
+	left = wait_event_interruptible_timeout(mesa->settled, !READ_ONCE(mesa->pending),
+						left);
+	if (left < 0)
+		return left;
+	if (left)
+		dev_info(mesa->dev, "the AOP gave up on the last reset\n");
+	else
+		dev_warn(mesa->dev, "no error report from the AOP, its watchdog time has passed\n");
+	return 0;
 }
 
 static void apple_aop_mesa_reset_unregister(void *data)
@@ -1016,6 +1146,12 @@ static int apple_aop_mesa_reset_and_read(struct apple_aop_mesa *mesa)
 			failed++;
 			dev_warn(mesa->dev, "status read %u returned %d\n", i, ret);
 		}
+	}
+	/* A read that saw "reset complete" has stopped the AOP's watchdog */
+	if (failed < AOP_MESA_STATUS_READS) {
+		spin_lock(&apple_aop_mesa_watch_lock);
+		apple_aop_mesa_settle(mesa);
+		spin_unlock(&apple_aop_mesa_watch_lock);
 	}
 	dev_info(mesa->dev, "sensor reset, %u status reads, %u failed\n",
 		 AOP_MESA_STATUS_READS, failed);
@@ -1051,6 +1187,9 @@ static ssize_t status_store(struct device *dev, struct device_attribute *attr,
 	ret = apple_aop_mesa_read_status(mesa);
 	if (ret)
 		return ret < 0 ? ret : -EIO;
+	spin_lock(&apple_aop_mesa_watch_lock);
+	apple_aop_mesa_settle(mesa);
+	spin_unlock(&apple_aop_mesa_watch_lock);
 	return count;
 }
 static DEVICE_ATTR_WO(status);
@@ -1128,7 +1267,15 @@ static int apple_aop_mesa_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &mesa->lock);
 	if (ret)
 		return ret;
+	init_waitqueue_head(&mesa->settled);
 	platform_set_drvdata(pdev, mesa);
+
+	spin_lock(&apple_aop_mesa_watch_lock);
+	apple_aop_mesa_watch = mesa;
+	spin_unlock(&apple_aop_mesa_watch_lock);
+	ret = devm_add_action_or_reset(dev, apple_aop_mesa_unwatch, mesa);
+	if (ret)
+		return ret;
 
 	ret = apple_aop_mesa_get_supply(mesa, "vdd18", &mesa->vdd18);
 	if (ret)
@@ -1167,8 +1314,8 @@ static int apple_aop_mesa_probe(struct platform_device *pdev)
 	 * else changes.
 	 */
 	if (IS_REACHABLE(CONFIG_APPLE_MESA_A9) && dev->of_node &&
-	    !apple_mesa_reset_register(dev->of_node, apple_aop_mesa_sensor_reset, NULL,
-				       mesa)) {
+	    !apple_mesa_reset_register(dev->of_node, apple_aop_mesa_sensor_reset,
+				       apple_aop_mesa_sensor_ready, mesa)) {
 		ret = devm_add_action_or_reset(dev, apple_aop_mesa_reset_unregister, mesa);
 		if (ret)
 			return ret;
