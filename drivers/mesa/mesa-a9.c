@@ -890,6 +890,7 @@ struct mesa_a9_reset_provider {
 	struct list_head list;
 	struct device_node *np;
 	int (*reset)(void *priv);
+	int (*ready)(void *priv);
 	void *priv;
 };
 
@@ -897,7 +898,8 @@ static DEFINE_MUTEX(mesa_a9_reset_lock);
 static LIST_HEAD(mesa_a9_reset_providers);
 
 int apple_mesa_reset_register(struct device_node *np,
-			      int (*reset)(void *priv), void *priv)
+			      int (*reset)(void *priv),
+			      int (*ready)(void *priv), void *priv)
 {
 	struct mesa_a9_reset_provider *p;
 
@@ -908,6 +910,7 @@ int apple_mesa_reset_register(struct device_node *np,
 		return -ENOMEM;
 	p->np = of_node_get(np);
 	p->reset = reset;
+	p->ready = ready;
 	p->priv = priv;
 	mutex_lock(&mesa_a9_reset_lock);
 	list_add(&p->list, &mesa_a9_reset_providers);
@@ -965,6 +968,27 @@ static bool mesa_a9_provider_present(struct mesa_a9 *mesa)
 			present = true;
 	mutex_unlock(&mesa_a9_reset_lock);
 	return present;
+}
+
+/*
+ * Sleeps until the owner of the supplies can take the power cycles of a
+ * session. The owner cannot go away meanwhile: its unregistration waits
+ * for the list's lock.
+ */
+static int mesa_a9_provider_ready(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_reset_provider *p;
+	int ret = -ENODEV;
+
+	mutex_lock(&mesa_a9_reset_lock);
+	list_for_each_entry(p, &mesa_a9_reset_providers, list) {
+		if (p->np == mesa->reset_provider) {
+			ret = p->ready ? p->ready(p->priv) : 0;
+			break;
+		}
+	}
+	mutex_unlock(&mesa_a9_reset_lock);
+	return ret;
 }
 
 /*
@@ -4359,7 +4383,9 @@ static const struct file_operations mesa_a9_match_fops = {
  * the sensor's session up to the commit, in the order the debugfs files
  * arm, power and prepare were used: no calibration, no template command.
  * Everything that can be checked is checked before sepOS boots, because
- * that happens once per boot.
+ * that happens once per boot. That includes the owner of the supplies: a
+ * session whose power cycle came before the owner was ready for it has
+ * stopped at the patch load, which ends this boot's one session.
  */
 static int mesa_a9_boot_session_locked(struct mesa_a9 *mesa)
 {
@@ -4378,8 +4404,16 @@ static int mesa_a9_boot_session_locked(struct mesa_a9 *mesa)
 	if (!mesa_a9_provider_present(mesa))
 		return -ENODEV;
 
-	WRITE_ONCE(mesa->boot_session_step, "sep");
+	WRITE_ONCE(mesa->boot_session_step, "owner");
 	WRITE_ONCE(mesa->boot_session, MESA_A9_BOOT_SESSION_RUNNING);
+	ret = mesa_a9_provider_ready(mesa);
+	/* Nothing was sent or switched: a later write may try again. */
+	if (ret) {
+		WRITE_ONCE(mesa->boot_session, MESA_A9_BOOT_SESSION_IDLE);
+		return ret;
+	}
+
+	WRITE_ONCE(mesa->boot_session_step, "sep");
 	ret = apple_sep_a9_cap0_start();
 	/* No firmware: nothing was sent, a later write may try again. */
 	if (ret == -ENOENT) {

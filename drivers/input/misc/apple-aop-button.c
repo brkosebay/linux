@@ -1167,7 +1167,8 @@ static int apple_aop_mesa_probe(struct platform_device *pdev)
 	 * else changes.
 	 */
 	if (IS_REACHABLE(CONFIG_APPLE_MESA_A9) && dev->of_node &&
-	    !apple_mesa_reset_register(dev->of_node, apple_aop_mesa_sensor_reset, mesa)) {
+	    !apple_mesa_reset_register(dev->of_node, apple_aop_mesa_sensor_reset, NULL,
+				       mesa)) {
 		ret = devm_add_action_or_reset(dev, apple_aop_mesa_reset_unregister, mesa);
 		if (ret)
 			return ret;

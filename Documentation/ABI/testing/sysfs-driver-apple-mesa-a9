@@ -12,14 +12,18 @@ Description:
 		device tree node names, tells it that there is no xART
 		storage service, and runs the sensor's session up to its
 		commit. No calibration is sent, and nothing can be enrolled
-		or matched in this state. The write returns when the
-		sequence has ended, after several seconds, and needs
-		CAP_SYS_RAWIO.
+		or matched in this state. Before any of that the write
+		waits until the owner of the supplies is ready for the
+		sensor's power cycle, which takes up to about ten seconds
+		shortly after boot. The write returns when the sequence has
+		ended, after several seconds more, and needs CAP_SYS_RAWIO.
 
 		It can succeed or fail once per boot. Without the firmware
 		it fails with ENOENT before anything is sent, and may be
 		repeated. Without the owner of the supplies it fails with
-		ENODEV, also before anything is sent.
+		ENODEV, also before anything is sent. A signal during the
+		wait for the owner ends the write the same way, with EINTR
+		unless the write is restarted.
 
 		Reading returns one of:
 
@@ -31,4 +35,4 @@ Description:
 				    for this boot
 		==================  =========================================
 
-		<step> is "sep", "power" or "session".
+		<step> is "owner", "sep", "power" or "session".
