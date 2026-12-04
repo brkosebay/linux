@@ -26,6 +26,19 @@ config APPLE_PMGR_MISC
 
 	  Say 'y' here if you have a Pro/Max/Ultra Apple SoC, an A9 or an A10.
 
+config APPLE_PMGR_PIXEL_CLOCK_TUNING
+	bool "Allow unsupported Apple A9 display refresh tuning"
+	depends on APPLE_PMGR_MISC=y && MFD_SYSCON
+	help
+	  Let the display driver move the A9's pixel clock to a faster source
+	  through the SoC state record, for panel refresh rates above 60 Hz,
+	  and let the touch driver make its own 60 Hz display sync meanwhile.
+	  Nothing changes until the display driver's refresh_tuning parameter
+	  is set and a faster mode is selected. Doing so is unsupported and
+	  taints the kernel.
+
+	  If in doubt, say N.
+
 config APPLE_RTKIT
 	tristate "Apple RTKit co-processor IPC protocol"
 	depends on APPLE_MAILBOX
