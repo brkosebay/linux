@@ -1378,6 +1378,12 @@ struct sep_core_snap {
 #define SEP_BOOT_PAGE SZ_4K /* sep_xnu_cmd: no "aarch64" in the ADT SEP node: 4 KiB pages */
 #define SEP_BOOT_NULL 0x6e756c6c /* sep_xnu_cmd: empty root channel table */
 #define SEP_BOOT_FAULT GENMASK(19, 18) /* sep_stat_cmd: RX under/overflow */
+/*
+ * Under a sepOS the boot loader started, the iPhone 7's TZ0 start register
+ * reads with this bit set above the page index (0x0017c05c for page 0x7c05c).
+ */
+#define SEP_TZ_START_FLAG BIT(20)
+#define SEP_TAKEOVER_ROOT SZ_16K /* the boot loader's root page is an AP page */
 
 struct sep_boot {
 	struct seq_buf log;
@@ -1391,6 +1397,12 @@ struct sep_boot {
 struct sep_a9 {
 	const struct sep_soc_data *soc;
 	struct sep_boot *boot;		/* synchronous cold path, under cfg_lock */
+	/*
+	 * The device tree says the boot loader started sepOS (the
+	 * apple,sepos-* properties): this boot takes that sepOS over and
+	 * never cold boots one.  Constant after probe.
+	 */
+	bool takeover;
 	void *upload;
 	size_t upload_size;
 	bool uploading, upload_failed;
@@ -6615,6 +6627,13 @@ static const struct file_operations sep_dbg_notify_fops = {
 	.read = sep_dbg_notify_read,
 };
 
+static bool sep_dt_takeover(const struct device_node *np)
+{
+	return np && (of_property_present(np, "apple,sepos-started") ||
+		      of_property_present(np, "apple,sepos-boot-rx") ||
+		      of_property_present(np, "apple,sepos-root-shmem"));
+}
+
 /* One SEP per machine. Keep the attempt consumed across driver rebind. */
 static bool sep_boot_attempted;
 
@@ -6780,7 +6799,7 @@ static int sep_boot_capture(struct sep_a9 *sep)
  * stub sets bit 0 when it decides the boot was not a normal one, and sepOS
  * then withholds a hardware key. Read only, for the boot transcript.
  */
-static void sep_boot_log_bpr(struct sep_a9 *sep, const char *when)
+static int sep_boot_read_bpr(struct sep_a9 *sep, const char *when, u32 *val)
 {
 	struct platform_device *pdev = to_platform_device(sep->dev);
 	struct resource *res;
@@ -6788,14 +6807,23 @@ static void sep_boot_log_bpr(struct sep_a9 *sep, const char *when)
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "boot-progress");
 	if (!res)
-		return;
+		return -ENXIO;
 	bpr = ioremap(res->start, resource_size(res));
 	if (!bpr) {
 		seq_buf_printf(&sep->boot->log, "BPR %s: mapping unavailable\n", when);
-		return;
+		return -ENOMEM;
 	}
-	seq_buf_printf(&sep->boot->log, "BPR %s=%08x\n", when, readl(bpr));
+	*val = readl(bpr);
+	seq_buf_printf(&sep->boot->log, "BPR %s=%08x\n", when, *val);
 	iounmap(bpr);
+	return 0;
+}
+
+static void sep_boot_log_bpr(struct sep_a9 *sep, const char *when)
+{
+	u32 val;
+
+	sep_boot_read_bpr(sep, when, &val);
 }
 
 static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
@@ -6817,6 +6845,11 @@ static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 	first = readl(tz);
 	last = readl(tz + 4);
 	locked = readl(tz + 16);
+	if (sep->takeover) {
+		seq_buf_printf(log, "tz0 start=%08x end=%08x lock=%08x\n",
+			       first, last, locked);
+		first &= ~SEP_TZ_START_FLAG;
+	}
 	base = sep->soc->dram_base + ((u64)first << 12);
 	size = last < first ? 0 : ((u64)last - first + 1) << 12;
 	seq_buf_printf(log, "sep xnu: tz0 %s base=%llx size=%llx\n",
@@ -6848,6 +6881,14 @@ static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 	}
 	/* sep_xnu_cmd -> fuse_lock: AP fuse word 1 bit 31, independent of TZ. */
 	v = readl(fuse);
+	if (sep->takeover) {
+		/* Whoever started sepOS set the lock.  Nothing is written here. */
+		seq_buf_printf(log, "AP fuse lock=%08x\n", v);
+		if (v & BIT(31))
+			return 0;
+		seq_buf_puts(log, "stop: AP fuse lock clear under a started sepOS\n");
+		return -EPERM;
+	}
 	if (!(v & BIT(31)))
 		writel(v | BIT(31), fuse);
 	seq_buf_printf(log, "AP fuse lock before=%08x after=%08x\n", v, readl(fuse));
@@ -7043,6 +7084,147 @@ out:
 }
 
 /*
+ * Take over a sepOS the boot loader started (apple,sepos-started).
+ *
+ * The SEP's boot ROM is gone and sepOS has its root page, so none of the
+ * cold boot's messages may be sent: this function sends nothing at all and
+ * writes no register.  It checks that the hardware is in the state such a
+ * boot leaves (mailbox empty, Boot Progress Register without the "not a
+ * normal boot" bit, TZ0 and the AP fuses locked, the root page away from
+ * Linux and from TZ0) and then hands the words sepOS sent while it started,
+ * which the boot loader took out of the mailbox and put into
+ * apple,sepos-boot-rx, to the receive path as if the mailbox had delivered
+ * them.  The endpoint table, the captured xART query and the transcript
+ * are then what a cold boot leaves, without the boot ROM's replies.
+ *
+ * The root page stays with sepOS for good.  The driver never looks at the
+ * page again after a boot (the cold boot leaks its own for the same reason),
+ * so adopting it means making sure Linux cannot own it.
+ *
+ * Any doubt stops here.  There is no way back to a cold boot from this path.
+ */
+static int sep_a9_take_over(struct sep_a9 *sep)
+{
+	struct device_node *np = sep->dev->of_node;
+	struct sep_boot *b = sep->boot;
+	u64 tz_base = 0, tz_size = 0, root_pa = 0;
+	u32 rx, snd, bpr, marker;
+	bool booted = false;
+	u64 *words;
+	void *root;
+	int ret, n, i;
+
+	lockdep_assert_held(&sep->cfg_lock);
+	seq_buf_puts(&b->log, "take-over: the boot loader started sepOS; no boot ROM message, image or root page is sent\n");
+	if (sep->running || sep->armed_once || sep->rx_count || sep->tx_count) {
+		seq_buf_puts(&b->log, "stop: existing mailbox owner or traffic\n");
+		return -EBUSY;
+	}
+	ret = sep_boot_power(sep);
+	if (ret)
+		return ret;
+	/* The three properties only come together. */
+	if (!of_property_read_bool(np, "apple,sepos-started")) {
+		seq_buf_puts(&b->log, "stop: apple,sepos-boot-rx or apple,sepos-root-shmem without apple,sepos-started\n");
+		return -EINVAL;
+	}
+	n = of_property_count_u64_elems(np, "apple,sepos-boot-rx");
+	if (n < 1 || n > SEP_BOOT_RING) {
+		seq_buf_printf(&b->log, "stop: apple,sepos-boot-rx missing, empty, too long or not 64-bit words (%d)\n",
+			       n);
+		return -EINVAL;
+	}
+	if (of_property_read_u64(np, "apple,sepos-root-shmem", &root_pa)) {
+		seq_buf_puts(&b->log, "stop: apple,sepos-root-shmem missing or not one 64-bit address\n");
+		return -EINVAL;
+	}
+	if (of_property_match_string(np, "reg-names", "tz") < 0 ||
+	    of_property_match_string(np, "reg-names", "fuse-lock") < 0 ||
+	    of_property_match_string(np, "reg-names", "boot-progress") < 0) {
+		seq_buf_puts(&b->log, "stop: take-over needs the SEP's tz, fuse-lock and boot-progress registers in the device tree\n");
+		return -ENODEV;
+	}
+	ret = sep_boot_stat(sep, "preflight", &snd, &rx);
+	if (ret || !(snd & rx & SEP_MBOX_STS_EMPTY)) {
+		seq_buf_puts(&b->log, "stop: mailbox not empty or faulted; the boot loader must leave it drained\n");
+		return ret ?: -EBUSY;
+	}
+	ret = sep_boot_read_bpr(sep, "before take-over", &bpr);
+	if (ret) {
+		seq_buf_puts(&b->log, "stop: Boot Progress Register unreadable\n");
+		return ret;
+	}
+	if (bpr & BIT(0)) {
+		seq_buf_puts(&b->log, "stop: BPR bit 0 set; this sepOS did not take a normal boot\n");
+		return -EPERM;
+	}
+	ret = sep_boot_tz(sep, &tz_base, &tz_size);
+	if (ret)
+		return ret;
+
+	if (!IS_ALIGNED(root_pa, SEP_BOOT_PAGE) || upper_32_bits(root_pa >> 12) ||
+	    region_intersects(root_pa, SEP_TAKEOVER_ROOT, IORESOURCE_SYSTEM_RAM,
+			      IORES_DESC_NONE) != REGION_DISJOINT ||
+	    (root_pa < tz_base + tz_size && root_pa + SEP_TAKEOVER_ROOT > tz_base)) {
+		seq_buf_printf(&b->log, "stop: root shmem pa=%llx unusable: misaligned, inside Linux system RAM or inside TZ0\n",
+			       root_pa);
+		return -ERANGE;
+	}
+	root = memremap(root_pa, SEP_BOOT_PAGE, MEMREMAP_WB);
+	if (!root) {
+		seq_buf_printf(&b->log, "stop: cannot map root shmem pa=%llx\n", root_pa);
+		return -ENOMEM;
+	}
+	marker = get_unaligned_le32(root);
+	memunmap(root);
+	seq_buf_printf(&b->log, "root shmem adopted: pa=%llx word=%08x\n", root_pa, marker);
+	if (marker != SEP_BOOT_NULL)
+		seq_buf_puts(&b->log, "note: the root page does not begin with the empty channel table\n");
+
+	words = kcalloc(n, sizeof(*words), GFP_KERNEL);
+	if (!words)
+		return -ENOMEM;
+	ret = of_property_read_u64_array(np, "apple,sepos-boot-rx", words, n);
+	if (ret) {
+		seq_buf_printf(&b->log, "stop: apple,sepos-boot-rx unreadable (%d)\n", ret);
+		goto out;
+	}
+	/* Nothing is recorded before every word has been looked at. */
+	for (i = 0; i < n; i++) {
+		u8 ep = SEP_MSG_GET_EP(words[i]);
+
+		if (ep == 0xff) {
+			seq_buf_printf(&b->log, "stop: boot ROM word %016llx in apple,sepos-boot-rx\n",
+				       words[i]);
+			ret = -EPROTO;
+			goto out;
+		}
+		booted |= !ep && SEP_MSG_GET_OP(words[i]) == 0x0d;
+	}
+	if (!booted) {
+		seq_buf_puts(&b->log, "stop: apple,sepos-boot-rx lacks sepOS's boot notification\n");
+		ret = -EPROTO;
+		goto out;
+	}
+	seq_buf_printf(&b->log, "take-over: %d words from apple,sepos-boot-rx, as the mailbox would have delivered them\n",
+		       n);
+	mutex_lock(&sep->lock);
+	for (i = 0; i < n; i++)
+		sep_rx_word(sep, b, words[i]);
+	mutex_unlock(&sep->lock);
+	seq_buf_puts(&b->log, "sep xnu: SEPOS BOOTED before Linux, taken over\n");
+	sep_boot_log_bpr(sep, "after take-over");
+	/* The mailbox itself is watched as after a cold boot: nothing may come. */
+	ret = sep_boot_capture(sep);
+	if (!ret)
+		ret = sep_boot_stat(sep, "sep stat:", &snd, &rx);
+	b->discovered = !ret;
+out:
+	kfree(words);
+	return ret;
+}
+
+/*
  * An optional passive hold before the wake message.  The bring-up this driver was developed with
  * waited 65 s here; on an iPad 5 (j71t) the wake works with no hold at all, so the default is none.
  * The parameter stays for boards where that has not been measured.
@@ -7195,7 +7377,11 @@ static bool sep_boot_go(const char __user *buf, size_t count)
 	       !memcmp(cmd, "go", 2) && (count == 2 || cmd[2] == '\n');
 }
 
-/* The one cold boot of this Linux boot, with the image in sep->upload. */
+/*
+ * The one sepOS boot of this Linux boot: a cold boot with the image in
+ * sep->upload, or the take-over of a sepOS the boot loader started.  The
+ * device tree decides which; neither replaces the other after a failure.
+ */
 static int sep_boot_run(struct sep_a9 *sep)
 {
 	char *log;
@@ -7218,7 +7404,10 @@ static int sep_boot_run(struct sep_a9 *sep)
 	seq_buf_init(&sep->boot->log, log, SZ_256K);
 	sep_boot_attempted = true;
 	__module_get(THIS_MODULE); /* preserve one-shot state in modular builds */
-	ret = sep_a9_cold_boot(sep);
+	if (sep->takeover)
+		ret = sep_a9_take_over(sep);
+	else
+		ret = sep_a9_cold_boot(sep);
 	seq_buf_printf(&sep->boot->log, "boot result=%d\n", ret);
 	vfree(sep->upload);
 	sep->upload = NULL;
@@ -7271,12 +7460,13 @@ static const struct file_operations sep_boot_wake_fops = {
 /*
  * The capability-0 session, started by the kernel.
  *
- * sepOS is cold booted with the firmware the device tree names, woken, and
- * told that the AP offers no xART service (capability 0): from then on its
- * xART app answers every storage request itself and never asks the AP to
- * read or write a store.  The biometric endpoint is then initialized, which
- * is all the Touch ID sensor's session needs.  Nothing here opens a store,
- * and once this path has started, the debugfs files that could do so refuse
+ * sepOS is cold booted with the firmware the device tree names (or, where
+ * the boot loader started it, taken over as it is), woken, and told that
+ * the AP offers no xART service (capability 0): from then on its xART app
+ * answers every storage request itself and never asks the AP to read or
+ * write a store.  The biometric endpoint is then initialized, which is all
+ * the Touch ID sensor's session needs.  Nothing here opens a store, and
+ * once this path has started, the debugfs files that could do so refuse
  * for the rest of the boot.
  *
  * Every step is the one the bring-up tooling ran through debugfs, with its
@@ -7335,8 +7525,11 @@ static int sep_cap0_check_boot(struct sep_a9 *sep, u8 *xarm_ep, u8 *xarm_tag)
 
 	if (!b->booted || !b->discovered || b->count > SEP_BOOT_RING)
 		return -EIO;
-	/* Five boot ROM words, the cntl word, the notice and the query. */
-	if (b->count != 8 + 2 * soc->cap0_n_eps)
+	/*
+	 * Five boot ROM words, the cntl word, the notice and the query.  A
+	 * sepOS the boot loader started comes without the boot ROM's words.
+	 */
+	if (b->count != (sep->takeover ? 3 : 8) + 2 * soc->cap0_n_eps)
 		return -EPROTO;
 	for (i = 0; i < b->count; i++)
 		notices += b->ring[i] == SEP_MSG(0, 0, 0x10, 0, 0);
@@ -7402,7 +7595,7 @@ static int sep_cap0_run(struct sep_a9 *sep, const struct firmware *fw,
 	lockdep_assert_held(&sep->cfg_lock);
 
 	*step = "preconditions";
-	if (!fw->size || fw->size > SEP_BOOT_MAX_FW)
+	if (!sep->takeover && (!fw->size || fw->size > SEP_BOOT_MAX_FW))
 		return -EFBIG;
 	if (sep_boot_attempted)
 		return -EALREADY;
@@ -7420,13 +7613,17 @@ static int sep_cap0_run(struct sep_a9 *sep, const struct firmware *fw,
 	if (ret)
 		return ret;
 
-	*step = "cold boot";
-	sep->upload = vmalloc(fw->size);
-	if (!sep->upload)
-		return -ENOMEM;
-	memcpy(sep->upload, fw->data, fw->size);
-	sep->upload_size = fw->size;
-	sep->upload_failed = false;
+	if (sep->takeover) {
+		*step = "take-over";
+	} else {
+		*step = "cold boot";
+		sep->upload = vmalloc(fw->size);
+		if (!sep->upload)
+			return -ENOMEM;
+		memcpy(sep->upload, fw->data, fw->size);
+		sep->upload_size = fw->size;
+		sep->upload_failed = false;
+	}
 	ret = sep_boot_run(sep);
 	if (ret)
 		return ret;
@@ -7531,14 +7728,19 @@ static int sep_cap0_run(struct sep_a9 *sep, const struct firmware *fw,
  * Nothing is sent to the SEP when the image is missing or a precondition
  * fails.  May be called once per boot; sleeps for several seconds.
  *
+ * Where the device tree says that the boot loader started sepOS
+ * (apple,sepos-started), that sepOS is taken over in place of the cold boot.
+ * No image is loaded, and a take-over that stops is never followed by a
+ * cold boot.
+ *
  * Return: 0, -ENOENT without a firmware name or image, -EOPNOTSUPP on a SEP
- * whose boot table is not known, -EALREADY after any earlier cold boot, or
- * the error of the step that stopped the sequence.
+ * whose boot table is not known, -EALREADY after any earlier cold boot or
+ * take-over, or the error of the step that stopped the sequence.
  */
 int apple_sep_a9_cap0_start(void)
 {
 	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
-	const struct firmware *fw;
+	const struct firmware *fw = NULL;
 	const char *name, *step = "";
 	int ret;
 
@@ -7546,17 +7748,22 @@ int apple_sep_a9_cap0_start(void)
 		return -ENODEV;
 	if (!sep->soc->cap0_eps)
 		return -EOPNOTSUPP;
-	if (device_property_read_string(sep->dev, "firmware-name", &name))
-		return -ENOENT;
-	ret = firmware_request_nowarn(&fw, name, sep->dev);
-	if (ret) {
-		dev_info(sep->dev, "capability-0 session: no firmware %s (%d), nothing sent\n",
-			 name, ret);
-		return -ENOENT;
+	if (!sep->takeover) {
+		if (device_property_read_string(sep->dev, "firmware-name", &name))
+			return -ENOENT;
+		ret = firmware_request_nowarn(&fw, name, sep->dev);
+		if (ret) {
+			dev_info(sep->dev, "capability-0 session: no firmware %s (%d), nothing sent\n",
+				 name, ret);
+			return -ENOENT;
+		}
 	}
 
 	mutex_lock(&sep->cfg_lock);
 	ret = sep_cap0_run(sep, fw, &step);
+	/* Whether the session left the taken-over sepOS's boot state alone. */
+	if (sep->takeover && sep->boot)
+		sep_boot_log_bpr(sep, "after session");
 	mutex_unlock(&sep->cfg_lock);
 	release_firmware(fw);
 	if (ret)
@@ -7633,6 +7840,14 @@ static int sep_probe(struct platform_device *pdev)
 
 	sep->dev = &pdev->dev;
 	sep->soc = device_get_match_data(sep->dev) ?: &sep_s800x;
+	/*
+	 * Documentation/devicetree/bindings/soc/apple/apple,sep.yaml: a boot
+	 * loader that started sepOS sets apple,sepos-started and passes what
+	 * sepOS sent (apple,sepos-boot-rx) and its root page
+	 * (apple,sepos-root-shmem).  Any one of them rules a cold boot out; an
+	 * incomplete set stops the take-over.
+	 */
+	sep->takeover = sep_dt_takeover(sep->dev->of_node);
 	mutex_init(&sep->lock);
 	mutex_init(&sep->tx_lock);
 	mutex_init(&sep->cfg_lock);
@@ -7696,6 +7911,8 @@ static int sep_probe(struct platform_device *pdev)
 
 	dev_info(&pdev->dev, "mailbox at %px (sep %px), unarmed\n", sep->mbox,
 		 sep->base);
+	if (sep->takeover)
+		dev_info(&pdev->dev, "the boot loader started sepOS: take-over only, no cold boot\n");
 	dev_info(&pdev->dev, "tx: one 64-bit store per message to +0x%x (writeq)\n",
 		 SEP_MBOX_OFFSET + SEP_MBOX_SND);
 	dev_info(&pdev->dev, "rx: one 64-bit load per message from +0x%x (readq, nonempty only)\n",
@@ -7805,7 +8022,8 @@ MODULE_PARM_DESC(enable, "Probe the A9 SEP mailbox (default: off)");
 
 /*
  * A SEP node that is enabled and names the firmware to boot is the opt-in:
- * such a board wants sepOS started by Linux.  The probe itself still only
+ * such a board wants sepOS started by Linux.  So is one whose boot loader
+ * started sepOS.  The probe itself still only
  * reads, and only while the power domain is on.
  */
 static bool __init sep_dt_enabled(void)
@@ -7815,7 +8033,8 @@ static bool __init sep_dt_enabled(void)
 
 	for_each_matching_node(np, sep_of_match) {
 		if (of_device_is_available(np) &&
-		    of_property_present(np, "firmware-name")) {
+		    (of_property_present(np, "firmware-name") ||
+		     sep_dt_takeover(np))) {
 			enabled = true;
 			of_node_put(np);
 			break;
