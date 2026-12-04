@@ -32,6 +32,15 @@ config ARM_APPLE_SOC_CPUFREQ
 	  This adds the CPUFreq driver for Apple Silicon machines
 	  (e.g. Apple M1).
 
+config ARM_APPLE_SOC_CPUFREQ_TUNING
+	bool "Allow unsupported Apple A9 CPU clock and voltage tuning"
+	depends on ARM_APPLE_SOC_CPUFREQ && THERMAL
+	help
+	  Expose the j71t CPU boost and undervolt parameters. Both default to
+	  zero. A nonzero setting is unsupported and taints the kernel.
+
+	  If in doubt, say N.
+
 config ARM_ARMADA_37XX_CPUFREQ
 	tristate "Armada 37xx CPUFreq support"
 	depends on ARCH_MVEBU || COMPILE_TEST

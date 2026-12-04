@@ -148,7 +148,8 @@ static void pvr_apple_stat_show(struct seq_file *s, const char *name, const stru
 /* Ask Fender for power state @state and wait until it reports it */
 int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state)
 {
-	u32 slot = state == 4 && apple->gpu_uv_offset ? 5 : state;
+	u32 slot = IS_ENABLED(CONFIG_DRM_POWERVR_APPLE_TUNING) &&
+		   state == 4 && apple->gpu_uv_offset ? 5 : state;
 	u32 val;
 	int err;
 
@@ -337,7 +338,8 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 	if (IS_ERR(opp))
 		return;
 	apple->perf_state_max = dev_pm_opp_get_level(opp);
-	if (!pvr_apple_perf_state && apple->chip == &pvr_apple_chip_s8003)
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_APPLE_TUNING) && !pvr_apple_perf_state &&
+	    apple->chip == &pvr_apple_chip_s8003)
 		pvr_apple_s8003_oc_init(apple, opp);
 	dev_pm_opp_put(opp);
 	dev_dbg(dev, "OPP table: %d states, %lu..%lu Hz (states %u..%u)\n",
@@ -382,7 +384,8 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	dev_pm_opp_put(opp);
 
 	/* Firmware starts at the stock top state, including on resume. */
-	profile.initial_freq = apple->gpu_oc_mhz ? 723000000 : freq;
+	profile.initial_freq = IS_ENABLED(CONFIG_DRM_POWERVR_APPLE_TUNING) &&
+			       apple->gpu_oc_mhz ? 723000000 : freq;
 	apple->ondemand_data.upthreshold = PVR_APPLE_DEVFREQ_UPTHRESHOLD;
 	apple->ondemand_data.downdifferential = PVR_APPLE_DEVFREQ_DOWNDIFFERENTIAL;
 	apple->stat_since = ktime_get();
@@ -410,7 +413,7 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 		if (IS_ERR(cdev))
 			dev_warn(dev, "GPU is not a cooling device: %pe\n", cdev);
 		else if (!devm_add_action_or_reset(dev, pvr_apple_cooling_unregister, cdev) &&
-			 apple->gpu_oc_mhz)
+			 IS_ENABLED(CONFIG_DRM_POWERVR_APPLE_TUNING) && apple->gpu_oc_mhz)
 			pvr_apple_s8003_oc_monitor(apple);
 	}
 }
