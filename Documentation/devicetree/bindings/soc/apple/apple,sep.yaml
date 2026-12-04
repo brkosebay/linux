@@ -65,6 +65,13 @@ properties:
       - const: root
       - const: tz0
 
+  firmware-name:
+    maxItems: 1
+    description:
+      The sepOS image the AP boots the SEP with, as Apple's boot ROM takes
+      it, an IMG4 that holds the device's own ticket. The image is personal
+      to one device and is installed from that device's own iOS.
+
 required:
   - compatible
   - reg
