@@ -1,0 +1,34 @@
+What:		/sys/bus/spi/devices/.../session
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		(RW) The Touch ID sensor's session of this boot, on boards
+		where another device owns the sensor's supplies (the iPhone 7,
+		whose Home button works only once the sensor runs the patch
+		that the Secure Enclave hands out).
+
+		Writing "start" boots sepOS with the firmware the SEP's
+		device tree node names, tells it that there is no xART
+		storage service, and runs the sensor's session up to its
+		commit. No calibration is sent, and nothing can be enrolled
+		or matched in this state. The write returns when the
+		sequence has ended, after several seconds, and needs
+		CAP_SYS_RAWIO.
+
+		It can succeed or fail once per boot. Without the firmware
+		it fails with ENOENT before anything is sent, and may be
+		repeated. Without the owner of the supplies it fails with
+		ENODEV, also before anything is sent.
+
+		Reading returns one of:
+
+		==================  =========================================
+		idle                not started in this boot
+		running <step>      in progress
+		ready               the sensor is patched and committed
+		failed <step> <n>   stopped at <step> with error <n>; final
+				    for this boot
+		==================  =========================================
+
+		<step> is "sep", "power" or "session".

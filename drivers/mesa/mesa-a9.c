@@ -79,6 +79,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -674,6 +675,13 @@ static const struct mesa_variant mesa_t8010 = {
 	.sanddollar = true,
 };
 
+enum mesa_a9_boot_session {
+	MESA_A9_BOOT_SESSION_IDLE,
+	MESA_A9_BOOT_SESSION_RUNNING,
+	MESA_A9_BOOT_SESSION_READY,
+	MESA_A9_BOOT_SESSION_FAILED,
+};
+
 struct mesa_a9 {
 	const struct mesa_variant *variant;
 	u32 on_gap_us, off_gap_us, on_delay_ms;
@@ -699,6 +707,10 @@ struct mesa_a9 {
 
 	bool armed;
 	bool arm_used;			/* arm is one-way per boot */
+	/* The session started through sysfs: one attempt per boot. */
+	enum mesa_a9_boot_session boot_session;
+	const char *boot_session_step;
+	int boot_session_ret;
 	bool powered;
 	bool vdd_1v8_on;
 	bool vdd_3v0_on;
@@ -939,6 +951,20 @@ static int mesa_a9_provider_reset(struct mesa_a9 *mesa)
 	}
 	mutex_unlock(&mesa_a9_reset_lock);
 	return ret;
+}
+
+/* Whether the owner of the supplies is there, without asking it for anything. */
+static bool mesa_a9_provider_present(struct mesa_a9 *mesa)
+{
+	struct mesa_a9_reset_provider *p;
+	bool present = false;
+
+	mutex_lock(&mesa_a9_reset_lock);
+	list_for_each_entry(p, &mesa_a9_reset_providers, list)
+		if (p->np == mesa->reset_provider)
+			present = true;
+	mutex_unlock(&mesa_a9_reset_lock);
+	return present;
 }
 
 /*
@@ -4324,6 +4350,125 @@ static const struct file_operations mesa_a9_match_fops = {
 	.write = mesa_a9_match_write,
 };
 
+/*
+ * The session a boot needs when nobody is going to enrol or match a finger:
+ * the Home button of the iPhone 7 works only after the patched sensor has
+ * reported its reset as complete, and the patch comes from the SEP.
+ *
+ * One write starts sepOS without an xART service (capability 0) and runs
+ * the sensor's session up to the commit, in the order the debugfs files
+ * arm, power and prepare were used: no calibration, no template command.
+ * Everything that can be checked is checked before sepOS boots, because
+ * that happens once per boot.
+ */
+static int mesa_a9_boot_session_locked(struct mesa_a9 *mesa)
+{
+	int ret;
+
+	ret = mesa_a9_may_mutate();
+	if (ret)
+		return ret;
+	if (mesa->boot_session != MESA_A9_BOOT_SESSION_IDLE)
+		return -EALREADY;
+	if (!mesa->mode_supported || mesa->arm_used ||
+	    mesa->session_attempted || mesa->patch_attempted ||
+	    mesa->calibration_attempted || mesa->calibration_buf)
+		return -EBUSY;
+	/* Without the owner of the supplies the power cycle cannot happen. */
+	if (!mesa_a9_provider_present(mesa))
+		return -ENODEV;
+
+	WRITE_ONCE(mesa->boot_session_step, "sep");
+	WRITE_ONCE(mesa->boot_session, MESA_A9_BOOT_SESSION_RUNNING);
+	ret = apple_sep_a9_cap0_start();
+	/* No firmware: nothing was sent, a later write may try again. */
+	if (ret == -ENOENT) {
+		WRITE_ONCE(mesa->boot_session, MESA_A9_BOOT_SESSION_IDLE);
+		return ret;
+	}
+	if (ret)
+		goto out;
+
+	WRITE_ONCE(mesa->boot_session_step, "power");
+	mesa->arm_used = true;
+	mesa->armed = true;
+	ret = mesa_a9_power_on_locked(mesa);
+	if (ret)
+		goto out;
+
+	WRITE_ONCE(mesa->boot_session_step, "session");
+	ret = mesa_a9_prepare_session_locked(mesa, true);
+	if (!ret && (mesa->session_result || !mesa->session_commit_complete ||
+		     !READ_ONCE(mesa->patch_loaded)))
+		ret = -EIO;
+out:
+	WRITE_ONCE(mesa->boot_session_ret, ret);
+	WRITE_ONCE(mesa->boot_session, ret ? MESA_A9_BOOT_SESSION_FAILED :
+					     MESA_A9_BOOT_SESSION_READY);
+	if (ret)
+		dev_err(mesa->dev, "boot session: stopped at %s: %d\n",
+			mesa->boot_session_step, ret);
+	else
+		dev_info(mesa->dev, "boot session: sensor patched and committed, patch version %u\n",
+			 mesa->patch_version);
+	return ret;
+}
+
+static ssize_t session_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	int ret;
+
+	if (!sysfs_streq(buf, "start"))
+		return -EINVAL;
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_boot_session_locked(mesa);
+	mutex_unlock(&mesa->lock);
+	return ret ? ret : count;
+}
+
+static ssize_t session_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+
+	switch (READ_ONCE(mesa->boot_session)) {
+	case MESA_A9_BOOT_SESSION_IDLE:
+		return sysfs_emit(buf, "idle\n");
+	case MESA_A9_BOOT_SESSION_RUNNING:
+		return sysfs_emit(buf, "running %s\n",
+				  READ_ONCE(mesa->boot_session_step));
+	case MESA_A9_BOOT_SESSION_READY:
+		return sysfs_emit(buf, "ready\n");
+	default:
+		return sysfs_emit(buf, "failed %s %d\n",
+				  READ_ONCE(mesa->boot_session_step),
+				  READ_ONCE(mesa->boot_session_ret));
+	}
+}
+static DEVICE_ATTR_RW(session);
+
+static struct attribute *mesa_a9_attrs[] = {
+	&dev_attr_session.attr,
+	NULL
+};
+
+/* Only where the supplies have an owner that announces the power cycle. */
+static umode_t mesa_a9_attr_visible(struct kobject *kobj,
+				    struct attribute *attr, int n)
+{
+	struct mesa_a9 *mesa = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return mesa && mesa->reset_provider ? attr->mode : 0;
+}
+
+static const struct attribute_group mesa_a9_group = {
+	.attrs = mesa_a9_attrs,
+	.is_visible = mesa_a9_attr_visible,
+};
+__ATTRIBUTE_GROUPS(mesa_a9);
+
 static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
 {
 	mesa->dbg = debugfs_create_dir("mesa-a9", NULL);
@@ -4556,6 +4701,7 @@ static struct spi_driver mesa_a9_driver = {
 	.driver = {
 		.name = "mesa-a9",
 		.of_match_table = mesa_a9_of_match,
+		.dev_groups = mesa_a9_groups,
 	},
 };
 
