@@ -70,6 +70,11 @@ static unsigned int pvr_apple_poll_us = 100;
 module_param_named(apple_poll_us, pvr_apple_poll_us, uint, 0644);
 MODULE_PARM_DESC(apple_poll_us, "Apple A10: microseconds between job completion checks (default 100)");
 
+static bool pvr_apple_irq_poll_opt;
+module_param_named(apple_irq_poll_opt, pvr_apple_irq_poll_opt, bool, 0644);
+MODULE_PARM_DESC(apple_irq_poll_opt,
+		 "Apple: skip immediate poll on submit and 100 us fast-poll rearm after IRQ retire (default 0)");
+
 /*
  * With the firmware's interrupt taken, checks stay apple_poll_us apart for
  * this long after the firmware announced a completion: the stamps and ring
@@ -1900,6 +1905,13 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 	 */
 	if (apple->chip->events)
 		apple->chip->events(apple);
+	/*
+	 * When an IRQ check already retired jobs, the stamp event events()
+	 * just drained belongs to those jobs: do not lock poll_timer into
+	 * 100 us fast-polling for the next 1 ms while later jobs run.
+	 */
+	if (retired && irq_on && READ_ONCE(pvr_apple_irq_poll_opt))
+		WRITE_ONCE(apple->fast_until, 0);
 
 	if (!pending || READ_ONCE(apple->stopping))
 		return;
@@ -2160,6 +2172,7 @@ static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr
 					     s64 irqs_before)
 {
 	bool kick_poll = true, saw_irq = false;
+	bool irq_on, was_idle;
 
 	if (seq < 0) {
 		kfree(fence);
@@ -2170,11 +2183,13 @@ static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr
 	/* One reference for the pending list, one for the caller */
 	dma_fence_get(&fence->base);
 	spin_lock_irq(&apple->fence_lock);
+	was_idle = !apple->fw_irq_on;
 	if (!apple->busy_since)
 		apple->busy_since = ktime_get();
 	apple->poll_us = 0;
 	list_add_tail(&fence->node, &apple->pending[engine]);
 	pvr_apple_fw_irq_set_locked(apple, true);
+	irq_on = apple->fw_irq_on;
 	if (READ_ONCE(apple->fw_events_active) && apple->chip->irq_poll_us) {
 		u32 done = pvr_apple_engine_done(apple, engine);
 
@@ -2197,8 +2212,17 @@ static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr
 	spin_unlock_irq(&apple->fence_lock);
 	if (saw_irq)
 		pvr_apple_firmware_progress(apple);
-	if (kick_poll)
+	if (kick_poll && irq_on && READ_ONCE(pvr_apple_irq_poll_opt)) {
+		if (was_idle || !hrtimer_active(&apple->poll_timer)) {
+			unsigned int us = apple->chip->poll_us ? apple->chip->poll_us(apple) :
+								 apple->chip->irq_poll_us;
+
+			hrtimer_start(&apple->poll_timer, us_to_ktime(max(us, 10U)),
+				      HRTIMER_MODE_REL);
+		}
+	} else if (kick_poll) {
 		pvr_apple_firmware_event(apple);
+	}
 	return &fence->base;
 }
 
