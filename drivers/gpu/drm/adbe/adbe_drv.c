@@ -4,9 +4,10 @@
  *
  * iBoot leaves the panel link (eDP on the iPads, MIPI DSI on the A8 iPod
  * touch and iPhone), the panel and the timing generator running.
- * This driver adopts that mode and never programs timings or clocks; it
+ * This driver adopts that mode and never programs timings; it
  * trains the link only after a sleep with the panel off (see below), with the
- * boot loader's link settings. It offers one XRGB8888 primary plane. A new
+ * boot loader's link settings. The pixel clock stays as well, except with the
+ * unsupported refresh tuning at the end of this comment. It offers one XRGB8888 primary plane. A new
  * framebuffer reaches the pipe through the ADP parameter FIFO, which holds
  * the packet until the next frame boundary and applies it there; the pipe
  * then raises the "packet applied" status bit, which completes the page flip.
@@ -64,9 +65,23 @@
  * shows its colours whatever its X byte holds. No blend mode ignores the
  * alpha byte of a blended layer, so the overlay takes no XRGB. The overlay
  * needs scanout in bypass.
+ *
+ * Refresh tuning (DRM_APPLE_ADBE_REFRESH_TUNING and refresh_tuning=1, both
+ * off by default, unsupported): the timing generator keeps its timings and
+ * the pixel clock moves to a faster source, which the PMGR driver does
+ * through the SoC state record. Each source that is running becomes one more
+ * mode of the connector, offered only while the panel reports a locked
+ * 4-lane 2.7 Gb/s link, which a stock boot loader never trains. The clock
+ * changes in the CRTC enable of a modeset, with the pipe parked; the frame
+ * rate, the link and a parameter packet are then checked, and a miss puts
+ * the stock clock back. Sleep, shutdown and unbind return to the stock
+ * clock. The touch controller's display sync is the timing generator's frame
+ * toggle, so above the stock rate the touch driver makes its own from the
+ * frame boundaries reported here (linux/soc/apple/display-sync.h).
  */
 
 #include <linux/aperture.h>
+#include <linux/atomic.h>
 #include <linux/apple-dart.h>
 #include <linux/backlight.h>
 #include <linux/console.h>
@@ -74,6 +89,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/gcd.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
 #include <linux/interrupt.h>
@@ -81,6 +97,8 @@
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/ktime.h>
+#include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -91,7 +109,10 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/rcupdate.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/display-sync.h>
+#include <linux/soc/apple/pmgr-pixel-clock.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -218,6 +239,16 @@
 #define ADP_ST_APPLIED		BIT(10)
 #define ADP_ST_DONE		(ADP_ST_SYNCED | ADP_ST_APPLIED)
 #define ADP_ST_ERRORS		0xa42	/* OutUnder, PFAlign, PFOver, RdErr */
+
+/*
+ * Timing generator ("disp-a" window), read only: active size, front porch,
+ * sync width and back porch, each horizontal in [15:0] and vertical in
+ * [31:16] (the words iBoot and iOS's setTimings write).
+ */
+#define TGEN_ACTIVE		0x0c
+#define TGEN_FRONT		0x10
+#define TGEN_SYNC		0x14
+#define TGEN_BACK		0x18
 
 /*
  * Parameter FIFO packets: a preamble (bit 31, armed bit 30, word count in
@@ -485,7 +516,27 @@ struct adbe {
 	u32 boot_base1;
 	u32 boot_stride1;
 	u32 saved_inten;
+	int irq;
 	bool vbl_enabled;
+	/* A sync client wants every frame boundary; with vbl_enabled under inten_lock. */
+	bool sync_vbi;
+	spinlock_t inten_lock;
+
+	/* What became of the page flips, for the flip_stats attribute. */
+	atomic_t st_kick, st_applied, st_fallback, st_timeout, st_busy;
+	atomic_t st_mismatch, st_vbi;
+	u32 kick_base;		/* under drm.event_lock */
+
+	/*
+	 * Refresh tuning. The timings are the timing generator's own; hz is 0
+	 * until the pixel clock sources have been read.
+	 */
+	void __iomem *tgen;
+	u16 hfp, hsw, hbp, vfp, vsw, vbp;
+	unsigned long stock_hz, cur_hz;
+	unsigned long rates[APPLE_PMGR_PIXEL_RATES];
+	unsigned int nrates;
+	struct mutex rate_lock;
 
 	/* Staged by the plane update, pushed by the CRTC flush. */
 	u32 next_base;
@@ -919,6 +970,106 @@ static void adbe_send_event(struct adbe *adbe,
 	drm_crtc_vblank_put(&adbe->crtc);
 }
 
+/* Caller holds inten_lock. */
+static void adbe_write_inten(struct adbe *adbe)
+{
+	u32 inten = adbe->saved_inten;
+
+	if (adbe->vbl_enabled)
+		inten |= ADBE_INTEN_VBLANK;
+	if (adbe->sync_vbi)
+		inten |= ADP_ST_VBI;
+	writel(inten, adbe->regs + ADP_INTEN);
+}
+
+#ifdef CONFIG_DRM_APPLE_ADBE_REFRESH_TUNING
+/*
+ * The display sync client (the touch driver) and the rate it was last told.
+ * adbe_sync_lock orders registration against rate changes; the frame
+ * boundary path reads the client under RCU.
+ */
+static DEFINE_MUTEX(adbe_sync_lock);
+static struct apple_display_sync_client __rcu *adbe_sync_client;
+static struct adbe *adbe_sync_dev;
+static u32 adbe_sync_num = 1, adbe_sync_den = 1, adbe_sync_frame_ns;
+
+static void adbe_sync_vblank(void)
+{
+	struct apple_display_sync_client *client;
+
+	rcu_read_lock();
+	client = rcu_dereference(adbe_sync_client);
+	if (client)
+		client->vblank(client, ktime_get());
+	rcu_read_unlock();
+}
+
+/* Caller holds adbe_sync_lock. Frame boundary interrupts for the client. */
+static void adbe_sync_vbi(struct adbe *adbe, bool on)
+{
+	unsigned long flags;
+
+	if (!adbe)
+		return;
+	spin_lock_irqsave(&adbe->inten_lock, flags);
+	if (on && !adbe->sync_vbi && !adbe->vbl_enabled)
+		writel(ADP_ST_VBI, adbe->regs + ADP_STATUS);
+	WRITE_ONCE(adbe->sync_vbi, on);
+	adbe_write_inten(adbe);
+	spin_unlock_irqrestore(&adbe->inten_lock, flags);
+	if (!on)
+		synchronize_irq(adbe->irq);
+}
+
+/* Tell the client the rate: @num 0 while the pixel clock is being changed. */
+static void adbe_sync_rate(struct adbe *adbe, u32 num, u32 den, u32 frame_ns)
+{
+	struct apple_display_sync_client *client;
+
+	guard(mutex)(&adbe_sync_lock);
+	adbe_sync_num = num;
+	adbe_sync_den = den;
+	adbe_sync_frame_ns = frame_ns;
+	client = rcu_dereference_protected(adbe_sync_client,
+					   lockdep_is_held(&adbe_sync_lock));
+	if (num <= den)
+		adbe_sync_vbi(adbe, false);
+	if (client)
+		client->rate(client, num, den, frame_ns);
+	if (client && num > den)
+		adbe_sync_vbi(adbe, true);
+}
+
+int apple_display_sync_register(struct apple_display_sync_client *client)
+{
+	guard(mutex)(&adbe_sync_lock);
+	if (rcu_access_pointer(adbe_sync_client))
+		return -EBUSY;
+	client->rate(client, adbe_sync_num, adbe_sync_den, adbe_sync_frame_ns);
+	rcu_assign_pointer(adbe_sync_client, client);
+	if (adbe_sync_num > adbe_sync_den)
+		adbe_sync_vbi(adbe_sync_dev, true);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_display_sync_register);
+
+void apple_display_sync_unregister(struct apple_display_sync_client *client)
+{
+	scoped_guard(mutex, &adbe_sync_lock) {
+		if (rcu_access_pointer(adbe_sync_client) != client)
+			return;
+		adbe_sync_vbi(adbe_sync_dev, false);
+		RCU_INIT_POINTER(adbe_sync_client, NULL);
+	}
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(apple_display_sync_unregister);
+#else
+static inline void adbe_sync_vblank(void)
+{
+}
+#endif
+
 static irqreturn_t adbe_irq(int irq, void *data)
 {
 	struct adbe *adbe = data;
@@ -936,6 +1087,8 @@ static irqreturn_t adbe_irq(int irq, void *data)
 		return IRQ_NONE;
 	}
 	writel(status, adbe->regs + ADP_STATUS);
+	if (status & ADP_ST_VBI)
+		atomic_inc(&adbe->st_vbi);
 	if (adbe->event) {
 		if (status & ADP_ST_DONE)
 			adbe->event_applied = true;
@@ -950,10 +1103,15 @@ static irqreturn_t adbe_irq(int irq, void *data)
 		     drm_crtc_vblank_count(&adbe->crtc) != adbe->kick_seq)) {
 			done = adbe->event;
 			adbe->event = NULL;
+			atomic_inc(&adbe->st_applied);
+			/* The packet is applied: the pipe must now read its base. */
+			if (readl(adbe->regs + ADP_BASE) != adbe->kick_base)
+				atomic_inc(&adbe->st_mismatch);
 		} else if (!adbe->event_applied && (status & ADP_ST_VBI) &&
 			   ++adbe->event_vbls >= ADBE_FLIP_VBLANKS) {
 			done = adbe->event;
 			adbe->event = NULL;
+			atomic_inc(&adbe->st_fallback);
 		}
 	}
 	spin_unlock(&adbe->drm.event_lock);
@@ -961,6 +1119,8 @@ static irqreturn_t adbe_irq(int irq, void *data)
 	if (status & ADP_ST_ERRORS)
 		dev_warn_ratelimited(adbe->drm.dev, "pipe error bits %#x\n",
 				     status & ADP_ST_ERRORS);
+	if ((status & ADP_ST_VBI) && READ_ONCE(adbe->sync_vbi))
+		adbe_sync_vblank();
 	/* VBI is sticky: only count it while vblank is enabled. */
 	if ((status & ADP_ST_VBI) && READ_ONCE(adbe->vbl_enabled))
 		drm_crtc_handle_vblank(&adbe->crtc);
@@ -983,6 +1143,7 @@ static void adbe_flip_timeout(struct timer_list *t)
 	if (!done)
 		return;
 
+	atomic_inc(&adbe->st_timeout);
 	dev_warn_ratelimited(adbe->drm.dev, "flip not acknowledged in %u ms\n",
 			     ADBE_FLIP_TIMEOUT_MS);
 	adbe_send_event(adbe, done);
@@ -1039,6 +1200,7 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 
 	ret = adbe_fifo_wait_ready(adbe);
 	if (ret) {
+		atomic_inc(&adbe->st_busy);
 		dev_warn_ratelimited(adbe->drm.dev,
 				     "parameter FIFO busy, update skipped\n");
 		return ret;
@@ -1053,6 +1215,8 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 	if (status)
 		writel(status, adbe->regs + ADP_STATUS);
 	adbe_pkt_push(adbe, words, count);
+	atomic_inc(&adbe->st_kick);
+	adbe->kick_base = base;
 	if (armed) {
 		adbe->event = *event;
 		adbe->event_vbls = 0;
@@ -1497,6 +1661,301 @@ static void adbe_cm_set(struct adbe *adbe, const struct drm_property_blob *blob)
 	}
 }
 
+#ifdef CONFIG_DRM_APPLE_ADBE_REFRESH_TUNING
+/* Payload of the only link the faster modes were run on: 4 lanes at 2.7 Gb/s. */
+#define ADBE_TUNING_LINK_BPS	8640000000ULL
+#define ADBE_TUNING_LINK_PCT	93
+#define ADBE_TUNING_BPP		24
+
+static bool refresh_tuning;
+
+static int adbe_refresh_tuning_set(const char *val, const struct kernel_param *kp)
+{
+	struct adbe *adbe;
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	/* The connector's mode list changed: have user space read it again. */
+	scoped_guard(mutex, &adbe_sync_lock) {
+		adbe = adbe_sync_dev;
+		if (adbe)
+			drm_dev_get(&adbe->drm);
+	}
+	if (adbe) {
+		drm_kms_helper_hotplug_event(&adbe->drm);
+		drm_dev_put(&adbe->drm);
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops adbe_refresh_tuning_ops = {
+	.set = adbe_refresh_tuning_set,
+	.get = param_get_bool,
+};
+
+module_param_cb(refresh_tuning, &adbe_refresh_tuning_ops, &refresh_tuning, 0644);
+MODULE_PARM_DESC(refresh_tuning,
+		 "Offer modes above the panel's refresh rate where a faster pixel clock source runs and the eDP link is at 2.7 Gb/s (default: off; unsupported, taints the kernel when used)");
+
+static int adbe_tuning_link(struct adbe *adbe);
+
+static u32 adbe_tuning_htotal(struct adbe *adbe)
+{
+	return adbe->mode.hdisplay + adbe->hfp + adbe->hsw + adbe->hbp;
+}
+
+static u32 adbe_tuning_vtotal(struct adbe *adbe)
+{
+	return adbe->mode.vdisplay + adbe->vfp + adbe->vsw + adbe->vbp;
+}
+
+static u64 adbe_tuning_frame_pixels(struct adbe *adbe)
+{
+	return (u64)adbe_tuning_htotal(adbe) * adbe_tuning_vtotal(adbe);
+}
+
+/* The timings iBoot left in the timing generator; they are never written. */
+static void adbe_tuning_init(struct adbe *adbe, struct platform_device *pdev)
+{
+	struct resource *res;
+	u32 active, front, sync, back;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "disp-a");
+	if (!res || !adbe->dp)
+		return;
+	adbe->tgen = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	if (!adbe->tgen)
+		return;
+	active = readl(adbe->tgen + TGEN_ACTIVE);
+	front = readl(adbe->tgen + TGEN_FRONT);
+	sync = readl(adbe->tgen + TGEN_SYNC);
+	back = readl(adbe->tgen + TGEN_BACK);
+	if ((active & 0xffff) != adbe->mode.hdisplay ||
+	    (active >> 16) != adbe->mode.vdisplay) {
+		adbe->tgen = NULL;
+		return;
+	}
+	adbe->hfp = front;
+	adbe->vfp = front >> 16;
+	adbe->hsw = sync;
+	adbe->vsw = sync >> 16;
+	adbe->hbp = back;
+	adbe->vbp = back >> 16;
+}
+
+/*
+ * Caller holds rate_lock. The pixel clock sources that run now, less the
+ * ones outside what was run on a panel: above the stock rate, at most 1.5
+ * times it, and within ADBE_TUNING_LINK_PCT of a locked 4-lane 2.7 Gb/s link.
+ */
+static void adbe_tuning_read_rates(struct adbe *adbe)
+{
+	unsigned long stock, hz[APPLE_PMGR_PIXEL_RATES];
+	int i, n;
+
+	adbe->nrates = 0;
+	if (!READ_ONCE(refresh_tuning) || !adbe->tgen || !adbe->dp)
+		return;
+	n = apple_pmgr_pixel_clock_rates(&stock, hz, ARRAY_SIZE(hz));
+	if (n <= 0 || adbe_tuning_link(adbe))
+		return;
+	if (!adbe->stock_hz) {
+		/* A no-op unless an earlier kernel left another source selected. */
+		if (apple_pmgr_pixel_clock_set(stock))
+			return;
+		adbe->stock_hz = stock;
+		adbe->cur_hz = stock;
+	}
+	if (stock != adbe->stock_hz)
+		return;
+	for (i = 0; i < n; i++) {
+		if (hz[i] <= stock || (u64)hz[i] * 2 > (u64)stock * 3 + stock / 500)
+			continue;
+		if ((u64)hz[i] * ADBE_TUNING_BPP * 100 >
+		    ADBE_TUNING_LINK_BPS * ADBE_TUNING_LINK_PCT)
+			continue;
+		adbe->rates[adbe->nrates++] = hz[i];
+	}
+}
+
+static int adbe_tuning_get_modes(struct adbe *adbe,
+				 struct drm_connector *connector)
+{
+	struct drm_display_mode *mode;
+	unsigned int i, count = 0;
+
+	guard(mutex)(&adbe->rate_lock);
+	adbe_tuning_read_rates(adbe);
+	for (i = 0; i < adbe->nrates; i++) {
+		mode = drm_mode_create(connector->dev);
+		if (!mode)
+			break;
+		mode->hdisplay = adbe->mode.hdisplay;
+		mode->hsync_start = mode->hdisplay + adbe->hfp;
+		mode->hsync_end = mode->hsync_start + adbe->hsw;
+		mode->htotal = mode->hsync_end + adbe->hbp;
+		mode->vdisplay = adbe->mode.vdisplay;
+		mode->vsync_start = mode->vdisplay + adbe->vfp;
+		mode->vsync_end = mode->vsync_start + adbe->vsw;
+		mode->vtotal = mode->vsync_end + adbe->vbp;
+		mode->clock = DIV_ROUND_CLOSEST(adbe->rates[i], 1000);
+		mode->width_mm = adbe->mode.width_mm;
+		mode->height_mm = adbe->mode.height_mm;
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+	return count;
+}
+
+/* Caller holds rate_lock. Any mode that is not one of ours runs at stock. */
+static unsigned long adbe_tuning_mode_hz(struct adbe *adbe,
+					 const struct drm_display_mode *mode)
+{
+	unsigned int i;
+
+	for (i = 0; i < adbe->nrates; i++)
+		if (mode->clock == DIV_ROUND_CLOSEST(adbe->rates[i], 1000) &&
+		    mode->htotal == adbe_tuning_htotal(adbe) &&
+		    mode->vtotal == adbe_tuning_vtotal(adbe))
+			return adbe->rates[i];
+	return adbe->stock_hz;
+}
+
+/*
+ * After a clock change, with the pipe parked and its interrupts masked: the
+ * frame counter runs at the new rate, the panel still reports lock, and the
+ * pipe applies a parameter packet at a frame boundary.
+ */
+static int adbe_tuning_verify(struct adbe *adbe, unsigned long hz)
+{
+	u32 want = div64_u64((u64)hz * 1000, adbe_tuning_frame_pixels(adbe));
+	u32 got, status, base, stride;
+	ktime_t start;
+	u16 frames;
+	int ret;
+
+	msleep(50);
+	frames = readl(adbe->regs + ADP_FRAME);
+	start = ktime_get();
+	msleep(300);
+	frames = (u16)readl(adbe->regs + ADP_FRAME) - frames;
+	got = div64_u64((u64)frames * NSEC_PER_SEC * 1000,
+			ktime_to_ns(ktime_sub(ktime_get(), start)));
+	if (abs_diff(got, want) * 20 > want) {
+		dev_err(adbe->drm.dev, "frame rate %u mHz, expected %u\n", got, want);
+		return -ERANGE;
+	}
+
+	ret = adbe_tuning_link(adbe);
+	if (ret) {
+		dev_err(adbe->drm.dev, "the panel lost the link at %lu Hz\n", hz);
+		return ret;
+	}
+
+	base = readl(adbe->regs + ADP_BASE);
+	stride = readl(adbe->regs + ADP_STRIDE);
+	ret = adbe_kick(adbe, adbe->cur_format, base, stride, NULL);
+	if (!ret)
+		ret = readl_poll_timeout(adbe->regs + ADP_STATUS, status,
+					 status & ADP_ST_DONE, 1000,
+					 4 * ADBE_FRAME_MS * USEC_PER_MSEC);
+	if (ret || readl(adbe->regs + ADP_BASE) != base) {
+		dev_err(adbe->drm.dev,
+			"the pipe applies no parameter packet at %lu Hz (%d)\n",
+			hz, ret);
+		return ret ?: -EIO;
+	}
+	return 0;
+}
+
+/* Caller holds rate_lock; the pipe is parked and vblank is off. */
+static void adbe_tuning_set(struct adbe *adbe, unsigned long hz)
+{
+	unsigned long stock = adbe->stock_hz, div;
+	u32 frame_ns, mhz;
+	int ret;
+
+	if (!stock || hz == adbe->cur_hz)
+		return;
+
+	/* The display's sync is unusable while the clock moves. */
+	adbe_sync_rate(adbe, 0, 1, 0);
+	adbe_fifo_wait_ready(adbe);
+	ret = apple_pmgr_pixel_clock_set(hz);
+	if (!ret && hz != stock)
+		ret = adbe_tuning_verify(adbe, hz);
+	if (ret && hz != stock) {
+		dev_err(adbe->drm.dev,
+			"pixel clock %lu Hz failed (%d), back to the stock clock\n",
+			hz, ret);
+		hz = stock;
+		ret = apple_pmgr_pixel_clock_set(hz);
+	}
+	if (ret)
+		dev_err(adbe->drm.dev, "pixel clock not confirmed at %lu Hz: %d\n",
+			hz, ret);
+	adbe->cur_hz = hz;
+
+	frame_ns = div64_u64(adbe_tuning_frame_pixels(adbe) * NSEC_PER_SEC, hz);
+	mhz = div64_u64((u64)hz * 1000, adbe_tuning_frame_pixels(adbe));
+	div = gcd(hz, stock);
+	adbe_sync_rate(adbe, hz / div, stock / div, frame_ns);
+	dev_info(adbe->drm.dev, "pixel clock %lu Hz, refresh %u.%03u Hz\n", hz,
+		 mhz / 1000, mhz % 1000);
+}
+
+static void adbe_tuning_apply(struct adbe *adbe,
+			      const struct drm_display_mode *mode)
+{
+	guard(mutex)(&adbe->rate_lock);
+	adbe_tuning_set(adbe, adbe_tuning_mode_hz(adbe, mode));
+}
+
+/* Before sleep, shutdown and unbind; the CRTC is off. */
+static void adbe_tuning_stock(struct adbe *adbe)
+{
+	guard(mutex)(&adbe->rate_lock);
+	adbe_tuning_set(adbe, adbe->stock_hz);
+}
+
+static void adbe_tuning_register(struct adbe *adbe, bool on)
+{
+	guard(mutex)(&adbe_sync_lock);
+	if (!on)
+		adbe_sync_vbi(adbe, false);
+	adbe_sync_dev = on ? adbe : NULL;
+}
+#else
+static inline void adbe_tuning_init(struct adbe *adbe,
+				    struct platform_device *pdev)
+{
+}
+
+static inline int adbe_tuning_get_modes(struct adbe *adbe,
+					struct drm_connector *connector)
+{
+	return 0;
+}
+
+static inline void adbe_tuning_apply(struct adbe *adbe,
+				     const struct drm_display_mode *mode)
+{
+}
+
+static inline void adbe_tuning_stock(struct adbe *adbe)
+{
+}
+
+static inline void adbe_tuning_register(struct adbe *adbe, bool on)
+{
+}
+#endif
+
 static int adbe_crtc_atomic_check(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
@@ -1619,6 +2078,8 @@ static void adbe_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	/* Load the overlay's taps again with its next packet. */
 	memset(adbe->coef_sent, ADBE_COEF_NONE, sizeof(adbe->coef_sent));
+	/* The pipe is parked and no flip is pending: the clock may move. */
+	adbe_tuning_apply(adbe, &crtc->state->mode);
 	drm_crtc_vblank_on(crtc);
 	adbe_dsi_panel_set(to_adbe(crtc->dev), true);
 	adbe_backlight_set(to_adbe(crtc->dev), true);
@@ -1660,9 +2121,12 @@ static int adbe_enable_vblank(struct drm_crtc *crtc)
 	 * VBI stays latched while vblank is off; unmasking it would report a
 	 * stale boundary as a vblank now.
 	 */
-	writel(ADP_ST_VBI, adbe->regs + ADP_STATUS);
+	spin_lock(&adbe->inten_lock);
+	if (!adbe->sync_vbi)
+		writel(ADP_ST_VBI, adbe->regs + ADP_STATUS);
 	WRITE_ONCE(adbe->vbl_enabled, true);
-	writel(adbe->saved_inten | ADBE_INTEN_VBLANK, adbe->regs + ADP_INTEN);
+	adbe_write_inten(adbe);
+	spin_unlock(&adbe->inten_lock);
 
 	return 0;
 }
@@ -1672,8 +2136,10 @@ static void adbe_disable_vblank(struct drm_crtc *crtc)
 	struct adbe *adbe = to_adbe(crtc->dev);
 
 	/* Restore the exact mask iBoot left (OutUnder only). */
-	writel(adbe->saved_inten, adbe->regs + ADP_INTEN);
+	spin_lock(&adbe->inten_lock);
 	WRITE_ONCE(adbe->vbl_enabled, false);
+	adbe_write_inten(adbe);
+	spin_unlock(&adbe->inten_lock);
 }
 
 static const struct drm_crtc_helper_funcs adbe_crtc_helper_funcs = {
@@ -1697,7 +2163,8 @@ static int adbe_connector_get_modes(struct drm_connector *connector)
 {
 	struct adbe *adbe = to_adbe(connector->dev);
 
-	return drm_connector_helper_get_modes_fixed(connector, &adbe->mode);
+	return drm_connector_helper_get_modes_fixed(connector, &adbe->mode) +
+	       adbe_tuning_get_modes(adbe, connector);
 }
 
 static const struct drm_connector_helper_funcs adbe_connector_helper_funcs = {
@@ -3120,6 +3587,31 @@ static int adbe_link_trained(struct adbe *adbe)
 	return 0;
 }
 
+#ifdef CONFIG_DRM_APPLE_ADBE_REFRESH_TUNING
+/* 0 only if the panel reports a locked link of 4 lanes at 2.7 Gb/s. */
+static int adbe_tuning_link(struct adbe *adbe)
+{
+	u8 cfg[2], status[DP_LINK_STATUS_SIZE];
+	int ret;
+
+	guard(mutex)(&adbe->panel_lock);
+	if (!adbe->dp || adbe->panel_off || adbe->panel_lost)
+		return -ENOLINK;
+	ret = drm_dp_dpcd_read(&adbe->aux, DP_LINK_BW_SET, cfg, sizeof(cfg));
+	if (ret < 0)
+		return ret;
+	if (cfg[0] != DP_LINK_BW_2_7 || (cfg[1] & DP_LANE_COUNT_MASK) != 4)
+		return -ENOLINK;
+	ret = drm_dp_dpcd_read_link_status(&adbe->aux, status);
+	if (ret)
+		return ret;
+	if (!drm_dp_clock_recovery_ok(status, 4) ||
+	    !drm_dp_channel_eq_ok(status, 4))
+		return -ENOLINK;
+	return 0;
+}
+#endif
+
 /*
  * Train the link again with the configuration the boot loader left, as iOS
  * does on every wake (its event log: TrainLink, 4 lanes, RBR, enhanced
@@ -3607,6 +4099,36 @@ static void adbe_power_put(void *data)
 	pm_runtime_put_noidle(data);
 }
 
+/*
+ * What became of the page flips: packets pushed, flips completed by the
+ * pipe's "packet applied" bit, by the three-vblank fallback and by the
+ * timeout, updates skipped on a busy FIFO, completions after which the pipe
+ * did not read the pushed base, frame boundaries seen; then the base the
+ * pipe reads now, the last one pushed, the frame counter and the pixel clock
+ * (0: never changed here).
+ */
+static ssize_t flip_stats_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct adbe *adbe = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf,
+			  "kicks %u applied %u fallback %u timeout %u fifo_busy %u base_mismatch %u vbi %u live_base %#x pushed_base %#x frame %u pixel_hz %lu\n",
+			  atomic_read(&adbe->st_kick), atomic_read(&adbe->st_applied),
+			  atomic_read(&adbe->st_fallback),
+			  atomic_read(&adbe->st_timeout), atomic_read(&adbe->st_busy),
+			  atomic_read(&adbe->st_mismatch), atomic_read(&adbe->st_vbi),
+			  readl(adbe->regs + ADP_BASE), READ_ONCE(adbe->kick_base),
+			  readl(adbe->regs + ADP_FRAME) & 0xffff, adbe->cur_hz);
+}
+static DEVICE_ATTR_RO(flip_stats);
+
+static struct attribute *adbe_attrs[] = {
+	&dev_attr_flip_stats.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(adbe);
+
 static int adbe_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3624,6 +4146,8 @@ static int adbe_probe(struct platform_device *pdev)
 		return -ENODEV;
 	timer_setup(&adbe->flip_timer, adbe_flip_timeout, 0);
 	spin_lock_init(&adbe->hold_lock);
+	spin_lock_init(&adbe->inten_lock);
+	mutex_init(&adbe->rate_lock);
 	INIT_DELAYED_WORK(&adbe->hold_work, adbe_hold_work);
 	mutex_init(&adbe->panel_lock);
 	INIT_DELAYED_WORK(&adbe->panel_work, adbe_panel_boot_work);
@@ -3721,6 +4245,7 @@ static int adbe_probe(struct platform_device *pdev)
 	ret = devm_request_irq(dev, irq, adbe_irq, 0, dev_name(dev), adbe);
 	if (ret)
 		goto put_fb;
+	adbe->irq = irq;
 
 	/* From here on simpledrm is gone; the pipe still shows its buffer. */
 	ret = adbe_take_boot_fb(adbe, fb_np);
@@ -3756,6 +4281,9 @@ static int adbe_probe(struct platform_device *pdev)
 		}
 	}
 
+	adbe_tuning_init(adbe, pdev);
+	adbe_tuning_register(adbe, true);
+
 	drm_client_setup(&adbe->drm, NULL);
 
 	return 0;
@@ -3774,6 +4302,8 @@ static void adbe_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&adbe->panel_work);
 	drm_dev_unplug(&adbe->drm);
 	drm_atomic_helper_shutdown(&adbe->drm);
+	adbe_tuning_stock(adbe);
+	adbe_tuning_register(adbe, false);
 	timer_delete_sync(&adbe->flip_timer);
 	if (adbe->scanout)
 		adbe_park(adbe);
@@ -3787,6 +4317,9 @@ static void adbe_shutdown(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&adbe->panel_work);
 	drm_atomic_helper_shutdown(&adbe->drm);
+	/* A kexec'd kernel keeps the SoC state records: leave the stock clock. */
+	adbe_tuning_stock(adbe);
+	adbe_tuning_register(adbe, false);
 	if (adbe->scanout) {
 		timer_delete_sync(&adbe->flip_timer);
 		adbe_park(adbe);
@@ -3804,7 +4337,12 @@ static int adbe_suspend(struct device *dev)
 	ret = drm_mode_config_helper_suspend(&adbe->drm);
 	if (ret)
 		return ret;
-	/* The pipe now shows the black boot framebuffer. */
+	/*
+	 * The pipe now shows the black boot framebuffer. The link is trained
+	 * again on wake at the stock clock; the CRTC's enable then returns to
+	 * the mode's clock.
+	 */
+	adbe_tuning_stock(adbe);
 	adbe_panel_off(adbe);
 
 	return 0;
@@ -3836,6 +4374,7 @@ static struct platform_driver adbe_platform_driver = {
 	.driver = {
 		.name = "apple-adbe",
 		.of_match_table = adbe_of_match,
+		.dev_groups = adbe_groups,
 		.pm = pm_sleep_ptr(&adbe_pm_ops),
 	},
 };

@@ -19,3 +19,11 @@ config DRM_APPLE_ADBE
 	  the panel back after a sleep with its supply off.
 
 	  If M is selected, the module is called apple_adbe_drm.
+
+config DRM_APPLE_ADBE_REFRESH_TUNING
+	def_bool y
+	depends on DRM_APPLE_ADBE=y && APPLE_PMGR_PIXEL_CLOCK_TUNING
+	help
+	  Refresh rates above the panel's own on the iPad 5, through a faster
+	  pixel clock source (APPLE_PMGR_PIXEL_CLOCK_TUNING). Off until the
+	  refresh_tuning parameter is set; unsupported.
