@@ -7302,6 +7302,15 @@ static const struct file_operations sep_boot_wake_fops = {
 	.write = sep_boot_wake_write,
 };
 
+/*
+ * The version of this directory as an interface: its files, what they take
+ * and print, and the checks behind a write.  The tooling that boots sepOS
+ * through these files reads it first and stops at a number it was not
+ * written for, before it sends anything.  Raise it with every change that a
+ * sequence written against the old number could notice.
+ */
+static u32 sep_dbg_abi = 1;
+
 static void sep_debugfs_init(struct sep_a9 *sep)
 {
 	sep->dbg = debugfs_create_dir("sep-a9", NULL);
@@ -7310,6 +7319,7 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 		return;
 	}
 
+	debugfs_create_u32("abi", 0444, sep->dbg, &sep_dbg_abi);
 	debugfs_create_file("boot-firmware", 0200, sep->dbg, sep, &sep_upload_fops);
 	debugfs_create_file("boot", 0600, sep->dbg, sep, &sep_boot_fops);
 	debugfs_create_file("boot-wake", 0200, sep->dbg, sep, &sep_boot_wake_fops);
