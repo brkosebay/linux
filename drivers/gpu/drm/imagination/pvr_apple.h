@@ -251,7 +251,8 @@ struct dma_fence *pvr_apple_submit_compute_job(struct pvr_device *pvr_dev,
 					       struct pvr_vm_context *vm_ctx, u64 stream,
 					       u64 ctx_state);
 struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job);
-void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence);
+void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
+			  struct pvr_job *job);
 void pvr_apple_wait_file_jobs(struct pvr_device *pvr_dev);
 int pvr_apple_job_add_deps(struct pvr_job *job);
 struct dma_fence *pvr_apple_prepare_sched_job(struct drm_sched_job *sched_job,
@@ -340,7 +341,8 @@ static inline void pvr_apple_mmu_flush(struct pvr_device *pvr_dev) {}
 static inline void pvr_apple_quiesce(struct pvr_device *pvr_dev) {}
 static inline void pvr_apple_shutdown(struct pvr_device *pvr_dev) {}
 static inline void pvr_apple_wait_file_jobs(struct pvr_device *pvr_dev) {}
-static inline void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence) {}
+static inline void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
+			  struct pvr_job *job) {}
 static inline void pvr_apple_vm_fini(struct pvr_device *pvr_dev,
 				     struct pvr_vm_context *vm_ctx) {}
 static inline const struct pvr_stream_cmd_defs *

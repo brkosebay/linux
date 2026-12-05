@@ -538,7 +538,8 @@ static void pvr_apple_t8010_write_frag(struct pvr_apple *apple, u32 seq, const v
 }
 
 /* With debug flags set (apple_fw_debug): the trace ring's last records */
-static void pvr_apple_t8010_report_hang(struct pvr_apple *apple)
+static void pvr_apple_t8010_report_hang(struct pvr_apple *apple,
+					enum pvr_apple_engine engine, u32 seq)
 {
 	if (heap_read32(apple, pvr_apple_layout_debug_flags_offset())) {
 		u32 next = heap_read32(apple, pvr_apple_layout_sku_index());

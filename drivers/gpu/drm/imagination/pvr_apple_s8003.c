@@ -459,7 +459,7 @@ struct s8003_variant {
 	int (*submit_geom)(struct pvr_apple *apple, struct s8003_vm *vm, struct pvr_job *job);
 	int (*submit_frag)(struct pvr_apple *apple, struct s8003_vm *vm, struct pvr_job *job);
 	int (*submit_compute)(struct pvr_apple *apple, struct s8003_vm *vm, struct pvr_job *job);
-	void (*report_hang)(struct pvr_apple *apple);
+	void (*report_hang)(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq);
 	/* A fault event @e (S8003_EVENT_SIZE bytes) was posted: say what it is; optional */
 	void (*event_fault)(struct pvr_apple *apple, const u8 *e);
 };
@@ -3902,11 +3902,41 @@ out_unlock:
 	}
 }
 
-static void s8003_report_hang(struct pvr_apple *apple)
+static bool s8003_job_state(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq,
+			    struct pvr_apple_job_state *st)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	bool frag = engine == APPLE_ENGINE_FRAG;
+	struct s8003_job_slot at;
+	const u8 *p;
+	u32 rec;
+
+	lockdep_assert_held(&apple->submit_lock);
+	if (engine == APPLE_ENGINE_COMPUTE || !apple->booted || !s->shared.map ||
+	    s8003_submitted(apple, engine) - seq > s->records)
+		return false;
+
+	at = s8003_slot_of(s, seq, frag);
+	p = s8003_channel(s, engine);
+	rec = seq % s->records;
+	dma_rmb();
+	st->held = get32(p + at.w + (frag ? 0x890 : 0x534)) == seq;
+	st->start = get_unaligned_le64(p + at.times);
+	st->end = get_unaligned_le64(p + at.times + 8);
+	st->waits_engine = frag ? APPLE_ENGINE_GEOM : APPLE_ENGINE_FRAG;
+	st->waits_seq = frag ? s->a9_frag_ta[rec] : s->a9_ta_dep[rec];
+	st->waits_done = !st->waits_seq ||
+		(s32)(s8003_engine_done(apple, st->waits_engine) - st->waits_seq) >= 0;
+	return true;
+}
+
+static void s8003_report_hang(struct pvr_apple *apple,
+			      enum pvr_apple_engine stuck, u32 seq)
 {
 	static const char *const names[] = { "compute", "geometry", "fragment" };
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	u8 *dc = s8003_object(s, S8003_DC_CTL);
+	struct pvr_apple_job_state st;
 	int engine;
 
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
@@ -3921,6 +3951,31 @@ static void s8003_report_hang(struct pvr_apple *apple)
 			get32(p + S8003_CH_CTL + 0x10), get32(p + S8003_CH_CTL + 0x20),
 			get32(p + S8003_CH_CTL + 0x30), get32(p + S8003_CH_CTL + 0x40),
 			get32(ctl + S8003_RING_CONSUMER), get32(ctl + S8003_RING_PRODUCER));
+	}
+	if (stuck < APPLE_ENGINES && s8003_job_state(apple, stuck, seq, &st)) {
+		struct s8003_job_slot at = s8003_slot_of(s, seq, stuck == APPLE_ENGINE_FRAG);
+		const u8 *p = s8003_channel(s, stuck);
+		char state[64];
+
+		if (!st.held)
+			strscpy(state, "slot reused");
+		else if (st.end)
+			strscpy(state, "ended");
+		else if (!st.start)
+			strscpy(state, "never started");
+		else
+			scnprintf(state, sizeof(state), "started %llu ms ago, not ended",
+				  mul_u64_u32_div(arch_timer_read_counter() - st.start, 1000,
+						  arch_timer_get_cntfrq()));
+		if (st.held && st.waits_seq)
+			dev_err(apple_dev(apple), "hang: %s job %u: %s; waits for %s job %u (%s)\n",
+				names[stuck], seq, state, names[st.waits_engine], st.waits_seq,
+				st.waits_done ? "done" : "not done");
+		else
+			dev_err(apple_dev(apple), "hang: %s job %u: %s\n",
+				names[stuck], seq, state);
+		print_hex_dump(KERN_ERR, "hang: command: ", DUMP_PREFIX_NONE, 16, 4,
+			       p + at.cmd, S8003_CMD_SIZE, false);
 	}
 	dev_err(apple_dev(apple),
 		"hang: firmware %s, device control %u/%u, Fender state %#x\n",
@@ -4286,11 +4341,12 @@ static u32 pvr_apple_s8003_max_power_state(struct pvr_apple *apple)
 	return get32(s8003_object(s, S8003_PLATFORM) + 0x710);
 }
 
-static void pvr_apple_s8003_report_hang(struct pvr_apple *apple)
+static void pvr_apple_s8003_report_hang(struct pvr_apple *apple,
+					enum pvr_apple_engine stuck, u32 seq)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 
-	s->v->report_hang(apple);
+	s->v->report_hang(apple, stuck, seq);
 }
 
 static int pvr_apple_s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
@@ -7816,7 +7872,8 @@ static void t7000_report_pm(struct pvr_apple *apple)
  * A job timed out: the firmware's state from memory, then the fault
  * registers (t7000_report_bif()) unless the fault event read them already.
  */
-static void t7000_report_hang(struct pvr_apple *apple)
+static void t7000_report_hang(struct pvr_apple *apple,
+			      enum pvr_apple_engine stuck, u32 seq)
 {
 	static const char *const names[] = { "compute", "geometry", "fragment" };
 	struct pvr_apple_s8003 *s = apple->chip_data;
@@ -8534,7 +8591,7 @@ static void t7001_dc_report(struct pvr_apple *apple, u32 slot)
 			40, o4b);
 		dev_err(apple_dev(apple), "DC: 3D tail +0x868 %*ph\n", 0x58, w + 0x868);
 	}
-	t7000_report_hang(apple);
+	t7000_report_hang(apple, APPLE_ENGINES, 0);
 }
 
 /*
@@ -8639,6 +8696,7 @@ const struct pvr_apple_chip pvr_apple_chip_s8003 = {
 	.vm_evictable = pvr_apple_s8003_vm_evictable,
 	.debugfs_show = s8003_debugfs_show,
 	.debugfs_reset = s8003_debugfs_reset,
+	.job_state = s8003_job_state,
 	.job_retired = s8003_job_retired,
 	.mmu_flush = pvr_apple_s8003_mmu_flush,
 	.irq_ack = pvr_apple_s8003_irq_ack,

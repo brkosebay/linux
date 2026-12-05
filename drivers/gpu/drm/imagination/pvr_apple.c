@@ -1940,22 +1940,83 @@ static enum hrtimer_restart pvr_apple_poll_timer(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static struct pvr_apple_fence *
+pvr_apple_first_unfinished(struct pvr_apple *apple, enum pvr_apple_engine engine)
+{
+	u32 done = pvr_apple_engine_done(apple, engine);
+	struct pvr_apple_fence *entry;
+
+	lockdep_assert_held(&apple->fence_lock);
+	list_for_each_entry(entry, &apple->pending[engine], node)
+		if ((s32)(done - (u32)entry->base.seqno) < 0)
+			return entry;
+	return NULL;
+}
+
+/* Return a referenced context and the job whose slot should be reported. */
+static struct pvr_context *
+pvr_apple_hang_owner(struct pvr_apple *apple, struct dma_fence *fence,
+		     enum pvr_apple_engine *engine, u32 *seq)
+{
+	struct pvr_apple_job_state st;
+	struct pvr_apple_fence *head;
+
+	lockdep_assert_held(&apple->submit_lock);
+	if (!fence || fence->ops != &pvr_apple_fence_ops ||
+	    fence->context - apple->fence_context >= APPLE_ENGINES)
+		return NULL;
+
+	*engine = fence->context - apple->fence_context;
+	*seq = fence->seqno;
+	guard(spinlock_irq)(&apple->fence_lock);
+	head = container_of(fence, struct pvr_apple_fence, base);
+	if (!head->firmware_fault) {
+		head = pvr_apple_first_unfinished(apple, *engine);
+		if (!head)
+			return NULL;
+		*seq = head->base.seqno;
+		if (apple->chip->job_state) {
+			if (!apple->chip->job_state(apple, *engine, *seq, &st) || !st.held)
+				return NULL;
+			if (!st.start && !st.waits_done) {
+				head = pvr_apple_first_unfinished(apple, st.waits_engine);
+				if (!head)
+					return NULL;
+				*engine = st.waits_engine;
+				*seq = head->base.seqno;
+				if (!apple->chip->job_state(apple, *engine, *seq, &st))
+					return NULL;
+			}
+			if (!st.held || !st.start || st.end)
+				return NULL;
+		}
+	}
+	return pvr_context_get(pvr_apple_sched_ctx(head->sched));
+}
+
 /**
  * pvr_apple_report_hang() - Log the firmware's job state for a timed-out job
  * @pvr_dev: Target device.
  * @fence: The job's hardware fence (its context names the engine).
+ * @job: Job whose scheduler timed out.
  *
  * Tells a job the GPU never finished (its engine's stamp below the job's
  * sequence number) from one whose completion was missed (stamp at or past
  * it), with the submission counters and ring indices to compare.
  */
-void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence)
+void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
+			  struct pvr_job *job)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
 	static const char *const names[] = { "compute", "geometry", "fragment" };
 	unsigned int engine = fence ? (unsigned int)(fence->context - apple->fence_context) : 3;
+	enum pvr_apple_engine stuck = APPLE_ENGINES;
+	struct pvr_context *guilty;
+	struct dma_fence *dep;
+	unsigned long index;
+	u32 seq = 0, count = 0;
 
-	if (!fence || engine >= APPLE_ENGINES) {
+	if (!fence || fence->ops != &pvr_apple_fence_ops || engine >= APPLE_ENGINES) {
 		dev_err(apple_dev(apple), "hang: job without an Apple fence\n");
 		return;
 	}
@@ -1972,6 +2033,16 @@ void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence)
 			engine < ARRAY_SIZE(names) ? names[engine] : "?", fence->seqno);
 		return;
 	}
+	guilty = pvr_apple_hang_owner(apple, fence, &stuck, &seq);
+	if (guilty)
+		dev_err(apple_dev(apple),
+			"hang: timed out: %s job %llu of pid %d (%s); stuck: %s job %u of pid %d (%s)\n",
+			names[engine], fence->seqno, job->ctx->pid, job->ctx->comm,
+			names[stuck], seq, guilty->pid, guilty->comm);
+	else
+		dev_err(apple_dev(apple),
+			"hang: timed out: %s job %llu of pid %d (%s); stuck: none found, nobody blamed\n",
+			names[engine], fence->seqno, job->ctx->pid, job->ctx->comm);
 	dev_err(apple_dev(apple),
 		"hang: %s job %llu%s; stamps geometry %u fragment %u compute %u; submitted geometry %u fragment %u compute %u; fragment retired %#x; rings ta %#x 3d %#x; events %#x/%#x\n",
 		engine < ARRAY_SIZE(names) ? names[engine] : "?", fence->seqno,
@@ -1984,7 +2055,15 @@ void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence)
 		heap_read32(apple, apple->layout.event_producer),
 		heap_read32(apple, apple->layout.event_consumer));
 	if (apple->chip->report_hang)
-		apple->chip->report_hang(apple);
+		apple->chip->report_hang(apple, stuck, seq);
+	xa_for_each(&job->apple_fw_deps, index, dep)
+		count++;
+	dev_err(apple_dev(apple), "hang: %u firmware dependencies\n", count);
+	xa_for_each(&job->apple_fw_deps, index, dep)
+		dev_err(apple_dev(apple), "hang: dependency %llu:%llu %s\n",
+			dep->context, dep->seqno, dma_fence_is_signaled(dep) ?
+			"signalled" : "not signalled");
+	pvr_context_put(guilty);
 }
 
 static void pvr_apple_vm_scenes_clear_locked(struct pvr_apple_vm_scenes *vs)

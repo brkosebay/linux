@@ -9,6 +9,7 @@
 #include <linux/compiler_attributes.h>
 #include <linux/dma-fence.h>
 #include <linux/kref.h>
+#include <linux/sched.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
@@ -69,6 +70,11 @@ struct pvr_context {
 	 * used anymore.
 	 */
 	atomic_t faulty;
+
+	/** @pid: Thread group that created the context. */
+	pid_t pid;
+	/** @comm: Name of the creating thread group. */
+	char comm[TASK_COMM_LEN];
 
 	/** @queues: Union containing all kind of queues. */
 	union {
