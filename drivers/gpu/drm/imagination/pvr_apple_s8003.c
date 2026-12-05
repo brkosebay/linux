@@ -4340,7 +4340,8 @@ static int pvr_apple_s8003_submit(struct pvr_apple *apple, struct pvr_job *job)
 	for (;;) {
 		struct dma_fence *wait_fence = NULL;
 
-		mutex_lock(&apple->submit_lock);
+		if (pvr_apple_job_stale(apple, job->apple_epoch))
+			return -ECANCELED;
 		if (job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
 			s8003_ring_owed(apple);
 		vm = xa_load(&s->vms, (unsigned long)job->ctx->vm_ctx);
@@ -4357,6 +4358,7 @@ static int pvr_apple_s8003_submit(struct pvr_apple *apple, struct pvr_job *job)
 				mutex_unlock(&apple->submit_lock);
 				dma_fence_wait(wait_fence, false);
 				dma_fence_put(wait_fence);
+				mutex_lock(&apple->submit_lock);
 				continue;
 			}
 			if (err) {
@@ -4365,7 +4367,7 @@ static int pvr_apple_s8003_submit(struct pvr_apple *apple, struct pvr_job *job)
 								 "geometry" : "fragment",
 							 err, S8003_REFUSED_FW_DEP,
 							 "firmware fault");
-				goto out_unlock;
+				return err;
 			}
 		} else {
 			memset(&s->fw_deps, 0, sizeof(s->fw_deps));
@@ -4380,7 +4382,7 @@ err_attach:
 						     !vm ? "its VM is not known to the chip" :
 						     err == -EBUSY ? "every VM slot is taken" :
 						     "its VM did not attach", err);
-			goto out_unlock;
+			return err;
 		}
 		if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY)
 			err = s->v->submit_geom(apple, vm, job);
@@ -4388,8 +4390,6 @@ err_attach:
 			err = s->v->submit_frag(apple, vm, job);
 		else
 			err = s->v->submit_compute(apple, vm, job);
-out_unlock:
-		mutex_unlock(&apple->submit_lock);
 		return err;
 	}
 }

@@ -71,6 +71,11 @@ struct pvr_context {
 	 */
 	atomic_t faulty;
 
+	/** @apple_strikes: Restarts attributed to this context. */
+	atomic_t apple_strikes;
+	/** @apple_clean: Successful retirements towards a clean slate. */
+	atomic_t apple_clean;
+
 	/** @pid: Thread group that created the context. */
 	pid_t pid;
 	/** @comm: Name of the creating thread group. */

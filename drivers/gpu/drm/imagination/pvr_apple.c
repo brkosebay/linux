@@ -906,6 +906,13 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 
 	mutex_lock(&apple->submit_lock);
 	booted = apple->booted;
+	seq_printf(s, "resets %llu; last guilty ", apple->resets);
+	if (apple->guilty_pid)
+		seq_printf(s, "pid %d (%s)", apple->guilty_pid, apple->guilty_comm);
+	else
+		seq_puts(s, "none");
+	seq_printf(s, "; victims' jobs cancelled %llu; stale jobs not run %llu\n",
+		   apple->victims, apple->stale_jobs);
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
 		submitted[engine] = pvr_apple_engine_last(apple, engine);
 		done[engine] = pvr_apple_engine_done(apple, engine);
@@ -1191,6 +1198,20 @@ int pvr_apple_wait_idle(struct pvr_apple *apple, unsigned int timeout_us)
 	return err;
 }
 
+u32 pvr_apple_epoch(struct pvr_device *pvr_dev)
+{
+	return READ_ONCE(to_apple(pvr_dev)->epoch);
+}
+
+bool pvr_apple_job_stale(struct pvr_apple *apple, u32 epoch)
+{
+	lockdep_assert_held(&apple->submit_lock);
+	if (epoch == apple->epoch)
+		return false;
+	apple->stale_jobs++;
+	return true;
+}
+
 /*
  * Queue a compute job: CDM control stream at @stream, context-state buffer at
  * @ctx_state (GPU virtual addresses in @vm_ctx). Returns its sequence number,
@@ -1240,21 +1261,22 @@ static void pvr_apple_write_out(struct pvr_apple *apple, enum pvr_apple_engine e
 }
 
 static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
-				    u64 stream, u64 ctx_state)
+				    u64 stream, u64 ctx_state, u32 epoch)
 {
 	/* with a host write-out, no compute job may run during it */
 	unsigned int slots = apple->chip->write_out ? 1 : apple->chip->compute_slots;
 	u32 seq;
 	int err;
 
-	mutex_lock(&apple->submit_lock);
+	if (pvr_apple_job_stale(apple, epoch))
+		return -ECANCELED;
 	err = pvr_apple_wait(apple, apple->last_seq - (slots - 1), 5000000);
 	if (!err && pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
 		err = pvr_apple_wait_idle(apple, 5000000);
 	if (err) {
 		dev_err(apple_dev(apple), "GPU did not retire job %u\n",
 			pvr_apple_completed_seq(apple) + 1);
-		goto out_unlock;
+		return err;
 	}
 	if (apple->chip->write_out)
 		pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
@@ -1271,8 +1293,6 @@ static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_conte
 		dev_err(apple_dev(apple), "doorbell for job %u failed: %d\n", seq, err);
 	else
 		err = seq;
-out_unlock:
-	mutex_unlock(&apple->submit_lock);
 	return err;
 }
 
@@ -1331,24 +1351,6 @@ bool pvr_apple_fence_faulted(struct dma_fence *base)
 		return false;
 	fence = container_of(base, struct pvr_apple_fence, base);
 	return READ_ONCE(fence->firmware_fault);
-}
-
-/* Bind only hardware fences returned by a successful Apple submission. */
-void pvr_apple_fence_bind(struct pvr_device *pvr_dev, struct dma_fence *base,
-			  struct drm_gpu_scheduler *sched)
-{
-	struct pvr_apple *apple = to_apple(pvr_dev);
-	struct pvr_apple_fence *fence;
-	unsigned long flags;
-
-	if (!base || base->ops != &pvr_apple_fence_ops)
-		return;
-	fence = container_of(base, struct pvr_apple_fence, base);
-	spin_lock_irqsave(&apple->fence_lock, flags);
-	fence->sched = sched;
-	fence->submitted = ktime_get();
-	WRITE_ONCE(apple->kick, fence->submitted);
-	spin_unlock_irqrestore(&apple->fence_lock, flags);
 }
 
 /* MMU status fields and requestor names from the G5P fault decoder. */
@@ -2011,22 +2013,25 @@ pvr_apple_hang_owner(struct pvr_apple *apple, struct dma_fence *fence,
  * @pvr_dev: Target device.
  * @fence: The job's hardware fence (its context names the engine).
  * @job: Job whose scheduler timed out.
+ * @guilty: Referenced owner of the stuck job, if known.
+ * @stuck: Engine whose slot was inspected.
+ * @seq: Sequence number on that engine.
+ * @limit: Context denial threshold for this restart.
  *
  * Tells a job the GPU never finished (its engine's stamp below the job's
  * sequence number) from one whose completion was missed (stamp at or past
  * it), with the submission counters and ring indices to compare.
  */
-void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
-			  struct pvr_job *job)
+static void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
+				  struct pvr_job *job, struct pvr_context *guilty,
+				  enum pvr_apple_engine stuck, u32 seq, unsigned int limit)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
 	static const char *const names[] = { "compute", "geometry", "fragment" };
 	unsigned int engine = fence ? (unsigned int)(fence->context - apple->fence_context) : 3;
-	enum pvr_apple_engine stuck = APPLE_ENGINES;
-	struct pvr_context *guilty;
 	struct dma_fence *dep;
 	unsigned long index;
-	u32 seq = 0, count = 0;
+	u32 count = 0;
 
 	if (!fence || fence->ops != &pvr_apple_fence_ops || engine >= APPLE_ENGINES) {
 		dev_err(apple_dev(apple), "hang: job without an Apple fence\n");
@@ -2039,18 +2044,18 @@ void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
 	 * stopped the GPU and gated its domain, and a register read there does
 	 * not return.
 	 */
-	guard(mutex)(&apple->submit_lock);
+	lockdep_assert_held(&apple->submit_lock);
 	if (!apple->booted || pm_runtime_status_suspended(apple_dev(apple))) {
 		dev_err(apple_dev(apple), "hang: %s job %llu; the GPU is already being reset\n",
 			engine < ARRAY_SIZE(names) ? names[engine] : "?", fence->seqno);
 		return;
 	}
-	guilty = pvr_apple_hang_owner(apple, fence, &stuck, &seq);
 	if (guilty)
 		dev_err(apple_dev(apple),
-			"hang: timed out: %s job %llu of pid %d (%s); stuck: %s job %u of pid %d (%s)\n",
+			"hang: timed out: %s job %llu of pid %d (%s); stuck: %s job %u of pid %d (%s), strike %u of %u\n",
 			names[engine], fence->seqno, job->ctx->pid, job->ctx->comm,
-			names[stuck], seq, guilty->pid, guilty->comm);
+			names[stuck], seq, guilty->pid, guilty->comm,
+			atomic_read(&guilty->apple_strikes) + 1, limit);
 	else
 		dev_err(apple_dev(apple),
 			"hang: timed out: %s job %llu of pid %d (%s); stuck: none found, nobody blamed\n",
@@ -2075,7 +2080,6 @@ void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
 		dev_err(apple_dev(apple), "hang: dependency %llu:%llu %s\n",
 			dep->context, dep->seqno, dma_fence_is_signaled(dep) ?
 			"signalled" : "not signalled");
-	pvr_context_put(guilty);
 }
 
 static void pvr_apple_vm_scenes_clear_locked(struct pvr_apple_vm_scenes *vs)
@@ -2125,7 +2129,8 @@ static void pvr_apple_forget_scenes(struct pvr_apple *apple)
 	spin_unlock_irq(&apple->fence_lock);
 }
 
-static unsigned int pvr_apple_cancel_fences(struct pvr_apple *apple, int error)
+static unsigned int pvr_apple_cancel_fences(struct pvr_apple *apple, int error,
+					    struct pvr_context *guilty)
 {
 	struct pvr_apple_fence *fence, *tmp;
 	unsigned int cancelled = 0;
@@ -2145,7 +2150,13 @@ static unsigned int pvr_apple_cancel_fences(struct pvr_apple *apple, int error)
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
 		list_for_each_entry_safe(fence, tmp, &apple->pending[engine], node) {
 			list_del_init(&fence->node);
-			dma_fence_set_error(&fence->base, error);
+			if (guilty && pvr_apple_sched_ctx(fence->sched) == guilty) {
+				dma_fence_set_error(&fence->base, -ETIMEDOUT);
+			} else {
+				dma_fence_set_error(&fence->base, error);
+				if (error == -ECANCELED)
+					apple->victims++;
+			}
 			dma_fence_signal_locked(&fence->base);
 			dma_fence_put(&fence->base);
 			cancelled++;
@@ -2157,23 +2168,16 @@ static unsigned int pvr_apple_cancel_fences(struct pvr_apple *apple, int error)
 	return cancelled;
 }
 
-/**
- * pvr_apple_submit_compute_job() - Queue a compute job on the GFX firmware
- * @pvr_dev: Target device.
- * @vm_ctx: GPU VM the job runs in.
- * @stream: GPU address of the CDM control stream.
- * @ctx_state: GPU address of the CDM context-state buffer.
- *
- * Return: a fence signalled when the job retires, or an ERR_PTR().
- */
 /* The fence of job @seq on @engine, which the poll work signals; @seq < 0 is an error. */
 static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr_apple_fence *fence,
 					     enum pvr_apple_engine engine, int seq,
-					     s64 irqs_before)
+					     s64 irqs_before, struct drm_gpu_scheduler *sched)
 {
 	bool kick_poll = true, saw_irq = false;
 	bool irq_on, was_idle;
 
+	/* Publish the fence and its owner before a reset can cancel the ring. */
+	lockdep_assert_held(&apple->submit_lock);
 	if (seq < 0) {
 		kfree(fence);
 		return ERR_PTR(seq);
@@ -2183,6 +2187,9 @@ static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr
 	/* One reference for the pending list, one for the caller */
 	dma_fence_get(&fence->base);
 	spin_lock_irq(&apple->fence_lock);
+	fence->sched = sched;
+	fence->submitted = ktime_get();
+	WRITE_ONCE(apple->kick, fence->submitted);
 	was_idle = !apple->fw_irq_on;
 	if (!apple->busy_since)
 		apple->busy_since = ktime_get();
@@ -2236,21 +2243,31 @@ static gfp_t pvr_apple_job_gfp(struct pvr_apple *apple)
 	return apple->chip->vm_evictable ? GFP_NOWAIT : GFP_KERNEL;
 }
 
-struct dma_fence *pvr_apple_submit_compute_job(struct pvr_device *pvr_dev,
-					       struct pvr_vm_context *vm_ctx, u64 stream,
-					       u64 ctx_state)
+/**
+ * pvr_apple_submit_compute_job() - Queue a compute job on the GFX firmware
+ * @job: Compute job.
+ * @stream: GPU address of the CDM control stream.
+ * @ctx_state: GPU address of the CDM context-state buffer.
+ *
+ * Return: a fence signalled when the job retires, or an ERR_PTR().
+ */
+struct dma_fence *pvr_apple_submit_compute_job(struct pvr_job *job, u64 stream, u64 ctx_state)
 {
-	struct pvr_apple *apple = to_apple(pvr_dev);
+	struct pvr_apple *apple = to_apple(job->pvr_dev);
 	struct pvr_apple_fence *fence;
 	s64 irqs_before;
+	int seq;
 
 	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
+
+	guard(mutex)(&apple->submit_lock);
 	irqs_before = atomic64_read(&apple->irqs);
-	return pvr_apple_job_fence(apple, fence, APPLE_ENGINE_COMPUTE,
-				   pvr_apple_submit_compute(apple, vm_ctx, stream, ctx_state),
-				   irqs_before);
+	seq = pvr_apple_submit_compute(apple, job->ctx->vm_ctx, stream, ctx_state,
+				       job->apple_epoch);
+	return pvr_apple_job_fence(apple, fence, APPLE_ENGINE_COMPUTE, seq, irqs_before,
+				   job->base.sched);
 }
 
 /**
@@ -2296,7 +2313,7 @@ void pvr_apple_quiesce(struct pvr_device *pvr_dev)
 
 	if (err) {
 		dev_err(apple_dev(apple), "GPU did not retire its jobs before removal\n");
-		pvr_apple_cancel_fences(apple, -ETIMEDOUT);
+		pvr_apple_cancel_fences(apple, -ETIMEDOUT, NULL);
 	} else if (apple->booted) {
 		mod_delayed_work(system_highpri_wq, &apple->poll_work, 0);
 		flush_delayed_work(&apple->poll_work);
@@ -2407,19 +2424,20 @@ static u32 pvr_apple_frag_retired(struct pvr_apple *apple)
 
 static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
 				  enum pvr_apple_engine engine, const void *job,
-				  struct pvr_free_list *fl)
+				  struct pvr_free_list *fl, u32 epoch)
 {
 	u32 seq;
 	int err;
 
-	mutex_lock(&apple->submit_lock);
+	if (pvr_apple_job_stale(apple, epoch))
+		return -ECANCELED;
 	err = pvr_apple_wait_engine(apple, engine, pvr_apple_engine_last(apple, engine), 5000000);
 	if (!err && pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
 		err = pvr_apple_wait_idle(apple, 5000000);
 	if (err) {
 		dev_err(apple_dev(apple), "GPU did not retire its %s job\n",
 			engine == APPLE_ENGINE_GEOM ? "geometry" : "fragment");
-		goto out_unlock;
+		return err;
 	}
 	/*
 	 * A fragment job's stamp is written before the firmware retires it, and
@@ -2459,7 +2477,7 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 		}
 	}
 	if (err)
-		goto out_unlock;
+		return err;
 	if (apple->chip->write_out && engine == APPLE_ENGINE_GEOM)
 		pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
 	/*
@@ -2472,8 +2490,7 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 	if (engine == APPLE_ENGINE_FRAG && !apple->geom_pending) {
 		dev_warn_ratelimited(apple_dev(apple),
 				     "fragment job without a geometry job: not run\n");
-		err = -ECANCELED;
-		goto out_unlock;
+		return -ECANCELED;
 	}
 	pvr_apple_switch_vm(apple, vm_ctx);
 	apple->geom_pending = engine == APPLE_ENGINE_GEOM;
@@ -2491,8 +2508,6 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 	err = apple->chip->kick(apple);
 	if (!err)
 		err = seq;
-out_unlock:
-	mutex_unlock(&apple->submit_lock);
 	return err;
 }
 
@@ -2531,13 +2546,14 @@ struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job)
 		engine = APPLE_ENGINE_FRAG;
 		apple->chip->prepare_frag(hw, job);
 	}
+	guard(mutex)(&apple->submit_lock);
 	irqs_before = atomic64_read(&apple->irqs);
-
 	seq = pvr_apple_queue_render(apple, job->ctx->vm_ctx, engine, hw,
 				     engine == APPLE_ENGINE_GEOM ?
-					     job->hwrt->hwrt_dataset->free_lists[0] : NULL);
+					     job->hwrt->hwrt_dataset->free_lists[0] : NULL,
+				     job->apple_epoch);
 	kfree(hw);
-	return pvr_apple_job_fence(apple, fence, engine, seq, irqs_before);
+	return pvr_apple_job_fence(apple, fence, engine, seq, irqs_before, job->base.sched);
 }
 
 /**
@@ -2554,6 +2570,7 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 				       APPLE_ENGINE_COMPUTE;
 	struct pvr_apple_fence *fence;
 	s64 irqs_before;
+	int seq;
 
 	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
 	if (!fence)
@@ -2562,9 +2579,10 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 		fence->sched_ctx = job->base.s_fence->finished.context;
 		fence->sched_seqno = job->base.s_fence->finished.seqno;
 	}
+	guard(mutex)(&apple->submit_lock);
 	irqs_before = atomic64_read(&apple->irqs);
-	return pvr_apple_job_fence(apple, fence, engine, apple->chip->submit(apple, job),
-				   irqs_before);
+	seq = apple->chip->submit(apple, job);
+	return pvr_apple_job_fence(apple, fence, engine, seq, irqs_before, job->base.sched);
 }
 
 static bool pvr_apple_chip_is_joint(struct pvr_apple *apple)
@@ -3444,22 +3462,15 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 	return 0;
 }
 
-/**
- * pvr_apple_reset() - Restart the GFX firmware after a job hung
- * @pvr_dev: Target device.
- *
- * Every job in flight ends with -ETIMEDOUT, the hung one and those queued
- * behind it on the firmware's rings, so that nothing waits on the GPU
- * forever. The firmware is shut down, the GPU powered off through state 0,
- * and both started again from the kept firmware image with fresh init data,
- * as at probe. The driver's GPU pages stay: userspace VMs map the data page.
- *
- * Return: 0 once the GPU runs again, or a negative error; then it stays off.
- */
-int pvr_apple_reset(struct pvr_device *pvr_dev)
+/* Judge and cancel the old epoch before releasing submit_lock to power down. */
+int pvr_apple_hang(struct pvr_device *pvr_dev, struct dma_fence *fence, struct pvr_job *job)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
 	struct device *dev = apple_dev(apple);
+	enum pvr_apple_engine stuck = APPLE_ENGINES;
+	struct pvr_context *guilty = NULL;
+	unsigned int limit, strikes;
+	u32 seq = 0;
 	int err;
 
 	/*
@@ -3470,8 +3481,35 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	 */
 	pvr_apple_devfreq_suspend(apple);
 	mutex_lock(&apple->submit_lock);
+	if (fence && dma_fence_is_signaled(fence)) {
+		mutex_unlock(&apple->submit_lock);
+		pvr_apple_devfreq_resume(apple);
+		return 0;
+	}
+
+	if (job) {
+		if (apple->booted && !pm_runtime_status_suspended(dev))
+			guilty = pvr_apple_hang_owner(apple, fence, &stuck, &seq);
+		limit = READ_ONCE(apple_hang_strikes);
+		pvr_apple_report_hang(pvr_dev, fence, job, guilty, stuck, seq, limit);
+		if (guilty) {
+			strikes = atomic_inc_return(&guilty->apple_strikes);
+			if (limit && strikes >= limit) {
+				atomic_set(&guilty->faulty, 1);
+				dev_err(dev, "GPU: pid %d (%s) denied after %u hangs\n",
+					guilty->pid, guilty->comm, strikes);
+			}
+		}
+	}
+
+	apple->guilty_pid = guilty ? guilty->pid : 0;
+	if (guilty)
+		strscpy(apple->guilty_comm, guilty->comm);
+	WRITE_ONCE(apple->epoch, apple->epoch + 1);
+	apple->resets++;
 	dev_warn(dev, "resetting the GPU\n");
-	pvr_apple_cancel_fences(apple, -ETIMEDOUT);
+	pvr_apple_cancel_fences(apple, -ECANCELED, guilty);
+	pvr_context_put(guilty);
 	pvr_apple_forget_scenes(apple);
 	spin_lock_irq(&apple->fence_lock);
 	apple->busy_since = 0;
@@ -3503,6 +3541,11 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	return err;
 }
 
+int pvr_apple_reset(struct pvr_device *pvr_dev)
+{
+	return pvr_apple_hang(pvr_dev, NULL, NULL);
+}
+
 /**
  * pvr_apple_suspend() - Stop the GPU for system sleep
  * @pvr_dev: Target device.
@@ -3515,7 +3558,7 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
  * carries the rest.
  *
  * Return: 0. A GPU that does not retire its jobs is stopped regardless and
- * those jobs end with -ETIMEDOUT.
+ * those jobs end with -ECANCELED.
  */
 int pvr_apple_suspend(struct pvr_device *pvr_dev)
 {
@@ -3529,8 +3572,11 @@ int pvr_apple_suspend(struct pvr_device *pvr_dev)
 	 * nothing to stop. The PM core holds a runtime reference across sleep,
 	 * so pvr_apple_resume() sees the same status and leaves it off too.
 	 */
-	if (pm_runtime_status_suspended(dev))
+	if (pm_runtime_status_suspended(dev)) {
+		guard(mutex)(&apple->submit_lock);
+		WRITE_ONCE(apple->epoch, apple->epoch + 1);
 		return 0;
+	}
 
 	pvr_apple_devfreq_suspend(apple);
 
@@ -3544,7 +3590,8 @@ int pvr_apple_suspend(struct pvr_device *pvr_dev)
 	flush_delayed_work(&apple->poll_work);
 
 	mutex_lock(&apple->submit_lock);
-	n = pvr_apple_cancel_fences(apple, -ETIMEDOUT);
+	WRITE_ONCE(apple->epoch, apple->epoch + 1);
+	n = pvr_apple_cancel_fences(apple, -ECANCELED, NULL);
 	if (n)
 		dev_warn(dev, "%u GPU jobs ended unfinished before sleep\n", n);
 	pvr_apple_forget_scenes(apple);
@@ -3648,7 +3695,7 @@ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
 	while (!mutex_trylock(&apple->submit_lock)) {
 		if (time_after_eq(jiffies, deadline)) {
 			dev_err(dev, "shutdown: submitter did not stop within 1 s; continuing\n");
-			pvr_apple_cancel_fences(apple, -ESHUTDOWN);
+			pvr_apple_cancel_fences(apple, -ESHUTDOWN, NULL);
 			return;
 		}
 		usleep_range(1000, 2000);
@@ -3672,7 +3719,7 @@ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
 		apple->chip->idle(apple);
 	}
 	mutex_unlock(&apple->submit_lock);
-	pvr_apple_cancel_fences(apple, -ESHUTDOWN);
+	pvr_apple_cancel_fences(apple, -ESHUTDOWN, NULL);
 	if (err)
 		dev_warn(dev, "shutdown: GPU jobs timed out; firmware forced off\n");
 	/* No resume, including for a firmware that has never run. */
@@ -3699,7 +3746,7 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 	cancel_delayed_work_sync(&apple->poll_work);
 	cancel_delayed_work_sync(&apple->gate_work);
 	pvr_apple_forget_scenes(apple);
-	pvr_apple_cancel_fences(apple, -ENODEV);
+	pvr_apple_cancel_fences(apple, -ENODEV, NULL);
 	/* the interrupt is off now; a check its thread runs reads the rings */
 	if (apple->chip->irq_thread && apple->fw_irq) {
 		synchronize_irq(apple->fw_irq);

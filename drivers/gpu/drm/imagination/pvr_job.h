@@ -71,6 +71,11 @@ struct pvr_job {
 	/** @apple_armed: Apple: when the job was armed at submit (statistics). */
 	ktime_t apple_armed;
 
+	/** @apple_epoch: Device reset count at queue time. */
+	u32 apple_epoch;
+	/** @apple_reset_fence: Parent reference retained while stopping the scheduler. */
+	struct dma_fence *apple_reset_fence;
+
 	/**
 	 * @apple_pair_done: Apple: for a paired geometry job, a reference to
 	 * its fragment job's scheduler finished fence (used by cross-VM fair
