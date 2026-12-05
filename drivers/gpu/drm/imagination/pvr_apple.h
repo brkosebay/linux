@@ -17,6 +17,7 @@ struct dma_fence;
 struct drm_pvr_heap;
 struct drm_sched_entity;
 struct drm_sched_job;
+struct pvr_apple;
 struct pvr_apple_chip;
 struct pvr_gpu_id;
 struct pvr_context;
@@ -247,12 +248,12 @@ bool pvr_apple_free_list_has_pages(struct pvr_device *pvr_dev);
 u32 pvr_apple_stream_musthave(struct pvr_device *pvr_dev, enum pvr_stream_type type,
 			      u32 *ext_type);
 struct dma_fence *pvr_apple_submit_job(struct pvr_job *job);
-struct dma_fence *pvr_apple_submit_compute_job(struct pvr_device *pvr_dev,
-					       struct pvr_vm_context *vm_ctx, u64 stream,
-					       u64 ctx_state);
+struct dma_fence *pvr_apple_submit_compute_job(struct pvr_job *job, u64 stream, u64 ctx_state);
 struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job);
-void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
-			  struct pvr_job *job);
+int pvr_apple_hang(struct pvr_device *pvr_dev, struct dma_fence *fence, struct pvr_job *job);
+u32 pvr_apple_epoch(struct pvr_device *pvr_dev);
+bool pvr_apple_job_stale(struct pvr_apple *apple, u32 epoch);
+extern unsigned int apple_hang_strikes;
 void pvr_apple_wait_file_jobs(struct pvr_device *pvr_dev);
 int pvr_apple_job_add_deps(struct pvr_job *job);
 struct dma_fence *pvr_apple_prepare_sched_job(struct drm_sched_job *sched_job,
@@ -341,8 +342,14 @@ static inline void pvr_apple_mmu_flush(struct pvr_device *pvr_dev) {}
 static inline void pvr_apple_quiesce(struct pvr_device *pvr_dev) {}
 static inline void pvr_apple_shutdown(struct pvr_device *pvr_dev) {}
 static inline void pvr_apple_wait_file_jobs(struct pvr_device *pvr_dev) {}
-static inline void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
-			  struct pvr_job *job) {}
+static inline int pvr_apple_hang(struct pvr_device *pvr_dev, struct dma_fence *fence,
+				 struct pvr_job *job)
+{
+	return -ENODEV;
+}
+
+static inline u32 pvr_apple_epoch(struct pvr_device *pvr_dev) { return 0; }
+static inline bool pvr_apple_job_stale(struct pvr_apple *apple, u32 epoch) { return false; }
 static inline void pvr_apple_vm_fini(struct pvr_device *pvr_dev,
 				     struct pvr_vm_context *vm_ctx) {}
 static inline const struct pvr_stream_cmd_defs *

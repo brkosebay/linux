@@ -20,9 +20,15 @@
 
 #include <drm/drm_print.h>
 #include <drm/gpu_scheduler.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 
 #define APPLE_QUEUE_TIMEOUT_MS	5000
+#define APPLE_HANG_CLEAN_JOBS	1000
+
+unsigned int apple_hang_strikes = 2;
+module_param(apple_hang_strikes, uint, 0644);
+MODULE_PARM_DESC(apple_hang_strikes, "Restarts before an Apple GPU context is denied (0: never)");
 
 static struct dma_fence *pvr_apple_submit(struct pvr_job *job)
 {
@@ -35,8 +41,7 @@ static struct dma_fence *pvr_apple_submit(struct pvr_job *job)
 	if (job->type != DRM_PVR_JOB_TYPE_COMPUTE)
 		return ERR_PTR(-EOPNOTSUPP);
 
-	return pvr_apple_submit_compute_job(job->pvr_dev, job->ctx->vm_ctx,
-					    cmd->regs.cdm_ctrl_stream_base,
+	return pvr_apple_submit_compute_job(job, cmd->regs.cdm_ctrl_stream_base,
 					    cmd->regs.cdm_context_state_base_addr);
 }
 
@@ -60,8 +65,6 @@ static struct dma_fence *pvr_apple_run_job(struct drm_sched_job *sched_job)
 	if (IS_ERR(fence))
 		pvr_power_put(job->pvr_dev);
 	else
-		pvr_apple_fence_bind(job->pvr_dev, fence, sched_job->sched);
-	if (!IS_ERR(fence))
 		pvr_apple_job_ran(job, start);
 	return fence;
 }
@@ -70,25 +73,37 @@ static enum drm_gpu_sched_stat pvr_apple_timedout_job(struct drm_sched_job *sche
 {
 	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
 	struct drm_gpu_scheduler *sched = sched_job->sched;
+	struct drm_sched_job *pending;
+	struct pvr_job *other;
 	int err;
 
 	/*
-	 * Report the hang, restart the GPU (every job in flight ends with
-	 * -ETIMEDOUT) and accept no further jobs on the guilty context: its
-	 * owner sees the device lost, every other client goes on.
-	 *
-	 * The scheduler took the job off its pending list; drm_sched_stop()
-	 * puts it back, and drm_sched_start() completes it and the others
-	 * from their cancelled fences, so that free_job() runs for each.
+	 * stop() detaches unfinished parents. Hold them while it runs so
+	 * start() propagates each hardware fence's own completion status.
+	 * The timeout job has already been taken off the pending list.
 	 */
+	drm_sched_wqueue_stop(sched);
 	if (pvr_apple_fence_faulted(sched_job->s_fence->parent))
 		drm_err(from_pvr_device(job->pvr_dev), "Apple GPU job lost to firmware fault\n");
 	else
 		drm_err(from_pvr_device(job->pvr_dev), "Apple GPU job timed out\n");
-	pvr_apple_report_hang(job->pvr_dev, sched_job->s_fence->parent, job);
-	atomic_set(&job->ctx->faulty, 1);
+	job->apple_reset_fence = dma_fence_get(sched_job->s_fence->parent);
+	drm_sched_for_each_pending_job(pending, sched, NULL) {
+		other = container_of(pending, struct pvr_job, base);
+		other->apple_reset_fence = dma_fence_get(pending->s_fence->parent);
+	}
 	drm_sched_stop(sched, sched_job);
-	err = pvr_apple_reset(job->pvr_dev);
+	/* A failed run_job() can finish without ever installing a parent. */
+	if (job->apple_reset_fence)
+		err = pvr_apple_hang(job->pvr_dev, job->apple_reset_fence, job);
+	else
+		err = 0;
+	drm_sched_for_each_pending_job(pending, sched, NULL) {
+		other = container_of(pending, struct pvr_job, base);
+		/* Transfer the saved reference back to the scheduler fence. */
+		smp_store_release(&pending->s_fence->parent, other->apple_reset_fence);
+		other->apple_reset_fence = NULL;
+	}
 	drm_sched_start(sched, 0);
 	return err ? DRM_GPU_SCHED_STAT_ENODEV : DRM_GPU_SCHED_STAT_RESET;
 }
@@ -97,6 +112,12 @@ static void pvr_apple_free_job(struct drm_sched_job *sched_job)
 {
 	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
 
+	if (!sched_job->s_fence->finished.error && !atomic_read(&job->ctx->faulty) &&
+	    atomic_inc_return(&job->ctx->apple_clean) > APPLE_HANG_CLEAN_JOBS) {
+		atomic_set(&job->ctx->apple_strikes, 0);
+		atomic_set(&job->ctx->apple_clean, 0);
+	}
+	dma_fence_put(job->apple_reset_fence);
 	drm_sched_job_cleanup(sched_job);
 
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT && job->paired_job)
@@ -190,6 +211,7 @@ int pvr_apple_queue_job_init(struct pvr_job *job, u64 drm_client_id)
 {
 	struct pvr_queue *queue;
 
+	job->apple_epoch = pvr_apple_epoch(job->pvr_dev);
 	if (atomic_read(&job->ctx->faulty))
 		return -EIO;
 	queue = pvr_context_get_queue_for_job(job->ctx, job->type);

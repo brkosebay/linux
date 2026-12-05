@@ -147,6 +147,12 @@ struct pvr_apple {
 	struct mutex submit_lock;	/* job slots, rings, producer index, GPU VM */
 	struct mutex wb_lock;		/* &pvr_apple_chip.write_out and wb_seq */
 	u32 wb_seq[APPLE_ENGINES];	/* compute/fragment jobs written out, up to this stamp */
+	u32 epoch;
+	u64 resets;
+	u64 victims;
+	u64 stale_jobs;
+	pid_t guilty_pid;
+	char guilty_comm[TASK_COMM_LEN];
 	u32 last_seq;			/* last submitted compute job */
 	u32 ta_seq;			/* last submitted geometry job */
 	u32 frag_seq;			/* last submitted fragment job */
@@ -521,6 +527,7 @@ struct pvr_apple_chip {
 	void (*irq_checked)(struct pvr_apple *apple, unsigned int retired, bool polled);
 
 	int (*prepare_job)(struct pvr_apple *apple, struct pvr_job *job);
+	/* Called with submit_lock held through publication of the hardware fence. */
 	int (*submit)(struct pvr_apple *apple, struct pvr_job *job);
 	u32 (*engine_done)(struct pvr_apple *apple, enum pvr_apple_engine engine);
 	u32 (*max_power_state)(struct pvr_apple *apple);
@@ -570,8 +577,6 @@ void pvr_apple_report_mmu_fault(struct pvr_apple *apple);
 void pvr_apple_firmware_fault(struct pvr_apple *apple);
 bool pvr_apple_fence_faulted(struct dma_fence *fence);
 void pvr_apple_job_ran(struct pvr_job *job, ktime_t start);
-void pvr_apple_fence_bind(struct pvr_device *pvr_dev, struct dma_fence *fence,
-			  struct drm_gpu_scheduler *sched);
 int pvr_apple_fw_load(struct pvr_apple *apple, size_t max_size);
 int pvr_apple_wait_idle(struct pvr_apple *apple, unsigned int timeout_us);
 int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state);
