@@ -311,6 +311,8 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 	ctx->data_size = ctx_size;
 	ctx->type = args->type;
 	ctx->flags = args->flags;
+	ctx->pid = task_tgid_nr(current);
+	get_task_comm(ctx->comm, current->group_leader);
 	ctx->pvr_dev = pvr_dev;
 	kref_init(&ctx->ref_count);
 

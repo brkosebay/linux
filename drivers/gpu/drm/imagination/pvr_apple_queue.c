@@ -85,7 +85,7 @@ static enum drm_gpu_sched_stat pvr_apple_timedout_job(struct drm_sched_job *sche
 		drm_err(from_pvr_device(job->pvr_dev), "Apple GPU job lost to firmware fault\n");
 	else
 		drm_err(from_pvr_device(job->pvr_dev), "Apple GPU job timed out\n");
-	pvr_apple_report_hang(job->pvr_dev, sched_job->s_fence->parent);
+	pvr_apple_report_hang(job->pvr_dev, sched_job->s_fence->parent, job);
 	atomic_set(&job->ctx->faulty, 1);
 	drm_sched_stop(sched, sched_job);
 	err = pvr_apple_reset(job->pvr_dev);
@@ -112,6 +112,13 @@ static const struct drm_sched_backend_ops pvr_apple_sched_ops = {
 	.timedout_job = pvr_apple_timedout_job,
 	.free_job = pvr_apple_free_job,
 };
+
+struct pvr_context *pvr_apple_sched_ctx(struct drm_gpu_scheduler *sched)
+{
+	if (!sched || sched->ops != &pvr_apple_sched_ops)
+		return NULL;
+	return container_of(sched, struct pvr_queue, scheduler)->ctx;
+}
 
 bool pvr_apple_sched_is_render(struct drm_gpu_scheduler *sched)
 {

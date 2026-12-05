@@ -554,7 +554,8 @@ static void pvr_apple_t8015_report_fault(struct pvr_apple *apple)
 }
 
 /* A job that timed out: its fault, unless the fault was caught and logged */
-static void pvr_apple_t8015_report_hang(struct pvr_apple *apple)
+static void pvr_apple_t8015_report_hang(struct pvr_apple *apple,
+				       enum pvr_apple_engine engine, u32 seq)
 {
 	if (!READ_ONCE(apple->fault))
 		pvr_apple_t8015_report_fault(apple);

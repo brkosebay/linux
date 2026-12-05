@@ -66,6 +66,14 @@ enum pvr_apple_engine {
 	APPLE_ENGINES
 };
 
+struct pvr_apple_job_state {
+	bool held;
+	u64 start, end;
+	u8 waits_engine;
+	u32 waits_seq;
+	bool waits_done;
+};
+
 /*
  * Where pvr_apple.c reads and writes the memory shared with the firmware:
  * offsets into pvr_apple.heap, set by the chip's init().
@@ -365,6 +373,7 @@ struct pvr_apple {
  * @prepare_frag: The same for a fragment job and @write_frag.
  * @write_geom: Write geometry job @seq and its work-ring entry.
  * @write_frag: Write fragment job @seq and its work-ring entry.
+ * @job_state: Read the render job's slot and dependency from firmware memory.
  * @report_hang: Log what else the firmware recorded about a job that timed out.
  * @heaps: The userspace heaps (DRM_PVR_HEAP_*), if not powervr's Apple heaps
  *	below 2^38. Optional.
@@ -498,7 +507,9 @@ struct pvr_apple_chip {
 	void (*prepare_frag)(void *hw, struct pvr_job *job);
 	void (*write_geom)(struct pvr_apple *apple, u32 seq, const void *hw);
 	void (*write_frag)(struct pvr_apple *apple, u32 seq, const void *hw);
-	void (*report_hang)(struct pvr_apple *apple);
+	bool (*job_state)(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq,
+			  struct pvr_apple_job_state *st);
+	void (*report_hang)(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq);
 	void (*report_fault)(struct pvr_apple *apple);
 	bool (*fault_recorded)(struct pvr_apple *apple);
 	void (*debugfs_show)(struct pvr_apple *apple, struct seq_file *s);
@@ -570,6 +581,7 @@ int pvr_apple_firmware_irq_init(struct pvr_apple *apple, int irq);
 void pvr_apple_firmware_notify(struct pvr_apple *apple);
 void pvr_apple_firmware_event(struct pvr_apple *apple);
 void pvr_apple_firmware_progress(struct pvr_apple *apple);
+struct pvr_context *pvr_apple_sched_ctx(struct drm_gpu_scheduler *sched);
 bool pvr_apple_sched_is_render(struct drm_gpu_scheduler *sched);
 struct pvr_apple_fw_deps {
 	u32 geom;
