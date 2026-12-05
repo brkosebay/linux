@@ -16,6 +16,7 @@
 int apple_pmgr_pixel_clock_rates(unsigned long *stock_hz, unsigned long *hz,
 				 unsigned int max);
 int apple_pmgr_pixel_clock_set(unsigned long hz);
+int apple_pmgr_pixel_clock_stock(void);
 #else
 static inline int apple_pmgr_pixel_clock_rates(unsigned long *stock_hz,
 						unsigned long *hz,
@@ -25,6 +26,11 @@ static inline int apple_pmgr_pixel_clock_rates(unsigned long *stock_hz,
 }
 
 static inline int apple_pmgr_pixel_clock_set(unsigned long hz)
+{
+	return -ENODEV;
+}
+
+static inline int apple_pmgr_pixel_clock_stock(void)
 {
 	return -ENODEV;
 }

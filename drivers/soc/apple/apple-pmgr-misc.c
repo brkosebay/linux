@@ -159,6 +159,8 @@ static int __maybe_unused apple_pmgr_misc_resume_noirq(struct device *dev)
 #define S8000_SOC_PS_CURRENT		GENMASK(11, 8)
 #define S8000_PIXEL_SEL_STOCK		9
 #define S8000_PIXEL_SEL_SPARE		2
+/* PLL2 clocks the memory; a boot loader that retunes it moves it off this. */
+#define S8000_PLL2_STOCK_HZ		1200000000UL
 
 static DEFINE_MUTEX(apple_pmgr_pixel_lock);
 static struct apple_pmgr_misc *apple_pmgr_pixel_misc;
@@ -206,6 +208,9 @@ static unsigned long s8000_pixel_sel_hz(struct regmap *pmgr, unsigned int sel)
 	src = FIELD_GET(S8000_SPARE_SRC, word);
 	div = FIELD_GET(S8000_SPARE_DIV, word);
 	if (src >= ARRAY_SIZE(src_pll) || !div)
+		return 0;
+	/* Not from a memory PLL that was retuned: only its stock rate was run. */
+	if (src_pll[src] == 2 && s8000_pll_hz(pmgr, 2) != S8000_PLL2_STOCK_HZ)
 		return 0;
 	/*
 	 * No other clock may run from the generator. Clocks 27 and 28 have a
@@ -365,6 +370,33 @@ int apple_pmgr_pixel_clock_set(unsigned long hz)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_pixel_clock_set);
+
+/**
+ * apple_pmgr_pixel_clock_stock - is the pixel clock the stock one, to stay?
+ *
+ * Returns 0 if both the mux and the high state's record select the stock
+ * source, so that no later state change leaves it; -EBUSY if not.
+ */
+int apple_pmgr_pixel_clock_stock(void)
+{
+	struct apple_pmgr_misc *misc;
+	u32 rec, mux;
+
+	guard(mutex)(&apple_pmgr_pixel_lock);
+	misc = apple_pmgr_pixel_misc;
+	if (!misc)
+		return -ENODEV;
+	if (regmap_read(misc->pmgr,
+			S8000_SOC_RECORD_W1(misc->devices[DEV_SOC].active_state),
+			&rec) ||
+	    regmap_read(misc->pmgr, S8000_CLK_MUX(S8000_CLK_PIXEL), &mux))
+		return -EIO;
+	if (FIELD_GET(S8000_SOC_RECORD_PIXEL, rec) != S8000_PIXEL_SEL_STOCK ||
+	    FIELD_GET(S8000_CLK_MUX_SEL, mux) != S8000_PIXEL_SEL_STOCK)
+		return -EBUSY;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_pixel_clock_stock);
 
 static void apple_pmgr_pixel_clock_remove(void *data)
 {
