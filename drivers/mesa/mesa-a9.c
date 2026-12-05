@@ -3981,6 +3981,14 @@ static const struct file_operations mesa_a9_match_fops = {
 	.write = mesa_a9_match_write,
 };
 
+/*
+ * The version of this directory as an interface, as in the SEP driver: the
+ * tooling that brings the sensor session up through these files reads it
+ * first and stops at a number it was not written for.  Raise it with every
+ * change that a sequence written against the old number could notice.
+ */
+static u32 mesa_a9_dbg_abi = 1;
+
 static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
 {
 	mesa->dbg = debugfs_create_dir("mesa-a9", NULL);
@@ -3989,6 +3997,7 @@ static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
 		return;
 	}
 
+	debugfs_create_u32("abi", 0444, mesa->dbg, &mesa_a9_dbg_abi);
 	debugfs_create_file("state", 0444, mesa->dbg, mesa,
 			    &mesa_a9_state_fops);
 	debugfs_create_file("arm", 0200, mesa->dbg, mesa, &mesa_a9_arm_fops);
