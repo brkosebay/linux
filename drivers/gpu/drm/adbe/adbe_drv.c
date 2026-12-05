@@ -74,8 +74,12 @@
  * 4-lane 2.7 Gb/s link, which a stock boot loader never trains. The clock
  * changes in the CRTC enable of a modeset, with the pipe parked; the frame
  * rate, the link and a parameter packet are then checked, and a miss puts
- * the stock clock back. Sleep, shutdown and unbind return to the stock
- * clock. The touch controller's display sync is the timing generator's frame
+ * the stock clock back. Shutdown and unbind return to the stock clock. So
+ * does a system sleep, before user space is frozen and so before any device
+ * suspends: a clock change takes the whole SoC through its low state, which
+ * must not happen while other devices suspend or resume. The mode's clock
+ * comes back some seconds after the wake, with the panel lit; the modes in
+ * between run the stock clock. The touch controller's display sync is the timing generator's frame
  * toggle, so above the stock rate the touch driver makes its own from the
  * frame boundaries reported here (linux/soc/apple/display-sync.h).
  */
@@ -101,6 +105,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -537,6 +542,13 @@ struct adbe {
 	unsigned long rates[APPLE_PMGR_PIXEL_RATES];
 	unsigned int nrates;
 	struct mutex rate_lock;
+	/*
+	 * Under rate_lock: a system sleep is under way, every modeset runs
+	 * the stock clock. rate_work returns to the mode's clock afterwards.
+	 */
+	bool rate_hold;
+	struct delayed_work rate_work;
+	struct notifier_block rate_nb;
 
 	/* Staged by the plane update, pushed by the CRTC flush. */
 	u32 next_base;
@@ -1873,15 +1885,19 @@ static int adbe_tuning_verify(struct adbe *adbe, unsigned long hz)
 	return 0;
 }
 
-/* Caller holds rate_lock; the pipe is parked and vblank is off. */
-static void adbe_tuning_set(struct adbe *adbe, unsigned long hz)
+/*
+ * Caller holds rate_lock; the pipe is parked and vblank is off. An error
+ * means the clock is not known to be the stock one: cur_hz is then 0 and the
+ * touch driver keeps its sync line still.
+ */
+static int adbe_tuning_set(struct adbe *adbe, unsigned long hz)
 {
 	unsigned long stock = adbe->stock_hz, div;
 	u32 frame_ns, mhz;
 	int ret;
 
 	if (!stock || hz == adbe->cur_hz)
-		return;
+		return 0;
 
 	/* The display's sync is unusable while the clock moves. */
 	adbe_sync_rate(adbe, 0, 1, 0);
@@ -1896,9 +1912,15 @@ static void adbe_tuning_set(struct adbe *adbe, unsigned long hz)
 		hz = stock;
 		ret = apple_pmgr_pixel_clock_set(hz);
 	}
-	if (ret)
+	/* Stock is believed only from the state record and the mux. */
+	if (!ret && hz == stock)
+		ret = apple_pmgr_pixel_clock_stock();
+	if (ret) {
 		dev_err(adbe->drm.dev, "pixel clock not confirmed at %lu Hz: %d\n",
 			hz, ret);
+		adbe->cur_hz = 0;
+		return ret;
+	}
 	adbe->cur_hz = hz;
 
 	frame_ns = div64_u64(adbe_tuning_frame_pixels(adbe) * NSEC_PER_SEC, hz);
@@ -1907,24 +1929,137 @@ static void adbe_tuning_set(struct adbe *adbe, unsigned long hz)
 	adbe_sync_rate(adbe, hz / div, stock / div, frame_ns);
 	dev_info(adbe->drm.dev, "pixel clock %lu Hz, refresh %u.%03u Hz\n", hz,
 		 mhz / 1000, mhz % 1000);
+	return 0;
 }
 
 static void adbe_tuning_apply(struct adbe *adbe,
 			      const struct drm_display_mode *mode)
 {
 	guard(mutex)(&adbe->rate_lock);
-	adbe_tuning_set(adbe, adbe_tuning_mode_hz(adbe, mode));
+	adbe_tuning_set(adbe, adbe->rate_hold ? adbe->stock_hz :
+			adbe_tuning_mode_hz(adbe, mode));
 }
 
-/* Before sleep, shutdown and unbind; the CRTC is off. */
-static void adbe_tuning_stock(struct adbe *adbe)
+/* The CRTC is off. One more try: nothing may sleep or shut down above stock. */
+static int adbe_tuning_stock(struct adbe *adbe)
 {
+	int ret;
+
 	guard(mutex)(&adbe->rate_lock);
-	adbe_tuning_set(adbe, adbe->stock_hz);
+	ret = adbe_tuning_set(adbe, adbe->stock_hz);
+	if (ret)
+		ret = adbe_tuning_set(adbe, adbe->stock_hz);
+	return ret;
+}
+
+/*
+ * Bring the clock in line with rate_hold and the mode. A lit CRTC goes
+ * through a full modeset, whose enable changes the clock with the pipe
+ * parked; with the CRTC off the pipe is parked already.
+ */
+static int adbe_tuning_resync(struct adbe *adbe)
+{
+	struct drm_device *drm = &adbe->drm;
+	struct drm_modeset_acquire_ctx ctx;
+	bool change;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	if (adbe->crtc.state->active) {
+		scoped_guard(mutex, &adbe->rate_lock)
+			change = adbe->stock_hz && adbe->cur_hz !=
+				 (adbe->rate_hold ? adbe->stock_hz :
+				  adbe_tuning_mode_hz(adbe, &adbe->crtc.state->mode));
+		ret = change ? drm_atomic_helper_reset_crtc(&adbe->crtc, &ctx) : 0;
+	} else {
+		scoped_guard(mutex, &adbe->rate_lock)
+			change = adbe->rate_hold;
+		ret = change ? adbe_tuning_stock(adbe) : 0;
+	}
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	return ret;
+}
+
+/*
+ * Clear of what else starts at a wake: the touch controller's firmware boot
+ * takes seconds and may be tried three times.
+ */
+#define ADBE_TUNING_WAKE_MS	12000
+
+/* After a wake, with user space running again: back to the mode's clock. */
+static void adbe_tuning_rate_work(struct work_struct *work)
+{
+	struct adbe *adbe = container_of(work, struct adbe, rate_work.work);
+	int ret;
+
+	scoped_guard(mutex, &adbe->rate_lock) {
+		adbe->rate_hold = false;
+		if (!adbe->stock_hz)
+			return;
+	}
+	/* Panel dark or link not as wanted: the next modeset decides. */
+	if (adbe_tuning_link(adbe))
+		return;
+	ret = adbe_tuning_resync(adbe);
+	if (ret)
+		dev_warn(adbe->drm.dev, "refresh rate not restored after sleep: %d\n",
+			 ret);
+}
+
+/*
+ * A sleep begins, user space still runs: stock clock from here until
+ * rate_work, confirmed from the PMGR, or no sleep.
+ */
+static int adbe_tuning_pm(struct notifier_block *nb, unsigned long action,
+			  void *data)
+{
+	struct adbe *adbe = container_of(nb, struct adbe, rate_nb);
+	bool stock;
+	int ret;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+		/* Waits for a switch in flight, then for rate_work. */
+		scoped_guard(mutex, &adbe->rate_lock) {
+			adbe->rate_hold = true;
+			stock = !adbe->stock_hz;
+		}
+		cancel_delayed_work_sync(&adbe->rate_work);
+		if (stock)
+			break;
+		ret = adbe_tuning_resync(adbe);
+		scoped_guard(mutex, &adbe->rate_lock)
+			stock = adbe->cur_hz == adbe->stock_hz;
+		if (ret || !stock || apple_pmgr_pixel_clock_stock()) {
+			dev_err(adbe->drm.dev,
+				"stock pixel clock not confirmed (%d), no sleep\n",
+				ret);
+			/* No PM_POST_* follows a refusal. */
+			schedule_delayed_work(&adbe->rate_work,
+					      msecs_to_jiffies(ADBE_TUNING_WAKE_MS));
+			return notifier_from_errno(-EBUSY);
+		}
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+		schedule_delayed_work(&adbe->rate_work,
+				      msecs_to_jiffies(ADBE_TUNING_WAKE_MS));
+		break;
+	}
+	return NOTIFY_DONE;
 }
 
 static void adbe_tuning_register(struct adbe *adbe, bool on)
 {
+	if (on) {
+		INIT_DELAYED_WORK(&adbe->rate_work, adbe_tuning_rate_work);
+		adbe->rate_nb.notifier_call = adbe_tuning_pm;
+		register_pm_notifier(&adbe->rate_nb);
+	} else {
+		unregister_pm_notifier(&adbe->rate_nb);
+		cancel_delayed_work_sync(&adbe->rate_work);
+	}
 	guard(mutex)(&adbe_sync_lock);
 	if (!on)
 		adbe_sync_vbi(adbe, false);
@@ -1947,8 +2082,9 @@ static inline void adbe_tuning_apply(struct adbe *adbe,
 {
 }
 
-static inline void adbe_tuning_stock(struct adbe *adbe)
+static inline int adbe_tuning_stock(struct adbe *adbe)
 {
+	return 0;
 }
 
 static inline void adbe_tuning_register(struct adbe *adbe, bool on)
@@ -4338,11 +4474,15 @@ static int adbe_suspend(struct device *dev)
 	if (ret)
 		return ret;
 	/*
-	 * The pipe now shows the black boot framebuffer. The link is trained
-	 * again on wake at the stock clock; the CRTC's enable then returns to
-	 * the mode's clock.
+	 * The pipe now shows the black boot framebuffer. The clock went back
+	 * to stock before user space was frozen (adbe_tuning_pm); this only
+	 * confirms it, and refuses the sleep otherwise.
 	 */
-	adbe_tuning_stock(adbe);
+	ret = adbe_tuning_stock(adbe);
+	if (ret) {
+		drm_mode_config_helper_resume(&adbe->drm);
+		return ret;
+	}
 	adbe_panel_off(adbe);
 
 	return 0;
