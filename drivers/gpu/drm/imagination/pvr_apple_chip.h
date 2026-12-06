@@ -193,7 +193,7 @@ struct pvr_apple {
 	 * @last_frag, latest first, with the VMs they run in, and the VM
 	 * @last_frag runs in.
 	 */
-#define PVR_APPLE_FRAG_HIST 3
+#define PVR_APPLE_FRAG_HIST 6
 	struct dma_fence *frag_hist[PVR_APPLE_FRAG_HIST];
 	const struct pvr_vm_context *frag_hist_vm[PVR_APPLE_FRAG_HIST];
 	const struct pvr_vm_context *last_frag_vm;
