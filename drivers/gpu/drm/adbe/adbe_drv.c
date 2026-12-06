@@ -989,6 +989,15 @@ static void adbe_flip_timeout(struct timer_list *t)
 }
 
 /*
+ * Frames that reached the screen: plane updates a commit pushed with a new
+ * framebuffer. Commits without damage still complete a page-flip event but
+ * push nothing, so this, not the event count, is the displayed frame count.
+ */
+static unsigned long adbe_frames;
+module_param_named(frames, adbe_frames, ulong, 0444);
+MODULE_PARM_DESC(frames, "Plane updates with a new framebuffer since load (displayed frames)");
+
+/*
  * Push one plane update: base and, if it changed, stride. Sleeps for at most
  * ADBE_KICK_WAIT_US on the FIFO; a busy FIFO skips the update. If @event is
  * given and vblank is available, it completes when the pipe applies the
@@ -1527,7 +1536,8 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (adbe->next_dirty) {
 		adbe->next_dirty = false;
 		adbe->ov_dirty = false;
-		adbe_kick(adbe, adbe->next_format, adbe->next_base, adbe->next_stride, &event);
+		if (!adbe_kick(adbe, adbe->next_format, adbe->next_base, adbe->next_stride, &event))
+			WRITE_ONCE(adbe_frames, adbe_frames + 1);
 	} else if (cm_changed || adbe->ov_dirty) {
 		/*
 		 * The matrix and the overlay go in a packet, which also carries
