@@ -392,8 +392,6 @@ struct apple_z2 {
 	struct hrtimer soft_timer;
 	struct gpio_desc *soft_gpio;
 	bool soft_registered;
-	bool sync_selected;	/* the driver has chosen a route at least once */
-	bool sync_wanted;	/* and wants the display sync on */
 	u32 soft_num, soft_den, soft_frame_ns;
 	bool soft_run;		/* under soft_spin, with the two below */
 	u32 soft_acc;
@@ -485,7 +483,7 @@ static void apple_z2_soft_vblank(struct apple_display_sync_client *client,
  * display's rate say: off, on the display's route, or under our own toggle
  * (held still while the display changes its clock, soft_num 0).
  */
-static int apple_z2_sync_apply(struct apple_z2 *z2)
+static int apple_z2_sync_apply(struct apple_z2 *z2, bool wanted)
 {
 	struct device *dev = &z2->spidev->dev;
 	struct gpio_desc *gpio;
@@ -497,14 +495,14 @@ static int apple_z2_sync_apply(struct apple_z2 *z2)
 	raw_spin_unlock_irqrestore(&z2->soft_spin, flags);
 	hrtimer_cancel(&z2->soft_timer);
 
-	if (!z2->sync_wanted || z2->soft_num == z2->soft_den) {
+	if (!wanted || z2->soft_num == z2->soft_den) {
 		/* The pin cannot take the display's route while it is a GPIO. */
 		if (z2->soft_gpio) {
 			devm_gpiod_put(dev, z2->soft_gpio);
 			z2->soft_gpio = NULL;
 		}
 		return pinctrl_select_state(z2->sync_pinctrl,
-					    z2->sync_wanted ? z2->sync_active :
+					    wanted ? z2->sync_active :
 					    z2->sync_inactive);
 	}
 
@@ -538,12 +536,14 @@ static void apple_z2_soft_rate(struct apple_display_sync_client *client,
 	int error;
 
 	guard(mutex)(&z2->soft_lock);
+	if (num == den && z2->soft_num == z2->soft_den)
+		return;
 	z2->soft_num = num;
 	z2->soft_den = den;
 	z2->soft_frame_ns = frame_ns;
-	if (!z2->sync_selected)
+	if (!z2->platform_powered)
 		return;
-	error = apple_z2_sync_apply(z2);
+	error = apple_z2_sync_apply(z2, true);
 	if (error)
 		dev_warn(&z2->spidev->dev, "display sync route: %d\n", error);
 	else if (num > den)
@@ -593,15 +593,19 @@ static int apple_z2_soft_sync_init(struct apple_z2 *z2)
 
 static int apple_z2_sync_select(struct apple_z2 *z2, struct pinctrl_state *state)
 {
-	if (!z2->soft_registered)
+	if (!z2->soft_registered || z2->soft_num == z2->soft_den)
 		return pinctrl_select_state(z2->sync_pinctrl, state);
 
-	guard(mutex)(&z2->soft_lock);
-	z2->sync_selected = true;
-	z2->sync_wanted = state == z2->sync_active;
-	return apple_z2_sync_apply(z2);
+	return apple_z2_sync_apply(z2, state == z2->sync_active);
 }
+
+/* Read platform_powered only between complete pin and power transitions. */
+DEFINE_GUARD(apple_z2_sync_power, struct apple_z2 *,
+	     if (_T->soft_registered) mutex_lock(&_T->soft_lock),
+	     if (_T->soft_registered) mutex_unlock(&_T->soft_lock));
 #else
+DEFINE_GUARD(apple_z2_sync_power, struct apple_z2 *, (void)_T, (void)_T);
+
 static int apple_z2_soft_sync_init(struct apple_z2 *z2)
 {
 	return 0;
@@ -3324,14 +3328,9 @@ reclaim_gpios:
 	return error;
 }
 
-static void apple_z2_platform_power_off(struct apple_z2 *z2)
+static void apple_z2_platform_power_off_locked(struct apple_z2 *z2)
 {
 	int error;
-
-	if (apple_z2_is_j72(z2)) {
-		apple_z2_j72_power_off(z2);
-		return;
-	}
 
 	if (apple_z2_is_gen1(z2))
 		apple_z2_gen1_restore_irq_type(z2);
@@ -3456,6 +3455,17 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 	z2->platform_powered = false;
 }
 
+static void apple_z2_platform_power_off(struct apple_z2 *z2)
+{
+	if (apple_z2_is_j72(z2)) {
+		apple_z2_j72_power_off(z2);
+		return;
+	}
+
+	guard(apple_z2_sync_power)(z2);
+	apple_z2_platform_power_off_locked(z2);
+}
+
 static int apple_z2_enable_clock(struct apple_z2 *z2)
 {
 	int error;
@@ -3475,6 +3485,8 @@ static int apple_z2_enable_clock(struct apple_z2 *z2)
 static int apple_z2_k1_power_on(struct apple_z2 *z2)
 {
 	int error;
+
+	guard(apple_z2_sync_power)(z2);
 
 	gpiod_set_value_cansleep(z2->reset_gpio, 1);
 	/* A failed analog disable must not accumulate regulator enable counts. */
@@ -3501,7 +3513,7 @@ static int apple_z2_k1_power_on(struct apple_z2 *z2)
 	return 0;
 
 err_power_off:
-	apple_z2_platform_power_off(z2);
+	apple_z2_platform_power_off_locked(z2);
 	return dev_err_probe(&z2->spidev->dev, error, "power-on failed\n");
 }
 
@@ -3612,6 +3624,8 @@ static int apple_z2_j71t_power_on(struct apple_z2 *z2)
 {
 	int error;
 
+	guard(apple_z2_sync_power)(z2);
+
 	gpiod_set_value_cansleep(z2->reset_gpio, 1);
 	usleep_range(5000, 6000);
 
@@ -3656,7 +3670,7 @@ static int apple_z2_j71t_power_on(struct apple_z2 *z2)
 	return 0;
 
 err_power_off:
-	apple_z2_platform_power_off(z2);
+	apple_z2_platform_power_off_locked(z2);
 	return error;
 }
 
@@ -5421,7 +5435,7 @@ static const struct apple_z2_chip_info apple_z2_j71b_info = {
 };
 
 /* J72 supplies and the reference clock have independent native providers. */
-static void apple_z2_j72_power_off(struct apple_z2 *z2)
+static void apple_z2_j72_power_off_locked(struct apple_z2 *z2)
 {
 	int error;
 
@@ -5454,9 +5468,17 @@ failed:
 	dev_err(&z2->spidev->dev, "J72 power-off failed: %d\n", error);
 }
 
+static void apple_z2_j72_power_off(struct apple_z2 *z2)
+{
+	guard(apple_z2_sync_power)(z2);
+	apple_z2_j72_power_off_locked(z2);
+}
+
 static int apple_z2_j72_power_on(struct apple_z2 *z2)
 {
 	int error;
+
+	guard(apple_z2_sync_power)(z2);
 
 	if (z2->platform_powered)
 		return 0;
@@ -5495,7 +5517,7 @@ static int apple_z2_j72_power_on(struct apple_z2 *z2)
 	return 0;
 
 stop:
-	apple_z2_j72_power_off(z2);
+	apple_z2_j72_power_off_locked(z2);
 	return error;
 }
 
