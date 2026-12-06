@@ -618,6 +618,7 @@ struct pvr_apple_s8003 {
 	struct work_struct ring_defer_work; /* rings deferred doorbells under submit_lock */
 	u32 ring_defer_mask;		/* bit 0 = DM0 (GEOM/COMP), bit 1 = DM1 (FRAG) */
 	ktime_t ring_defer_since;	/* when the current deferred batch started */
+	ktime_t ring_defer_deadline;
 	u64 work_ring_queued;
 	u64 ring_defer_held, ring_defer_ring, ring_defer_cap;
 	struct mutex event_lock;	/* the rings the firmware posts to */
@@ -3167,19 +3168,29 @@ static int s8003_ring_mask(struct pvr_apple *apple, u32 dm_mask)
 	return err;
 }
 
+/* Send the incoming and held doorbells together under submit_lock. */
+static int s8003_ring_defer_send(struct pvr_apple *apple, u32 mask)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+
+	if (s->ring_defer_mask)
+		hrtimer_try_to_cancel(&s->ring_defer_timer);
+	mask |= s->ring_defer_mask;
+	s->ring_defer_mask = 0;
+	s->ring_defer_since = 0;
+	s->ring_defer_deadline = 0;
+	return s8003_ring_mask(apple, mask);
+}
+
 /* Flush any deferred doorbells now (before blocking under submit_lock). */
 static void s8003_ring_defer_flush(struct pvr_apple *apple)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
-	u32 mask = s->ring_defer_mask;
 
-	if (!mask)
-		return;
-	s->ring_defer_mask = 0;
-	s->ring_defer_since = 0;
-	hrtimer_try_to_cancel(&s->ring_defer_timer);
-	s->ring_defer_ring++;
-	s8003_ring_mask(apple, mask);
+	if (s->ring_defer_mask) {
+		s->ring_defer_ring++;
+		s8003_ring_defer_send(apple, 0);
+	}
 }
 
 static int s8003_ring_defer_or_now(struct pvr_apple *apple, u32 dm_mask)
@@ -3187,29 +3198,34 @@ static int s8003_ring_defer_or_now(struct pvr_apple *apple, u32 dm_mask)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	u32 defer_us = min(READ_ONCE(s8003_ring_defer_us), 200u);
 	u32 wait_us;
+	s64 rem_us;
 
 	if (!dm_mask)
 		return 0;
-	if (!defer_us) {
-		dm_mask |= s->ring_defer_mask;
-		s->ring_defer_mask = 0;
-		s->ring_defer_since = 0;
-		return s8003_ring_mask(apple, dm_mask);
-	}
+	if (!defer_us)
+		return s8003_ring_defer_send(apple, dm_mask);
+	if (s->ring_defer_mask && ktime_compare(ktime_get(), s->ring_defer_deadline) >= 0)
+		goto capped;
 	wait_us = s8003_ring_service_wait_us(apple, defer_us, dm_mask);
-	if (!wait_us) {
-		dm_mask |= s->ring_defer_mask;
-		s->ring_defer_mask = 0;
-		s->ring_defer_since = 0;
-		hrtimer_try_to_cancel(&s->ring_defer_timer);
-		return s8003_ring_mask(apple, dm_mask);
-	}
-	if (!s->ring_defer_mask)
+	if (!wait_us)
+		return s8003_ring_defer_send(apple, dm_mask);
+	if (!s->ring_defer_mask) {
 		s->ring_defer_since = ktime_get();
+		s->ring_defer_deadline = ktime_add_us(s->ring_defer_since, max(defer_us * 4u, 300u));
+	}
+	rem_us = ktime_us_delta(s->ring_defer_deadline, ktime_get());
+	if (rem_us <= 0)
+		goto capped;
 	s->ring_defer_mask |= dm_mask;
 	s->ring_defer_held++;
-	hrtimer_start(&s->ring_defer_timer, us_to_ktime(wait_us), HRTIMER_MODE_REL);
+	hrtimer_start(&s->ring_defer_timer, us_to_ktime(min_t(u64, wait_us, rem_us)),
+		      HRTIMER_MODE_REL);
 	return 0;
+
+capped:
+	s->ring_defer_cap++;
+	s->ring_defer_ring++;
+	return s8003_ring_defer_send(apple, dm_mask);
 }
 
 static enum hrtimer_restart s8003_ring_defer_timer(struct hrtimer *timer)
@@ -3225,8 +3241,8 @@ static void s8003_ring_defer_work(struct work_struct *work)
 {
 	struct pvr_apple_s8003 *s = container_of(work, struct pvr_apple_s8003, ring_defer_work);
 	struct pvr_apple *apple = s->apple;
-	u32 defer_us, max_us, wait_us, mask;
-	s64 held_us;
+	u32 defer_us, wait_us;
+	s64 rem_us;
 
 	/* trylock: pvr_apple_s8003_stop() may cancel this work synchronously under submit_lock */
 	if (!mutex_trylock(&apple->submit_lock)) {
@@ -3240,22 +3256,18 @@ static void s8003_ring_defer_work(struct work_struct *work)
 		return;
 	}
 	defer_us = min(READ_ONCE(s8003_ring_defer_us), 200u);
-	max_us = max(defer_us * 4u, 300u);
-	held_us = s->ring_defer_since ? ktime_us_delta(ktime_get(), s->ring_defer_since) : max_us;
-	wait_us = (defer_us && held_us < max_us) ? s8003_ring_service_wait_us(apple, defer_us, 0) : 0;
-	if (wait_us) {
-		u32 rem_cap = (u32)max_t(s64, max_us - held_us, 1);
-
-		hrtimer_start(&s->ring_defer_timer, us_to_ktime(min(wait_us, rem_cap)),
+	rem_us = ktime_us_delta(s->ring_defer_deadline, ktime_get());
+	wait_us = defer_us && rem_us > 0 ? s8003_ring_service_wait_us(apple, defer_us, 0) : 0;
+	if (wait_us)
+		rem_us = ktime_us_delta(s->ring_defer_deadline, ktime_get());
+	if (wait_us && rem_us > 0) {
+		hrtimer_start(&s->ring_defer_timer, us_to_ktime(min_t(u64, wait_us, rem_us)),
 			      HRTIMER_MODE_REL);
 	} else {
-		mask = s->ring_defer_mask;
-		s->ring_defer_mask = 0;
-		s->ring_defer_since = 0;
-		if (defer_us && held_us >= max_us)
+		if (defer_us && rem_us <= 0)
 			s->ring_defer_cap++;
 		s->ring_defer_ring++;
-		s8003_ring_mask(apple, mask);
+		s8003_ring_defer_send(apple, 0);
 	}
 	mutex_unlock(&apple->submit_lock);
 }
@@ -4402,6 +4414,7 @@ static void s8003_jobs_reset(struct pvr_apple_s8003 *s)
 	s->ring_owed = false;
 	s->ring_defer_mask = 0;
 	s->ring_defer_since = 0;
+	s->ring_defer_deadline = 0;
 	spin_lock_irqsave(&s->apple->fence_lock, flags);
 	memset(s->a9_ta_end_seq, 0, sizeof(s->a9_ta_end_seq));
 	memset(s->a9_frag_end_seq, 0, sizeof(s->a9_frag_end_seq));
