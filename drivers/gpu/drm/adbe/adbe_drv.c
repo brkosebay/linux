@@ -1082,10 +1082,18 @@ static inline void adbe_sync_vblank(void)
 }
 #endif
 
+static bool refresh_tuning;
+
+static bool adbe_tuning_enabled(void)
+{
+	return IS_ENABLED(CONFIG_DRM_APPLE_ADBE_REFRESH_TUNING) && READ_ONCE(refresh_tuning);
+}
+
 static irqreturn_t adbe_irq(int irq, void *data)
 {
 	struct adbe *adbe = data;
 	struct drm_pending_vblank_event *done = NULL;
+	bool collect = adbe_tuning_enabled();
 	u32 status;
 
 	/*
@@ -1099,7 +1107,7 @@ static irqreturn_t adbe_irq(int irq, void *data)
 		return IRQ_NONE;
 	}
 	writel(status, adbe->regs + ADP_STATUS);
-	if (status & ADP_ST_VBI)
+	if (collect && (status & ADP_ST_VBI))
 		atomic_inc(&adbe->st_vbi);
 	if (adbe->event) {
 		if (status & ADP_ST_DONE)
@@ -1115,15 +1123,17 @@ static irqreturn_t adbe_irq(int irq, void *data)
 		     drm_crtc_vblank_count(&adbe->crtc) != adbe->kick_seq)) {
 			done = adbe->event;
 			adbe->event = NULL;
-			atomic_inc(&adbe->st_applied);
-			/* The packet is applied: the pipe must now read its base. */
-			if (readl(adbe->regs + ADP_BASE) != adbe->kick_base)
-				atomic_inc(&adbe->st_mismatch);
+			if (collect) {
+				atomic_inc(&adbe->st_applied);
+				if (readl(adbe->regs + ADP_BASE) != adbe->kick_base)
+					atomic_inc(&adbe->st_mismatch);
+			}
 		} else if (!adbe->event_applied && (status & ADP_ST_VBI) &&
 			   ++adbe->event_vbls >= ADBE_FLIP_VBLANKS) {
 			done = adbe->event;
 			adbe->event = NULL;
-			atomic_inc(&adbe->st_fallback);
+			if (collect)
+				atomic_inc(&adbe->st_fallback);
 		}
 	}
 	spin_unlock(&adbe->drm.event_lock);
@@ -1155,7 +1165,8 @@ static void adbe_flip_timeout(struct timer_list *t)
 	if (!done)
 		return;
 
-	atomic_inc(&adbe->st_timeout);
+	if (adbe_tuning_enabled())
+		atomic_inc(&adbe->st_timeout);
 	dev_warn_ratelimited(adbe->drm.dev, "flip not acknowledged in %u ms\n",
 			     ADBE_FLIP_TIMEOUT_MS);
 	adbe_send_event(adbe, done);
@@ -1212,7 +1223,8 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 
 	ret = adbe_fifo_wait_ready(adbe);
 	if (ret) {
-		atomic_inc(&adbe->st_busy);
+		if (adbe_tuning_enabled())
+			atomic_inc(&adbe->st_busy);
 		dev_warn_ratelimited(adbe->drm.dev,
 				     "parameter FIFO busy, update skipped\n");
 		return ret;
@@ -1227,8 +1239,10 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 	if (status)
 		writel(status, adbe->regs + ADP_STATUS);
 	adbe_pkt_push(adbe, words, count);
-	atomic_inc(&adbe->st_kick);
-	adbe->kick_base = base;
+	if (adbe_tuning_enabled()) {
+		atomic_inc(&adbe->st_kick);
+		adbe->kick_base = base;
+	}
 	if (armed) {
 		adbe->event = *event;
 		adbe->event_vbls = 0;
@@ -1679,8 +1693,6 @@ static void adbe_cm_set(struct adbe *adbe, const struct drm_property_blob *blob)
 #define ADBE_TUNING_LINK_PCT	93
 #define ADBE_TUNING_BPP		24
 
-static bool refresh_tuning;
-
 static int adbe_refresh_tuning_set(const char *val, const struct kernel_param *kp)
 {
 	struct adbe *adbe;
@@ -1769,7 +1781,7 @@ static void adbe_tuning_read_rates(struct adbe *adbe)
 	int i, n;
 
 	adbe->nrates = 0;
-	if (!READ_ONCE(refresh_tuning) || !adbe->tgen || !adbe->dp)
+	if (!adbe->tgen || !adbe->dp)
 		return;
 	n = apple_pmgr_pixel_clock_rates(&stock, hz, ARRAY_SIZE(hz));
 	if (n <= 0 || adbe_tuning_link(adbe))
@@ -1800,6 +1812,8 @@ static int adbe_tuning_get_modes(struct adbe *adbe,
 	unsigned int i, count = 0;
 
 	guard(mutex)(&adbe->rate_lock);
+	if (!adbe_tuning_enabled())
+		return 0;
 	adbe_tuning_read_rates(adbe);
 	for (i = 0; i < adbe->nrates; i++) {
 		mode = drm_mode_create(connector->dev);
@@ -1830,6 +1844,8 @@ static unsigned long adbe_tuning_mode_hz(struct adbe *adbe,
 {
 	unsigned int i;
 
+	if (!adbe_tuning_enabled())
+		return adbe->stock_hz;
 	for (i = 0; i < adbe->nrates; i++)
 		if (mode->clock == DIV_ROUND_CLOSEST(adbe->rates[i], 1000) &&
 		    mode->htotal == adbe_tuning_htotal(adbe) &&
@@ -1987,14 +2003,14 @@ static int adbe_tuning_resync(struct adbe *adbe)
 #define ADBE_TUNING_WAKE_MS	12000
 
 /* After a wake, with user space running again: back to the mode's clock. */
-static void adbe_tuning_rate_work(struct work_struct *work)
+static void adbe_tuning_resume(struct adbe *adbe)
 {
-	struct adbe *adbe = container_of(work, struct adbe, rate_work.work);
 	int ret;
 
 	scoped_guard(mutex, &adbe->rate_lock) {
 		adbe->rate_hold = false;
-		if (!adbe->stock_hz)
+		if (!adbe->stock_hz ||
+		    (!adbe_tuning_enabled() && adbe->cur_hz == adbe->stock_hz))
 			return;
 	}
 	/* Panel dark or link not as wanted: the next modeset decides. */
@@ -2004,6 +2020,20 @@ static void adbe_tuning_rate_work(struct work_struct *work)
 	if (ret)
 		dev_warn(adbe->drm.dev, "refresh rate not restored after sleep: %d\n",
 			 ret);
+}
+
+static void adbe_tuning_rate_work(struct work_struct *work)
+{
+	adbe_tuning_resume(container_of(work, struct adbe, rate_work.work));
+}
+
+static void adbe_tuning_finish_sleep(struct adbe *adbe)
+{
+	if (adbe_tuning_enabled())
+		schedule_delayed_work(&adbe->rate_work,
+				      msecs_to_jiffies(ADBE_TUNING_WAKE_MS));
+	else
+		adbe_tuning_resume(adbe);
 }
 
 /*
@@ -2043,15 +2073,13 @@ static int adbe_tuning_pm(struct notifier_block *nb, unsigned long action,
 				"stock pixel clock not confirmed (%d), no sleep\n",
 				ret);
 			/* No PM_POST_* follows a refusal. */
-			schedule_delayed_work(&adbe->rate_work,
-					      msecs_to_jiffies(ADBE_TUNING_WAKE_MS));
+			adbe_tuning_finish_sleep(adbe);
 			return notifier_from_errno(-EBUSY);
 		}
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
-		schedule_delayed_work(&adbe->rate_work,
-				      msecs_to_jiffies(ADBE_TUNING_WAKE_MS));
+		adbe_tuning_finish_sleep(adbe);
 		break;
 	}
 	return NOTIFY_DONE;
