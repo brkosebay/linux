@@ -1473,7 +1473,12 @@ static void s8003_oc_work(struct work_struct *work)
 					  PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE : 723000);
 		oc->allowed = allowed;
 	}
-	if (hottest != INT_MIN && hottest < 105000)
+	/*
+	 * An unreadable sensor (still probing, or its lock briefly held) keeps
+	 * the stock cap and retries, as the CPU boost does. Only the hard
+	 * limit ends boost for the rest of the device lifetime.
+	 */
+	if (hottest < 105000)
 		queue_delayed_work(system_freezable_wq, &oc->work, msecs_to_jiffies(500));
 	else
 		dev_warn(oc->cap.dev, "GPU boost disabled after die temperature check (%d)\n",
