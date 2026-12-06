@@ -19,6 +19,11 @@ properties:
   compatible:
     oneOf:
       - items:
+          - const: apple,j71t-cluster-cpufreq
+          - const: apple,s8000-cluster-cpufreq
+          - const: apple,t8103-cluster-cpufreq
+          - const: apple,cluster-cpufreq
+      - items:
           - enum:
               - apple,t8103-cluster-cpufreq
               - apple,t8112-cluster-cpufreq
