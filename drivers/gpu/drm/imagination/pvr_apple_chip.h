@@ -95,6 +95,17 @@ static inline void pvr_apple_stat_add(struct pvr_apple_stat *stat, u64 us)
 	stat->n++;
 }
 
+struct pvr_apple_gpu_tuning {
+	u32 stock_slot, tuning_slot, stock_mhz;
+	u32 oc_min_mhz, oc_max_mhz, oc_step_mhz;
+	struct {
+		u32 mhz, mult, prediv;
+	} pll[3];
+	u32 stock_word, buck8_code;
+	int core_uv, buck8_uv;
+	const struct a9_tuning_thermal *thermal;
+};
+
 struct pvr_apple {
 	struct pvr_device *pvr_dev;
 	const struct pvr_apple_chip *chip;

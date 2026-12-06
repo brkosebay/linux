@@ -32,14 +32,24 @@ config ARM_APPLE_SOC_CPUFREQ
 	  This adds the CPUFreq driver for Apple Silicon machines
 	  (e.g. Apple M1).
 
-config ARM_APPLE_SOC_CPUFREQ_TUNING
-	bool "Allow unsupported Apple A9 CPU clock and voltage tuning"
-	depends on ARM_APPLE_SOC_CPUFREQ && THERMAL
+config ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	bool "EXPERIMENTAL, UNSUPPORTED: Apple A9 (iPad 5) CPU overclock and undervolt"
+	depends on ARM_APPLE_SOC_CPUFREQ && THERMAL && EXPERT
+	default n
 	help
-	  Expose the j71t CPU boost and undervolt parameters. Both default to
-	  zero. A nonzero setting is unsupported and taints the kernel.
+	  EXPERIMENTAL and UNSUPPORTED. Adds the module parameters
+	  cpu_oc_mhz (an all-core boost above the stock 1.8 GHz at stock
+	  voltage) and cpu_uv_offset_uv (lower voltages for the upper
+	  states) on the iPad 5 (j71t). Without this option the parameters
+	  do not exist. With it, nothing changes until one of them is given
+	  a value.
 
-	  If in doubt, say N.
+	  Running the CPU outside Apple's clock and voltage table may damage
+	  the hardware or corrupt data. A nonzero value logs a warning and
+	  taints the kernel (TAINT_USER). The boost leaves at 90 C and ends
+	  for good at 105 C; the thermal trips still apply.
+
+	  If unsure, say N.
 
 config ARM_ARMADA_37XX_CPUFREQ
 	tristate "Armada 37xx CPUFreq support"

@@ -34,14 +34,23 @@ config DRM_POWERVR_APPLE
 
 	  If in doubt, say "N".
 
-config DRM_POWERVR_APPLE_TUNING
-	bool "Allow unsupported Apple A9 GPU clock and voltage tuning"
-	depends on DRM_POWERVR_APPLE && DEVFREQ_THERMAL
+config DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
+	bool "EXPERIMENTAL, UNSUPPORTED: Apple A9 (iPad 5) GPU overclock and undervolt"
+	depends on DRM_POWERVR_APPLE && DEVFREQ_THERMAL && EXPERT
+	default n
 	help
-	  Expose the j71t GPU boost and undervolt parameters. Both default to
-	  zero. A nonzero setting is unsupported and taints the kernel.
+	  EXPERIMENTAL and UNSUPPORTED. Adds the module parameters
+	  gpu_oc_mhz (a GPU state above the stock 723 MHz at stock voltage)
+	  and gpu_uv_offset_uv (a lower voltage for the top state) on the
+	  iPad 5 (j71t). Without this option the parameters do not exist.
+	  With it, nothing changes until one of them is given a value.
 
-	  If in doubt, say N.
+	  Running the GPU outside Apple's clock and voltage table may damage
+	  the hardware or corrupt data. A nonzero value logs a warning and
+	  taints the kernel (TAINT_USER). The boost leaves at 90 C and ends
+	  for good at 105 C; the thermal trips still apply.
+
+	  If unsure, say N.
 
 config DRM_POWERVR_KUNIT_TEST
 	tristate "KUnit tests for the drm powervr driver" if !KUNIT_ALL_TESTS

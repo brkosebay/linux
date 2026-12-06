@@ -65,6 +65,7 @@ struct pvr_fw_version {
 };
 
 struct pvr_apple_chip;
+struct pvr_apple_gpu_tuning;
 
 /**
  * struct pvr_device_data - Platform specific data associated with a compatible string.
@@ -78,6 +79,9 @@ struct pvr_device_data {
 
 	/** @apple_chip: With @apple_fw, the chip's side of it (pvr_apple_chip.h). */
 	const struct pvr_apple_chip *apple_chip;
+
+	/** @tuning: Optional board-specific PSINFO and OPP data. */
+	const struct pvr_apple_gpu_tuning *tuning;
 };
 
 struct pvr_apple;

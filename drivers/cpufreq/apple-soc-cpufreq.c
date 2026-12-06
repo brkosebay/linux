@@ -26,7 +26,7 @@
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
 
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
 #include <linux/soc/apple/a9-undervolt.h>
 #endif
 
@@ -81,29 +81,49 @@
 #define APPLE_RAIL_BUSY			BIT(31)
 #define APPLE_RAIL_TIMEOUT_US		2000
 
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
 /* j71t PSINFO1 has separate banks for slots 0..7 and 8..15. */
 #define A9_PSINFO1(n)		(0x68 + 8 * (n))
 #define A9_PSINFO1_EXT(n)	(0x368 + 8 * ((n) - 8))
 #define A9_PSINFO2(n)		(0x868 + 8 * (n))
-#define A9_CORE_BASE_UV		450000
-#define A9_UV_FIRST		3
-#define A9_UV_LAST		7
-#define A9_UV_SLOT_DELTA	6	/* states 3..7 use dormant slots 9..13 */
+struct a9_cpu_tuning {
+	unsigned int uv_first, stock_slot, floor_slot, uv_slot_delta, oc_slot;
+	unsigned int stock_mhz, oc_min_mhz, oc_max_mhz, oc_step_mhz, ref_mhz;
+	int core_base_uv;
+	phys_addr_t voltage_reg;
+	u32 voltage_status;
+	const struct a9_tuning_thermal *thermal;
+};
+
+static const struct a9_cpu_tuning j71t_cpu_tuning = {
+	.uv_first = 3,
+	.stock_slot = 7,
+	.floor_slot = 2,
+	.uv_slot_delta = 6,	/* states 3..7 use dormant slots 9..13 */
+	.oc_slot = 15,
+	.stock_mhz = 1800,
+	.oc_min_mhz = 1848,
+	.oc_max_mhz = 2088,
+	.oc_step_mhz = 48,
+	.ref_mhz = 24,
+	.core_base_uv = 450000,
+	.voltage_reg = 0x20e0a0000,
+	.voltage_status = 0x1782,
+	.thermal = &j71t_tuning_thermal,
+};
 
 static int cpu_uv_offset_uv;
 module_param_cb(cpu_uv_offset_uv, &a9_uv_offset_ops, &cpu_uv_offset_uv, 0600);
 MODULE_PARM_DESC(cpu_uv_offset_uv, "j71t CPU core offset in uV (-250000..0), on next target");
 
-#define A9_OC_SLOT		15
 #define A9_OC_MULT		GENMASK_ULL(12, 4)
-#define A9_STOCK_KHZ		1800000
 
 static unsigned int cpu_oc_mhz;
 module_param_cb(cpu_oc_mhz, &a9_oc_mhz_ops, &cpu_oc_mhz, 0400);
 MODULE_PARM_DESC(cpu_oc_mhz, "j71t all-core boost MHz: 1848..2088 in 48 MHz steps (default off)");
 
 struct a9_cpu_oc {
+	const struct a9_cpu_tuning *tuning;
 	struct freq_qos_request max_freq;
 	struct delayed_work thermal_work;
 	struct platform_device *sensor;
@@ -121,16 +141,18 @@ struct apple_soc_cpufreq_info {
 	u64 ps1_mask;
 	u64 ps1_shift;
 	bool has_rail;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	const struct a9_cpu_tuning *tuning;
+#endif
 };
 
 struct apple_cpu_priv {
 	struct device *cpu_dev;
 	void __iomem *reg_base;
 	void __iomem *rail;
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
-	bool j71t;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
 	struct a9_cpu_oc *oc;
-	u8 uv_steps[A9_UV_LAST + 1];
+	u8 uv_steps[APPLE_DVFS_CMD_PS1 + 1];
 #endif
 	const struct apple_soc_cpufreq_info *info;
 };
@@ -154,6 +176,18 @@ static const struct apple_soc_cpufreq_info soc_t8103_info = {
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
 };
+
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+static const struct apple_soc_cpufreq_info j71t_info = {
+	.has_ps2 = true,
+	.max_pstate = 15,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8103,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8103,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+	.tuning = &j71t_cpu_tuning,
+};
+#endif
 
 static const struct apple_soc_cpufreq_info soc_t8020_info = {
 	.has_ps2 = true,
@@ -193,6 +227,12 @@ static const struct apple_soc_cpufreq_info soc_default_info = {
 };
 
 static const struct of_device_id apple_soc_cpufreq_of_match[] __maybe_unused = {
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	{
+		.compatible = "apple,j71t-cluster-cpufreq",
+		.data = &j71t_info,
+	},
+#endif
 	{
 		.compatible = "apple,s5l8960x-cluster-cpufreq",
 		.data = &soc_s5l8960x_info,
@@ -226,6 +266,9 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 	struct apple_cpu_priv *priv;
 	struct cpufreq_frequency_table *p;
 	unsigned int pstate;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	const struct a9_cpu_tuning *t;
+#endif
 
 	policy = cpufreq_cpu_get_raw(cpu);
 	if (unlikely(!policy))
@@ -247,11 +290,12 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 		pstate = FIELD_GET(APPLE_DVFS_CMD_PS1, reg);
 	}
 
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
-	if (priv->j71t && pstate >= A9_UV_FIRST + A9_UV_SLOT_DELTA &&
-	    pstate <= A9_UV_LAST + A9_UV_SLOT_DELTA &&
-	    READ_ONCE(priv->uv_steps[pstate - A9_UV_SLOT_DELTA]))
-		pstate -= A9_UV_SLOT_DELTA;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	t = priv->info->tuning;
+	if (t && pstate >= t->uv_first + t->uv_slot_delta &&
+	    pstate <= t->stock_slot + t->uv_slot_delta &&
+	    READ_ONCE(priv->uv_steps[pstate - t->uv_slot_delta]))
+		pstate -= t->uv_slot_delta;
 #endif
 
 	cpufreq_for_each_valid_entry(p, policy->freq_table)
@@ -317,17 +361,18 @@ static int apple_soc_cpufreq_set_target_rail(struct apple_cpu_priv *priv,
 	return 0;
 }
 
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
 /* Called on the policy's serialized target path, after CMD is idle. Leave
  * native slots intact so disabling the offset selects the original row.
  */
 static int a9_uv_target(struct apple_cpu_priv *priv, unsigned int *target, u64 cmd,
 			int offset)
 {
-	unsigned int state = *target, slot = state + A9_UV_SLOT_DELTA;
+	const struct a9_cpu_tuning *t = priv->info->tuning;
+	unsigned int state = *target, slot = state + t->uv_slot_delta;
 	void __iomem *base = priv->reg_base;
 	u64 stock = readq(base + A9_PSINFO1(state));
-	u64 floor = readq(base + A9_PSINFO1(2));
+	u64 floor = readq(base + A9_PSINFO1(t->floor_slot));
 	int code = FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, stock);
 	int floor_code = FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, floor);
 	int steps = min(-offset / A9_DAC_STEP_UV, max(code - floor_code, 0));
@@ -345,7 +390,7 @@ static int a9_uv_target(struct apple_cpu_priv *priv, unsigned int *target, u64 c
 			int prev_code = FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, prev);
 
 			/* Accept the boot placeholder or a previous undervolt clone. */
-			if (!(prev == floor && prev2 == readq(base + A9_PSINFO2(2))) &&
+			if (!(prev == floor && prev2 == readq(base + A9_PSINFO2(t->floor_slot))) &&
 			    ((prev ^ stock) & ~APPLE_DVFS_ROW_VOLTAGE || prev2 != stock2 ||
 			     prev_code < floor_code || prev_code > code ||
 			     code - prev_code > A9_UV_LIMIT / A9_DAC_STEP_UV))
@@ -366,56 +411,60 @@ static int a9_uv_target(struct apple_cpu_priv *priv, unsigned int *target, u64 c
 	if (old != steps) {
 		WRITE_ONCE(priv->uv_steps[state], steps);
 		dev_info(priv->cpu_dev, "CPU core state %u: %d -> %d uV\n", state,
-			 A9_CORE_BASE_UV + (code - old) * A9_DAC_STEP_UV,
-			 A9_CORE_BASE_UV + (code - steps) * A9_DAC_STEP_UV);
+			 t->core_base_uv + (code - old) * A9_DAC_STEP_UV,
+			 t->core_base_uv + (code - steps) * A9_DAC_STEP_UV);
 	}
 	return 0;
 }
 
-static bool a9_oc_valid_mhz(unsigned int mhz)
+static bool a9_oc_valid_mhz(const struct a9_cpu_tuning *t, unsigned int mhz)
 {
-	return mhz >= 1848 && mhz <= 2088 && (mhz - 1848) % 48 == 0;
+	return mhz >= t->oc_min_mhz && mhz <= t->oc_max_mhz &&
+	       (mhz - t->oc_min_mhz) % t->oc_step_mhz == 0;
 }
 
 /* Slot 15 is shared across boots, but has exactly one frequency per policy. */
 static int a9_oc_target(struct apple_cpu_priv *priv, u64 cmd)
 {
+	const struct a9_cpu_tuning *t = priv->info->tuning;
 	void __iomem *base = priv->reg_base;
-	u64 stock = readq(base + A9_PSINFO1(7));
-	u64 stock2 = readq(base + A9_PSINFO2(7));
+	u64 stock = readq(base + A9_PSINFO1(t->stock_slot));
+	u64 stock2 = readq(base + A9_PSINFO2(t->stock_slot));
 	u64 word = stock, prev, prev2;
 	u32 status;
 
 	if (!READ_ONCE(priv->oc->allowed) ||
-	    readl(priv->oc->voltage) || readl(priv->oc->voltage + 4) != 0x1782)
+	    readl(priv->oc->voltage) || readl(priv->oc->voltage + 4) != t->voltage_status)
 		return -EAGAIN;
 
 	/* All-load 1800 MHz, 24 MHz reference, prediv 1 and postdiv 1. */
-	if ((stock & GENMASK_ULL(17, 0)) != (BIT(13) | FIELD_PREP(A9_OC_MULT, 75)))
+	if ((stock & GENMASK_ULL(17, 0)) !=
+	    (BIT(13) | FIELD_PREP(A9_OC_MULT, t->stock_mhz / t->ref_mhz)))
 		return -EINVAL;
-	FIELD_MODIFY(A9_OC_MULT, &word, cpu_oc_mhz / 24);
-	prev = readq(base + A9_PSINFO1_EXT(A9_OC_SLOT));
-	prev2 = readq(base + A9_PSINFO2(A9_OC_SLOT));
+	FIELD_MODIFY(A9_OC_MULT, &word, cpu_oc_mhz / t->ref_mhz);
+	prev = readq(base + A9_PSINFO1_EXT(t->oc_slot));
+	prev2 = readq(base + A9_PSINFO2(t->oc_slot));
 	if (prev == word && prev2 == stock2)
 		return 0;
 
 	/* Accept the boot placeholder or another proven rung after kexec. */
-	if (!(prev == readq(base + A9_PSINFO1(2)) && prev2 == readq(base + A9_PSINFO2(2))) &&
+	if (!(prev == readq(base + A9_PSINFO1(t->floor_slot)) &&
+	      prev2 == readq(base + A9_PSINFO2(t->floor_slot))) &&
 	    (((prev ^ stock) & ~A9_OC_MULT) || prev2 != stock2 ||
-	     !a9_oc_valid_mhz(FIELD_GET(A9_OC_MULT, prev) * 24)))
+	     !a9_oc_valid_mhz(t, FIELD_GET(A9_OC_MULT, prev) * t->ref_mhz)))
 		return -EBUSY;
 
 	status = readl(base + APPLE_DVFS_STATUS);
-	if (FIELD_GET(APPLE_DVFS_STATUS_CUR_PS_T8103, status) == A9_OC_SLOT ||
-	    FIELD_GET(APPLE_DVFS_STATUS_TGT_PS_T8103, status) == A9_OC_SLOT ||
-	    FIELD_GET(APPLE_DVFS_CMD_PS1, cmd) == A9_OC_SLOT ||
-	    FIELD_GET(APPLE_DVFS_CMD_PS2, cmd) == A9_OC_SLOT)
+	if (FIELD_GET(APPLE_DVFS_STATUS_CUR_PS_T8103, status) == t->oc_slot ||
+	    FIELD_GET(APPLE_DVFS_STATUS_TGT_PS_T8103, status) == t->oc_slot ||
+	    FIELD_GET(APPLE_DVFS_CMD_PS1, cmd) == t->oc_slot ||
+	    FIELD_GET(APPLE_DVFS_CMD_PS2, cmd) == t->oc_slot)
 		return -EBUSY;
 
-	writeq(stock2, base + A9_PSINFO2(A9_OC_SLOT));
-	writeq(word, base + A9_PSINFO1_EXT(A9_OC_SLOT));
-	if (readq(base + A9_PSINFO1_EXT(A9_OC_SLOT)) != word ||
-	    readq(base + A9_PSINFO2(A9_OC_SLOT)) != stock2)
+	writeq(stock2, base + A9_PSINFO2(t->oc_slot));
+	writeq(word, base + A9_PSINFO1_EXT(t->oc_slot));
+	if (readq(base + A9_PSINFO1_EXT(t->oc_slot)) != word ||
+	    readq(base + A9_PSINFO2(t->oc_slot)) != stock2)
 		return -EIO;
 
 	return 0;
@@ -427,6 +476,9 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 	unsigned int pstate = policy->freq_table[index].driver_data;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	const struct a9_cpu_tuning *t = priv->info->tuning;
+#endif
 	u64 reg;
 
 	/* Fallback for newer SoCs */
@@ -439,15 +491,15 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 		return -EIO;
 	}
 
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
-	if (priv->oc && pstate == A9_OC_SLOT) {
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	if (priv->oc && pstate == t->oc_slot) {
 		int ret = a9_oc_target(priv, reg);
 
 		if (ret)
 			return ret;
 	}
 
-	if (priv->j71t && pstate >= A9_UV_FIRST && pstate <= A9_UV_LAST) {
+	if (t && pstate >= t->uv_first && pstate <= t->stock_slot) {
 		int offset = READ_ONCE(cpu_uv_offset_uv);
 
 		if (offset || priv->uv_steps[pstate]) {
@@ -516,11 +568,10 @@ static int apple_soc_cpufreq_find_cluster(struct cpufreq_policy *policy,
 	return 0;
 }
 
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
 /* Keep the sensor driver bound while using its device-managed zones. */
-static int a9_oc_hottest(struct platform_device *sensor)
+static int a9_oc_hottest(struct platform_device *sensor, const struct a9_tuning_thermal *thermal)
 {
-	static const char * const zones[] = { "soc0-thermal", "soc1-thermal", "tcc2-thermal" };
 	int i, temp, hottest = INT_MIN;
 
 	if (!device_trylock(&sensor->dev))
@@ -528,8 +579,8 @@ static int a9_oc_hottest(struct platform_device *sensor)
 	if (!sensor->dev.driver)
 		goto unlock;
 
-	for (i = 0; i < ARRAY_SIZE(zones); i++) {
-		struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(zones[i]);
+	for (i = 0; i < ARRAY_SIZE(thermal->zones); i++) {
+		struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(thermal->zones[i]);
 
 		if (IS_ERR(tz) || thermal_zone_get_temp(tz, &temp) ||
 		    temp < -40000 || temp > 150000) {
@@ -537,7 +588,7 @@ static int a9_oc_hottest(struct platform_device *sensor)
 			break;
 		}
 		hottest = max(hottest, temp);
-		if (hottest >= 105000)
+		if (hottest >= thermal->stop_mc)
 			break;
 	}
 unlock:
@@ -549,23 +600,26 @@ static void a9_oc_thermal_work(struct work_struct *work)
 {
 	struct a9_cpu_oc *oc = container_of(to_delayed_work(work), struct a9_cpu_oc,
 					    thermal_work);
-	int hottest = a9_oc_hottest(oc->sensor);
-	bool allowed = hottest != INT_MIN && hottest < (oc->allowed ? 90000 : 85000);
+	const struct a9_cpu_tuning *t = oc->tuning;
+	const struct a9_tuning_thermal *thermal = t->thermal;
+	int hottest = a9_oc_hottest(oc->sensor, thermal);
+	bool allowed = hottest != INT_MIN && hottest < (oc->allowed ? thermal->cap_mc : thermal->resume_mc);
 
 	if (allowed != oc->allowed) {
 		WRITE_ONCE(oc->allowed, allowed);
-		freq_qos_update_request(&oc->max_freq, allowed ? cpu_oc_mhz * 1000 : A9_STOCK_KHZ);
+		freq_qos_update_request(&oc->max_freq, allowed ? cpu_oc_mhz * 1000 : t->stock_mhz * 1000);
 	}
 	/* At the hard limit leave boost capped for the rest of the policy lifetime. */
-	if (hottest < 105000)
+	if (hottest < thermal->stop_mc)
 		queue_delayed_work(system_freezable_wq, &oc->thermal_work, msecs_to_jiffies(100));
 }
 
 static int a9_oc_init(struct cpufreq_policy *policy, struct apple_cpu_priv *priv)
 {
+	const struct a9_cpu_tuning *t = priv->info->tuning;
 	struct dev_pm_opp_data opp = {
 		.freq = cpu_oc_mhz * 1000000UL,
-		.level = A9_OC_SLOT,
+		.level = t->oc_slot,
 		.turbo = true,
 	};
 	unsigned long max_rate = ULONG_MAX;
@@ -574,38 +628,39 @@ static int a9_oc_init(struct cpufreq_policy *policy, struct apple_cpu_priv *priv
 	struct a9_cpu_oc *oc;
 	int ret;
 
-	if (!a9_oc_valid_mhz(cpu_oc_mhz))
+	if (!a9_oc_valid_mhz(t, cpu_oc_mhz))
 		return -EINVAL;
 	/* Only append to the stock j71t table, which ends at 1800 MHz. */
 	stock = dev_pm_opp_find_freq_floor(priv->cpu_dev, &max_rate);
 	if (IS_ERR(stock))
 		return PTR_ERR(stock);
-	if (max_rate != A9_STOCK_KHZ * 1000UL || dev_pm_opp_get_level(stock) != 7) {
+	if (max_rate != t->stock_mhz * 1000000UL || dev_pm_opp_get_level(stock) != t->stock_slot) {
 		dev_pm_opp_put(stock);
 		return -EINVAL;
 	}
 	/* The optional j71t power budget scales linearly at fixed voltage. */
-	opp.u_watt = mult_frac(dev_pm_opp_get_power(stock), cpu_oc_mhz, 1800);
+	opp.u_watt = mult_frac(dev_pm_opp_get_power(stock), cpu_oc_mhz, t->stock_mhz);
 	dev_pm_opp_put(stock);
-	opp.u_volt = A9_CORE_BASE_UV + A9_DAC_STEP_UV *
-		     FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, readq(priv->reg_base + A9_PSINFO1(7)));
+	opp.u_volt = t->core_base_uv + A9_DAC_STEP_UV *
+		     FIELD_GET(APPLE_DVFS_ROW_VOLTAGE, readq(priv->reg_base + A9_PSINFO1(t->stock_slot)));
 
 	oc = kzalloc_obj(*oc);
 	if (!oc)
 		return -ENOMEM;
-	np = of_find_compatible_node(NULL, NULL, "apple,s8003-thermal");
+	oc->tuning = t;
+	np = of_find_compatible_node(NULL, NULL, t->thermal->sensor);
 	oc->sensor = np ? of_find_device_by_node(np) : NULL;
 	of_node_put(np);
 	if (!oc->sensor) {
 		ret = -ENODEV;
 		goto free;
 	}
-	oc->voltage = ioremap(0x20e0a0000, 8);
-	if (!oc->voltage || readl(oc->voltage) || readl(oc->voltage + 4) != 0x1782) {
+	oc->voltage = ioremap(t->voltage_reg, 8);
+	if (!oc->voltage || readl(oc->voltage) || readl(oc->voltage + 4) != t->voltage_status) {
 		ret = -ENODEV;
 		goto put_sensor;
 	}
-	ret = freq_qos_add_request(&policy->constraints, &oc->max_freq, FREQ_QOS_MAX, A9_STOCK_KHZ);
+	ret = freq_qos_add_request(&policy->constraints, &oc->max_freq, FREQ_QOS_MAX, t->stock_mhz * 1000);
 	if (ret < 0)
 		goto put_sensor;
 	ret = dev_pm_opp_add_dynamic(priv->cpu_dev, &opp);
@@ -687,9 +742,9 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 
 	priv->cpu_dev = cpu_dev;
 	priv->reg_base = reg_base;
-#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_TUNING
-	priv->j71t = of_machine_is_compatible("apple,j71t");
-	if (priv->j71t && cpu_oc_mhz) {
+	priv->info = info;
+#ifdef CONFIG_ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
+	if (info->tuning && cpu_oc_mhz) {
 		ret = a9_oc_init(policy, priv);
 		if (ret)
 			dev_warn(cpu_dev, "CPU overclock %u MHz unavailable: %d\n", cpu_oc_mhz, ret);
@@ -716,7 +771,6 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	}
 
 	priv->rail = rail;
-	priv->info = info;
 	policy->driver_data = priv;
 	policy->freq_table = freq_table;
 
@@ -776,9 +830,13 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 
 static int __init apple_soc_cpufreq_module_init(void)
 {
-	if (!of_machine_is_compatible("apple,arm-platform"))
+	struct device_node *np;
+
+	np = of_find_matching_node(NULL, apple_soc_cpufreq_of_match);
+	if (!np)
 		return -ENODEV;
 
+	of_node_put(np);
 	return cpufreq_register_driver(&apple_soc_cpufreq_driver);
 }
 module_init(apple_soc_cpufreq_module_init);
