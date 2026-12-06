@@ -83,7 +83,7 @@
 #include <linux/units.h>
 #include <linux/workqueue.h>
 
-#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
 #include <linux/soc/apple/a9-undervolt.h>
 #endif
 #include <linux/xarray.h>
@@ -107,8 +107,6 @@
 #define S8003_GPU_PSINFO(n)	(0x70000 + 0x10 * (n))
 #define S8003_GPU_CORE_CODE		GENMASK(31, 24)
 #define S8003_GPU_BUCK8_CODE		GENMASK(7, 0)
-#define S8003_GPU_CORE_BASE_UV		450000
-#define S8003_GPU_BUCK8_BASE_UV		600000
 #define S8003_PERF_STATE_MAX		4
 
 /* Rogue registers of the boot stream that powervr has no name for */
@@ -609,8 +607,9 @@ struct t7000_phases {
 	u64 start_stamp_none, start_stamp_off;
 };
 
-#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
 struct s8003_oc {
+	const struct pvr_apple_gpu_tuning *tuning;
 	struct platform_device *sensor;
 	struct dev_pm_qos_request cap;
 	struct delayed_work work;
@@ -619,7 +618,7 @@ struct s8003_oc {
 #endif
 
 struct pvr_apple_s8003 {
-#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
 	struct s8003_oc oc;
 #endif
 	struct pvr_apple *apple;
@@ -1030,7 +1029,7 @@ static void s8003_init_pins(struct pvr_apple_s8003 *s, u32 q, u32 states)
 
 /*
  * The A9's clock table in PLATFORM: s8003_mhz, and a fifth state at
- * @slot5_mhz if that is set (the j71t tuning, CONFIG_DRM_POWERVR_APPLE_TUNING)
+ * @slot5_mhz if that is set (the j71t tuning, CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING)
  */
 static void s8003_init_clocks(struct pvr_apple_s8003 *s, u32 slot5_mhz)
 {
@@ -1383,7 +1382,7 @@ static void stream_write64(struct s8003_stream *stream, u32 reg, u64 value)
 	stream_write32(stream, reg, lower_32_bits(value), true);
 }
 
-#ifdef CONFIG_DRM_POWERVR_APPLE_TUNING
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
 static int gpu_uv_offset_uv;
 module_param_cb(gpu_uv_offset_uv, &a9_uv_offset_ops, &gpu_uv_offset_uv, 0600);
 MODULE_PARM_DESC(gpu_uv_offset_uv, "j71t 723 MHz core and buck8 offset in uV (-250000..0), latched at firmware start");
@@ -1392,32 +1391,37 @@ static unsigned int gpu_oc_mhz;
 module_param_cb(gpu_oc_mhz, &a9_oc_mhz_ops, &gpu_oc_mhz, 0400);
 MODULE_PARM_DESC(gpu_oc_mhz, "j71t stock-voltage GPU boost MHz: 726..948 in steps of 3, or 850 (default off)");
 
-/* PSINFO record 4 uses a 24 MHz reference, predivider 4 and postdivider 2.
- * Three clocks have their own Apple LLB descriptor instead.
- */
-static u32 s8003_oc_pll(u32 mhz)
+const struct pvr_apple_gpu_tuning pvr_apple_j71t_tuning = {
+	.stock_slot = 4,
+	.tuning_slot = 5,
+	.stock_mhz = 723,
+	.oc_min_mhz = 726,
+	.oc_max_mhz = 948,
+	.oc_step_mhz = 3,
+	.pll = { { 804, 67, 1 }, { 850, 425, 6 }, { 900, 75, 1 } },
+	.stock_word = 0x8a2f1041,
+	.buck8_code = 124,
+	.core_uv = 881250,
+	.buck8_uv = 987500,
+	.thermal = &j71t_tuning_thermal,
+};
+
+/* Use the LLB descriptor where present, otherwise the regular OC grid. */
+static u32 s8003_oc_pll(const struct pvr_apple_gpu_tuning *t, u32 mhz)
 {
 	u32 mult, prediv;
+	unsigned int i;
 
-	switch (mhz) {
-	case 804:
-		mult = 67;
-		prediv = 1;
-		break;
-	case 850:
-		mult = 425;
-		prediv = 6;
-		break;
-	case 900:
-		mult = 75;
-		prediv = 1;
-		break;
-	default:
-		if (mhz < 726 || mhz > 948 || mhz % 3)
-			return 0;
-		mult = mhz / 3;
-		prediv = 4;
+	for (i = 0; i < ARRAY_SIZE(t->pll); i++) {
+		if (mhz == t->pll[i].mhz)
+			return FIELD_PREP(GENMASK(20, 12), t->pll[i].mult) |
+			       FIELD_PREP(GENMASK(8, 4), t->pll[i].prediv) | 1;
 	}
+
+	if (mhz < t->oc_min_mhz || mhz > t->oc_max_mhz || mhz % t->oc_step_mhz)
+		return 0;
+	mult = mhz / t->oc_step_mhz;
+	prediv = 4;
 	return FIELD_PREP(GENMASK(20, 12), mult) | FIELD_PREP(GENMASK(8, 4), prediv) | 1;
 }
 
@@ -1426,7 +1430,8 @@ static u32 s8003_oc_pll(u32 mhz)
 /* Recognize a stock-voltage OC left by an earlier boot, including its
  * reserved bits and all three untouched words, before reusing the slot.
  */
-static bool s8003_oc_record_owned(const u32 *stock, const u32 *prev)
+static bool s8003_oc_record_owned(const struct pvr_apple_gpu_tuning *t,
+				  const u32 *stock, const u32 *prev)
 {
 	u32 prediv = FIELD_GET(GENMASK(8, 4), prev[0]);
 	u32 mhz, pll;
@@ -1434,21 +1439,20 @@ static bool s8003_oc_record_owned(const u32 *stock, const u32 *prev)
 	if (!prediv || memcmp(prev + 1, stock + 1, 3 * sizeof(*stock)))
 		return false;
 	mhz = 12 * FIELD_GET(GENMASK(20, 12), prev[0]) / prediv;
-	pll = s8003_oc_pll(mhz);
+	pll = s8003_oc_pll(t, mhz);
 	return pll && prev[0] == ((stock[0] & ~S8003_GPU_PLL) | pll);
 }
 
-static int s8003_oc_hottest(struct platform_device *sensor)
+static int s8003_oc_hottest(struct platform_device *sensor, const struct a9_tuning_thermal *thermal)
 {
-	static const char * const zones[] = { "soc0-thermal", "soc1-thermal", "tcc2-thermal" };
 	int i, temp, hottest = INT_MIN;
 
 	/* The sensor owns the zones. Keep it bound through the three reads. */
 	if (!device_trylock(&sensor->dev))
 		return INT_MIN;
 	if (sensor->dev.driver) {
-		for (i = 0; i < ARRAY_SIZE(zones); i++) {
-			struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(zones[i]);
+		for (i = 0; i < ARRAY_SIZE(thermal->zones); i++) {
+			struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(thermal->zones[i]);
 
 			if (IS_ERR(tz) || thermal_zone_get_temp(tz, &temp) ||
 			    temp < -40000 || temp > 150000) {
@@ -1465,12 +1469,13 @@ static int s8003_oc_hottest(struct platform_device *sensor)
 static void s8003_oc_work(struct work_struct *work)
 {
 	struct s8003_oc *oc = container_of(to_delayed_work(work), struct s8003_oc, work);
-	int hottest = s8003_oc_hottest(oc->sensor);
-	bool allowed = hottest != INT_MIN && hottest < (oc->allowed ? 90000 : 85000);
+	const struct a9_tuning_thermal *thermal = oc->tuning->thermal;
+	int hottest = s8003_oc_hottest(oc->sensor, thermal);
+	bool allowed = hottest != INT_MIN && hottest < (oc->allowed ? thermal->cap_mc : thermal->resume_mc);
 
 	if (allowed != oc->allowed) {
 		dev_pm_qos_update_request(&oc->cap, allowed ?
-					  PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE : 723000);
+					  PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE : oc->tuning->stock_mhz * 1000);
 		oc->allowed = allowed;
 	}
 	/*
@@ -1478,7 +1483,7 @@ static void s8003_oc_work(struct work_struct *work)
 	 * the stock cap and retries, as the CPU boost does. Only the hard
 	 * limit ends boost for the rest of the device lifetime.
 	 */
-	if (hottest < 105000)
+	if (hottest < thermal->stop_mc)
 		queue_delayed_work(system_freezable_wq, &oc->work, msecs_to_jiffies(500));
 	else
 		dev_warn(oc->cap.dev, "GPU boost disabled after die temperature check (%d)\n",
@@ -1500,33 +1505,35 @@ void pvr_apple_s8003_oc_init(struct pvr_apple *apple, struct dev_pm_opp *stock)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	struct device *dev = apple_dev(apple);
+	const struct pvr_apple_gpu_tuning *t = apple->pvr_dev->device_data->tuning;
 	struct dev_pm_opp_data opp = {
-		.level = 5,
+		.level = t->tuning_slot,
 		.freq = gpu_oc_mhz * 1000000UL,
-		.u_volt = 881250,
+		.u_volt = t->core_uv,
 	};
 	struct device_node *np;
 	int err;
 
-	if (!gpu_oc_mhz || !of_machine_is_compatible("apple,j71t"))
+	if (!gpu_oc_mhz)
 		return;
-	if (!s8003_oc_pll(gpu_oc_mhz) || dev_pm_opp_get_freq(stock) != 723000000 ||
-	    dev_pm_opp_get_level(stock) != 4) {
+	if (!s8003_oc_pll(t, gpu_oc_mhz) || dev_pm_opp_get_freq(stock) != t->stock_mhz * 1000000UL ||
+	    dev_pm_opp_get_level(stock) != t->stock_slot) {
 		dev_warn(dev, "GPU boost %u MHz unavailable for this OPP table\n", gpu_oc_mhz);
 		return;
 	}
-	np = of_find_compatible_node(NULL, NULL, "apple,s8003-thermal");
+	s->oc.tuning = t;
+	np = of_find_compatible_node(NULL, NULL, t->thermal->sensor);
 	s->oc.sensor = np ? of_find_device_by_node(np) : NULL;
 	of_node_put(np);
 	if (!s->oc.sensor) {
 		dev_warn(dev, "GPU boost unavailable without die sensors\n");
 		return;
 	}
-	err = dev_pm_qos_add_request(dev, &s->oc.cap, DEV_PM_QOS_MAX_FREQUENCY, 723000);
+	err = dev_pm_qos_add_request(dev, &s->oc.cap, DEV_PM_QOS_MAX_FREQUENCY, t->stock_mhz * 1000);
 	if (err < 0)
 		goto put_sensor;
 	/* At stock voltage, the optional DT dynamic power estimate scales with f. */
-	opp.u_watt = mult_frac(dev_pm_opp_get_power(stock), gpu_oc_mhz, 723);
+	opp.u_watt = mult_frac(dev_pm_opp_get_power(stock), gpu_oc_mhz, t->stock_mhz);
 	err = dev_pm_opp_add_dynamic(dev, &opp);
 	if (err) {
 		dev_pm_qos_remove_request(&s->oc.cap);
@@ -1562,6 +1569,7 @@ void pvr_apple_s8003_oc_monitor(struct pvr_apple *apple)
  */
 static int s8003_slot5_record(struct pvr_apple *apple, int steps, u32 pll)
 {
+	const struct pvr_apple_gpu_tuning *t = apple->pvr_dev->device_data->tuning;
 	struct device *dev = apple_dev(apple);
 	struct device_node *domain, *pmgr;
 	struct regmap *map;
@@ -1578,17 +1586,17 @@ static int s8003_slot5_record(struct pvr_apple *apple, int steps, u32 pll)
 	if (IS_ERR(map))
 		return PTR_ERR(map);
 
-	err = regmap_bulk_read(map, S8003_GPU_PSINFO(4), stock, ARRAY_SIZE(stock));
+	err = regmap_bulk_read(map, S8003_GPU_PSINFO(t->stock_slot), stock, ARRAY_SIZE(stock));
 	if (!err)
-		err = regmap_bulk_read(map, S8003_GPU_PSINFO(5), prev, ARRAY_SIZE(prev));
+		err = regmap_bulk_read(map, S8003_GPU_PSINFO(t->tuning_slot), prev, ARRAY_SIZE(prev));
 	if (err)
 		return err;
 	/* The j71t row validated by oc-opt1. */
 	core = FIELD_GET(S8003_GPU_CORE_CODE, stock[0]);
 	buck8 = FIELD_GET(S8003_GPU_BUCK8_CODE, stock[1]);
-	if (stock[0] != 0x8a2f1041 || buck8 != 124)
+	if (stock[0] != t->stock_word || buck8 != t->buck8_code)
 		return -EINVAL;
-	if (memchr_inv(prev, 0, sizeof(prev)) && !s8003_oc_record_owned(stock, prev)) {
+	if (memchr_inv(prev, 0, sizeof(prev)) && !s8003_oc_record_owned(t, stock, prev)) {
 		delta = core - (int)FIELD_GET(S8003_GPU_CORE_CODE, prev[0]);
 		if (delta <= 0 || delta > A9_UV_LIMIT / A9_DAC_STEP_UV ||
 		    buck8 - (int)FIELD_GET(S8003_GPU_BUCK8_CODE, prev[1]) != delta ||
@@ -1605,48 +1613,49 @@ static int s8003_slot5_record(struct pvr_apple *apple, int steps, u32 pll)
 	if (!memcmp(prev, want, sizeof(want)))
 		return 0;
 	for (i = ARRAY_SIZE(want) - 1; i >= 0; i--) {
-		err = regmap_write(map, S8003_GPU_PSINFO(5) + 4 * i, want[i]);
+		err = regmap_write(map, S8003_GPU_PSINFO(t->tuning_slot) + 4 * i, want[i]);
 		if (err)
 			break;
 	}
 	if (!err)
-		err = regmap_bulk_read(map, S8003_GPU_PSINFO(5), rb, ARRAY_SIZE(rb));
+		err = regmap_bulk_read(map, S8003_GPU_PSINFO(t->tuning_slot), rb, ARRAY_SIZE(rb));
 	if (!err && !memcmp(rb, want, sizeof(rb)))
 		return 0;
 	for (i = ARRAY_SIZE(prev) - 1; i >= 0; i--)
-		regmap_write(map, S8003_GPU_PSINFO(5) + 4 * i, prev[i]);
+		regmap_write(map, S8003_GPU_PSINFO(t->tuning_slot) + 4 * i, prev[i]);
 	return err ?: -EIO;
 }
 
 static int s8003_latch_slot5(struct pvr_apple *apple, u32 q, int offset)
 {
+	const struct pvr_apple_gpu_tuning *t = apple->pvr_dev->device_data->tuning;
 	int old = apple->gpu_uv_offset;
 	int err;
-	int core_uv = S8003_GPU_CORE_BASE_UV + 138 * A9_DAC_STEP_UV;
-	int buck8_uv = S8003_GPU_BUCK8_BASE_UV + 124 * A9_DAC_STEP_UV;
 
 	guard(mutex)(&apple->perf_lock);
 	if (readl(apple->fender + FENDER_POWER_STATE) &
 	    (FENDER_POWER_REQUEST | FENDER_POWER_STATE_MASK))
 		return -EBUSY;
 	if (apple->gpu_oc_mhz && offset) {
-		dev_warn_once(apple_dev(apple), "GPU boost owns slot 5, ignoring undervolt\n");
+		dev_warn_once(apple_dev(apple), "GPU boost owns slot %u, ignoring undervolt\n",
+			      t->tuning_slot);
 		offset = 0;
 	}
 	if (offset || apple->gpu_oc_mhz) {
 		err = s8003_slot5_record(apple, -offset / A9_DAC_STEP_UV,
-					 s8003_oc_pll(apple->gpu_oc_mhz));
+					 s8003_oc_pll(t, apple->gpu_oc_mhz));
 		if (err)
 			return err;
-		s8003_init_clocks(apple->chip_data, apple->gpu_oc_mhz ?: 723);
-		s8003_init_pins(apple->chip_data, offset && q == 4 ? 5 : q, ARRAY_SIZE(s8003_mhz));
+		s8003_init_clocks(apple->chip_data, apple->gpu_oc_mhz ?: t->stock_mhz);
+		s8003_init_pins(apple->chip_data, offset && q == t->stock_slot ? t->tuning_slot : q,
+				ARRAY_SIZE(s8003_mhz));
 	}
 	apple->gpu_uv_offset = offset;
 	if (old != offset) {
-		dev_info(apple_dev(apple), "GPU core state 4: %d -> %d uV\n",
-			 core_uv + old, core_uv + offset);
-		dev_info(apple_dev(apple), "GPU buck8 state 4: %d -> %d uV\n",
-			 buck8_uv + old, buck8_uv + offset);
+		dev_info(apple_dev(apple), "GPU core state %u: %d -> %d uV\n", t->stock_slot,
+			 t->core_uv + old, t->core_uv + offset);
+		dev_info(apple_dev(apple), "GPU buck8 state %u: %d -> %d uV\n", t->stock_slot,
+			 t->buck8_uv + old, t->buck8_uv + offset);
 	}
 	return 0;
 }
@@ -1656,7 +1665,8 @@ static int s8003_prepare_slot5(struct pvr_apple *apple, u32 q)
 	int offset = READ_ONCE(gpu_uv_offset_uv);
 	int err;
 
-	if ((offset || apple->gpu_uv_offset || apple->gpu_oc_mhz) && of_machine_is_compatible("apple,j71t")) {
+	if (apple->pvr_dev->device_data->tuning &&
+	    (offset || apple->gpu_uv_offset || apple->gpu_oc_mhz)) {
 		err = s8003_latch_slot5(apple, q, offset);
 		if (err && apple->gpu_oc_mhz && !apple->fw_ready) {
 			dev_warn(apple_dev(apple), "GPU boost record refused: %d\n", err);

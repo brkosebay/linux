@@ -1572,6 +1572,15 @@ static const struct pvr_device_data pvr_device_data_apple_s8003 = {
 	.apple_chip = &pvr_apple_chip_s8003,
 };
 
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
+static const struct pvr_device_data pvr_device_data_apple_j71t = {
+	.pwr_ops = &pvr_power_sequence_ops_apple,
+	.apple_fw = true,
+	.apple_chip = &pvr_apple_chip_s8003,
+	.tuning = &pvr_apple_j71t_tuning,
+};
+#endif
+
 static const struct pvr_device_data pvr_device_data_apple_t7000 = {
 	.pwr_ops = &pvr_power_sequence_ops_apple,
 	.apple_fw = true,
@@ -1593,6 +1602,12 @@ static const struct pvr_device_data pvr_device_data_apple_s5l8960x = {
 
 static const struct of_device_id dt_match[] = {
 #if IS_ENABLED(CONFIG_DRM_POWERVR_APPLE)
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
+	{
+		.compatible = "apple,j71t-gpu",
+		.data = &pvr_device_data_apple_j71t,
+	},
+#endif
 	{
 		.compatible = "apple,s8003-gpu",
 		.data = &pvr_device_data_apple_s8003,
