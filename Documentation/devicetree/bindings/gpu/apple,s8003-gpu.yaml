@@ -47,7 +47,9 @@ properties:
           - apple,t7000-gpu
           - apple,t7001-gpu
       - items:
-          - const: apple,s8000-gpu
+          - enum:
+              - apple,j71t-gpu
+              - apple,s8000-gpu
           - const: apple,s8003-gpu
       - items:
           - const: apple,s5l8965x-gpu
