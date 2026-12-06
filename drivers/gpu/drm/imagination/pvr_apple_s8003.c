@@ -618,6 +618,7 @@ struct pvr_apple_s8003 {
 	struct work_struct ring_defer_work; /* rings deferred doorbells under submit_lock */
 	u32 ring_defer_mask;		/* bit 0 = DM0 (GEOM/COMP), bit 1 = DM1 (FRAG) */
 	ktime_t ring_defer_since;	/* when the current deferred batch started */
+	u64 work_ring_queued;
 	u64 ring_defer_held, ring_defer_ring, ring_defer_cap;
 	struct mutex event_lock;	/* the rings the firmware posts to */
 	ktime_t touched;		/* s8003_touch() */
@@ -1811,6 +1812,11 @@ MODULE_PARM_DESC(apple_ring_gap_us, "A9 diagnostic: ring a render doorbell no so
 static unsigned int s8003_ring_pair;
 module_param_named(apple_ring_pair, s8003_ring_pair, uint, 0644);
 MODULE_PARM_DESC(apple_ring_pair, "A9: hold a geometry job's doorbell and ring it right after the next one, Apple's 3D-then-TA order (0 = off, 1 = jobs with a paired fragment job, 2 = every geometry job)");
+
+static bool s8003_work_ring_queue;
+module_param_named(apple_work_ring_queue, s8003_work_ring_queue, bool, 0644);
+MODULE_PARM_DESC(apple_work_ring_queue,
+		 "A9: enqueue into the 256-entry firmware work ring without waiting for it to drain empty (0 = wait empty, 1 = wait only when full, Apple kext behaviour)");
 
 static unsigned int s8003_ring_defer_us;
 module_param_named(apple_ring_defer_us, s8003_ring_defer_us, uint, 0644);
@@ -3273,17 +3279,29 @@ static int s8003_publish(struct pvr_apple *apple, enum pvr_apple_engine engine, 
 	u32 stamp = engine == APPLE_ENGINE_COMPUTE ? S8003_CU_STAMP : S8003_CH_STAMP;
 	u8 *p = s8003_channel(s, engine), *entry;
 	u32 start = ring_read(ctl, S8003_RING_PRODUCER), consumer, dm_mask = 0;
+	u32 next = (start + 1) % APPLE_RING_ENTRIES;
+	bool queue_mode = READ_ONCE(s8003_work_ring_queue) && engine != APPLE_ENGINE_COMPUTE;
 	bool done;
 	int err;
 
 	if (start >= APPLE_RING_ENTRIES)
 		return -EPROTO;
-	/* Flush a held bell if the firmware still has not consumed the prior work-ring entry. */
-	if (s->ring_defer_mask && ring_read(ctl, S8003_RING_CONSUMER) != start)
-		s8003_ring_defer_flush(apple);
-	/* The firmware takes a work-ring entry at once; the ring never holds two */
-	err = read_poll_timeout(s8003_ring_consumer, consumer, consumer == start, 20,
-				S8003_RING_TIMEOUT_US, false, apple, ctl);
+	if (queue_mode) {
+		u32 cur = ring_read(ctl, S8003_RING_CONSUMER);
+
+		if (cur != start)
+			s->work_ring_queued++;
+		if (s->ring_defer_mask && cur == next)
+			s8003_ring_defer_flush(apple);
+		/* Leave one entry free so the firmware can distinguish full from empty. */
+		err = read_poll_timeout(s8003_ring_consumer, consumer, consumer != next, 20,
+					S8003_RING_TIMEOUT_US, false, apple, ctl);
+	} else {
+		if (s->ring_defer_mask && ring_read(ctl, S8003_RING_CONSUMER) != start)
+			s8003_ring_defer_flush(apple);
+		err = read_poll_timeout(s8003_ring_consumer, consumer, consumer == start, 20,
+					S8003_RING_TIMEOUT_US, false, apple, ctl);
+	}
 	if (err)
 		return err;
 	entry = ring + start * S8003_DC_SIZE;
@@ -3298,7 +3316,7 @@ static int s8003_publish(struct pvr_apple *apple, enum pvr_apple_engine engine, 
 		WRITE_ONCE(s->a9_kick[engine == APPLE_ENGINE_FRAG][seq % s->records],
 			   arch_timer_read_counter());
 	WRITE_ONCE(*(__le32 *)(ctl + S8003_RING_PRODUCER),
-		   cpu_to_le32((start + 1) % APPLE_RING_ENTRIES));
+		   cpu_to_le32(next));
 	mb();
 	done = (s32)(get32(p + stamp) - seq) >= 0 && (s32)(get32(p + stamp + 4) - seq) >= 0;
 	if (hold && !done) {
@@ -3697,10 +3715,11 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	seq_printf(m, "a9 governor p4 %u p8 %u p34 %u deadline %#llx last %#llx\n", get32(pol + 4),
 		   get32(pol + 8), get32(pol + 0x34), get_unaligned_le64(pol + 0x900),
 		   get_unaligned_le64(pol + 0x8f8));
-	seq_printf(m, "a9 ring gap_us %u pair %d defer_us %u held %llu fallback %llu defer_held %llu defer_ring %llu defer_cap %llu\n",
+	seq_printf(m, "a9 ring gap_us %u pair %d defer_us %u held %llu fallback %llu defer_held %llu defer_ring %llu defer_cap %llu work_q %u queued %llu\n",
 		   READ_ONCE(s8003_ring_gap_us), READ_ONCE(s8003_ring_pair),
 		   READ_ONCE(s8003_ring_defer_us), s->ring_held, s->ring_fallback,
-		   s->ring_defer_held, s->ring_defer_ring, s->ring_defer_cap);
+		   s->ring_defer_held, s->ring_defer_ring, s->ring_defer_cap,
+		   READ_ONCE(s8003_work_ring_queue), s->work_ring_queued);
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
