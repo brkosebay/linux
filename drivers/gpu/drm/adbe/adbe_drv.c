@@ -2017,6 +2017,13 @@ static int adbe_tuning_pm(struct notifier_block *nb, unsigned long action,
 	bool stock;
 	int ret;
 
+	/* A held mode may still need its clock restored after wake. */
+	scoped_guard(mutex, &adbe->rate_lock) {
+		if (!READ_ONCE(refresh_tuning) && !adbe->rate_hold &&
+		    adbe->cur_hz == adbe->stock_hz)
+			return NOTIFY_DONE;
+	}
+
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
