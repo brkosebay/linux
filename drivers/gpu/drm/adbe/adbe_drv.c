@@ -1021,7 +1021,7 @@ static void adbe_sync_vbi(struct adbe *adbe, bool on)
 {
 	unsigned long flags;
 
-	if (!adbe)
+	if (!adbe || adbe->sync_vbi == on)
 		return;
 	spin_lock_irqsave(&adbe->inten_lock, flags);
 	if (on && !adbe->sync_vbi && !adbe->vbl_enabled)
