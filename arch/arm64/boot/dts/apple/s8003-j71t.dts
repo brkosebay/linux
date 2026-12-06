@@ -15,6 +15,16 @@
 	model = "Apple iPad 5 (Wi-Fi) (TSMC)";
 };
 
+/* The j71t boot firmware supplies board-specific PSINFO rows. */
+&cpufreq {
+	compatible = "apple,j71t-cluster-cpufreq", "apple,s8000-cluster-cpufreq",
+		     "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
+};
+
+&gpu {
+	compatible = "apple,j71t-gpu", "apple,s8003-gpu";
+};
+
 &touchscreen {
 	firmware-name = "apple/j71t-fwstart.z2fw";
 };
