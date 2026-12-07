@@ -23,9 +23,12 @@
  */
 
 #include <linux/bits.h>
+#include <linux/hwmon.h>
+#include <linux/hwmon-sysfs.h>
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/jiffies.h>
+#include <linux/math64.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -58,6 +61,7 @@ enum s8003_page {
  * @ctl_set: CTL0 set register
  * @ctl_clear: CTL0 clear register
  * @bk: result register
+ * @sum: signed sum of the Q6 samples
  * @count: accumulated sample count
  * @sign_bit: sign bit of the Q6 value (14 for sensor-accuracy 2, else 15)
  */
@@ -66,6 +70,7 @@ struct s8003_sensor_desc {
 	u16 ctl_set;
 	u16 ctl_clear;
 	u16 bk;
+	u16 sum;
 	u16 count;
 	u8 sign_bit;
 };
@@ -78,11 +83,11 @@ struct s8003_sensor_desc {
  * and is not exposed.
  */
 static const struct s8003_sensor_desc s8003_sensors[S8003_SENSORS] = {
-	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
-	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14 },
-	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x038, 15 },
-	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x078, 15 },
-	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x020, 0x024, 14 },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x120, 0x124, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x030, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x070, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x230, 0x238, 15 },
 };
 
 /*
@@ -93,12 +98,12 @@ static const struct s8003_sensor_desc s8003_sensors[S8003_SENSORS] = {
  * here for that controller; no device tree gives it a thermal zone.
  */
 static const struct s8003_sensor_desc t8010_sensors[S8003_SENSORS] = {
-	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x01c, 14 },
-	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x11c, 14 },
-	[2] = { S8003_PAGE_SOC, 0x200, 0x204, 0x4020, 0x21c, 14 },
-	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x038, 15 },
-	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x078, 15 },
-	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x238, 15 },
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x018, 0x01c, 14 },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x118, 0x11c, 14 },
+	[2] = { S8003_PAGE_SOC, 0x200, 0x204, 0x4020, 0x218, 0x21c, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x030, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x070, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x230, 0x238, 15 },
 };
 
 /**
@@ -129,6 +134,10 @@ struct s8003_sensor {
 	unsigned long sampled;	/* jiffies of the last valid sample */
 	int temp;		/* millidegrees Celsius */
 	bool valid;
+	/* Frozen intervals since the last hwmon average read, under lock. */
+	s64 sum_q6;
+	s64 conversions;
+	bool count_overflow;
 };
 
 struct s8003_thermal {
@@ -160,13 +169,29 @@ static int s8003_sample(struct s8003_sensor *s)
 	const struct s8003_sensor_desc *d = s->desc;
 	struct s8003_thermal *priv = s->priv;
 	u32 ctl, bk, count;
+	s32 sum;
 	int temp;
 
 	s8003_write(priv, d->page, d->ctl_clear, S8003_CTL0_ACCUMULATE);
 	ctl = s8003_read(priv, d->page, d->ctl_set);
 	bk = s8003_read(priv, d->page, d->bk);
+	sum = s8003_read(priv, d->page, d->sum);
 	count = s8003_read(priv, d->page, d->count);
 	s8003_write(priv, d->page, d->ctl_set, S8003_CTL0_ACCUMULATE);
+
+	/*
+	 * Thermal polling and dietempctl both restart the accumulator.
+	 * Preserve their intervals, weighted by the number of conversions.
+	 * An overflowing hardware count invalidates this averaging window.
+	 */
+	if (ctl & S8003_CTL0_ENABLE) {
+		if (count & S8003_COUNT_OVERFLOW)
+			s->count_overflow = true;
+		else if (count) {
+			s->sum_q6 += sum;
+			s->conversions += count;
+		}
+	}
 
 	if (!(ctl & S8003_CTL0_ENABLE) || !(bk & S8003_BK_VALID) ||
 	    !count || (count & S8003_COUNT_OVERFLOW))
@@ -288,6 +313,88 @@ int apple_s8003_thermal_read(struct s8003_sensor *s, int *temp)
 }
 EXPORT_SYMBOL_GPL(apple_s8003_thermal_read);
 
+static ssize_t average_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct s8003_thermal *priv = dev_get_drvdata(dev);
+	struct s8003_sensor *s = &priv->sensor[to_sensor_dev_attr(attr)->index];
+	const struct s8003_sensor_desc *d = s->desc;
+	s64 q6;
+	int ret = 0;
+
+	mutex_lock(&s->lock);
+	/* Close the current interval only if a conversion has completed. */
+	if (s8003_read(priv, d->page, d->count))
+		s8003_sample(s);
+	if (s->count_overflow)
+		ret = -EOVERFLOW;
+	else if (!s->conversions)
+		ret = -EAGAIN;
+	else
+		q6 = div64_s64(s->sum_q6, s->conversions);
+
+	s->sum_q6 = 0;
+	s->conversions = 0;
+	s->count_overflow = false;
+	mutex_unlock(&s->lock);
+
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%lld\n", q6 * 1000 / 64);
+}
+
+static ssize_t label_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	static const char * const labels[] = {
+		"soc0", "soc1", "soc2", "tcc0", "tcc1", "tcc2",
+	};
+
+	return sysfs_emit(buf, "%s\n", labels[to_sensor_dev_attr(attr)->index]);
+}
+
+#define S8003_AVERAGE_CHANNEL(n)						\
+	static SENSOR_DEVICE_ATTR_RO(temp##n##_average, average, (n) - 1);	\
+	static SENSOR_DEVICE_ATTR_RO(temp##n##_label, label, (n) - 1)
+
+S8003_AVERAGE_CHANNEL(1);
+S8003_AVERAGE_CHANNEL(2);
+S8003_AVERAGE_CHANNEL(3);
+S8003_AVERAGE_CHANNEL(4);
+S8003_AVERAGE_CHANNEL(5);
+S8003_AVERAGE_CHANNEL(6);
+
+#define S8003_AVERAGE_ATTRS(n)					\
+	&sensor_dev_attr_temp##n##_average.dev_attr.attr,	\
+	&sensor_dev_attr_temp##n##_label.dev_attr.attr
+
+static struct attribute *s8003_average_attrs[] = {
+	S8003_AVERAGE_ATTRS(1),
+	S8003_AVERAGE_ATTRS(2),
+	S8003_AVERAGE_ATTRS(3),
+	S8003_AVERAGE_ATTRS(4),
+	S8003_AVERAGE_ATTRS(5),
+	S8003_AVERAGE_ATTRS(6),
+	NULL
+};
+
+static umode_t s8003_average_visible(struct kobject *kobj,
+				     struct attribute *attr, int unused)
+{
+	struct s8003_thermal *priv = dev_get_drvdata(kobj_to_dev(kobj));
+	struct device_attribute *dattr = container_of(attr, struct device_attribute, attr);
+	int index = to_sensor_dev_attr(dattr)->index;
+
+	return priv->sensor[index].desc ? attr->mode : 0;
+}
+
+static const struct attribute_group s8003_average_group = {
+	.attrs = s8003_average_attrs,
+	.is_visible = s8003_average_visible,
+};
+__ATTRIBUTE_GROUPS(s8003_average);
+
 static const struct thermal_zone_device_ops s8003_thermal_ops = {
 	.get_temp = s8003_get_temp,
 };
@@ -346,6 +453,16 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 		if (ret)
 			dev_warn(dev, "failed to add hwmon for sensor %u: %d\n",
 				 i, ret);
+	}
+
+	if (IS_ENABLED(CONFIG_THERMAL_HWMON)) {
+		struct device *hwmon;
+
+		hwmon = devm_hwmon_device_register_with_groups(dev, "apple_die", priv,
+							       s8003_average_groups);
+		if (IS_ERR(hwmon))
+			return dev_err_probe(dev, PTR_ERR(hwmon),
+					     "failed to register die averages\n");
 	}
 
 	platform_set_drvdata(pdev, priv);
