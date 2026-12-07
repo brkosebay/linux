@@ -53,6 +53,22 @@
 /* Heap: U+0x14 becomes 1 once the firmware accepted the init data */
 #define HEAP_U_READY			(0x5000 + 0x14)
 
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
+#include <linux/soc/apple/a9-undervolt.h>
+
+const struct pvr_apple_gpu_tuning pvr_apple_d101_tuning = {
+	.stock_slot = 6,
+	.tuning_slot = 7,
+	.oc_slot = 8,
+	.stock_mhz = 1008,
+	.oc_min_mhz = 1032,
+	.oc_max_mhz = 1200,
+	.oc_step_mhz = 24,
+	.prediv = 1,
+	.thermal = &d101_tuning_thermal,
+};
+#endif
+
 struct pvr_apple_t8010 {
 	void __iomem *iop;
 	struct apple_rtkit *rtk;

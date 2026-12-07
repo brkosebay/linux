@@ -31,6 +31,7 @@ extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple;
 extern const struct pvr_apple_chip pvr_apple_chip_s5l8960x;
 extern const struct pvr_apple_chip pvr_apple_chip_s8003;
 extern const struct pvr_apple_gpu_tuning pvr_apple_j71t_tuning;
+extern const struct pvr_apple_gpu_tuning pvr_apple_d101_tuning;
 extern const struct pvr_apple_chip pvr_apple_chip_t7000;
 extern const struct pvr_apple_chip pvr_apple_chip_t7001;
 extern const struct pvr_apple_chip pvr_apple_chip_t8010;

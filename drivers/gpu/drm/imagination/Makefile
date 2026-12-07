@@ -39,6 +39,8 @@ powervr-$(CONFIG_DRM_POWERVR_APPLE) += \
 	pvr_apple_t8015.o \
 	pvr_apple_g10p_layout.o
 
+powervr-$(CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING) += pvr_apple_tuning.o
+
 powervr-$(CONFIG_DEBUG_FS) += \
 	pvr_debugfs.o
 

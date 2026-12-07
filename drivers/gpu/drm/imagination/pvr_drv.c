@@ -1579,6 +1579,13 @@ static const struct pvr_device_data pvr_device_data_apple_j71t = {
 	.apple_chip = &pvr_apple_chip_s8003,
 	.tuning = &pvr_apple_j71t_tuning,
 };
+
+static const struct pvr_device_data pvr_device_data_apple_d101 = {
+	.pwr_ops = &pvr_power_sequence_ops_apple,
+	.apple_fw = true,
+	.apple_chip = &pvr_apple_chip_t8010,
+	.tuning = &pvr_apple_d101_tuning,
+};
 #endif
 
 static const struct pvr_device_data pvr_device_data_apple_t7000 = {
@@ -1606,6 +1613,9 @@ static const struct of_device_id dt_match[] = {
 	{
 		.compatible = "apple,j71t-gpu",
 		.data = &pvr_device_data_apple_j71t,
+	}, {
+		.compatible = "apple,d101-gpu",
+		.data = &pvr_device_data_apple_d101,
 	},
 #endif
 	{
