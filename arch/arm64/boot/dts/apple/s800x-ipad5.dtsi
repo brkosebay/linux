@@ -488,6 +488,7 @@
  * source is identified. It is told what the USB host allows.
  */
 &usbdev {
+	wakeup-source;
 	usb-psy-name = "lightning";
 	usb-role-switch;
 
