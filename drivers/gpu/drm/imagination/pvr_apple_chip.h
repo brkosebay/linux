@@ -25,6 +25,9 @@
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/pm_qos.h>
+#include <linux/thermal.h>
+#include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -96,7 +99,8 @@ static inline void pvr_apple_stat_add(struct pvr_apple_stat *stat, u64 us)
 }
 
 struct pvr_apple_gpu_tuning {
-	u32 stock_slot, tuning_slot, stock_mhz;
+	u32 stock_slot, tuning_slot, oc_slot, stock_mhz;
+	u32 prediv, postdiv;
 	u32 oc_min_mhz, oc_max_mhz, oc_step_mhz;
 	struct {
 		u32 mhz, mult, prediv;
@@ -104,6 +108,15 @@ struct pvr_apple_gpu_tuning {
 	u32 stock_word, buck8_code;
 	int core_uv, buck8_uv;
 	const struct a9_tuning_thermal *thermal;
+};
+
+struct pvr_apple_oc {
+	const struct pvr_apple_gpu_tuning *tuning;
+	struct platform_device *sensor;
+	struct dev_pm_qos_request cap;
+	struct delayed_work work;
+	char zones[3][THERMAL_NAME_LENGTH];
+	bool allowed;
 };
 
 struct pvr_apple {
@@ -224,8 +237,12 @@ struct pvr_apple {
 	u32 perf_state_min;
 	u32 perf_state_max;
 	bool devfreq_failed;
+#ifdef CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
+	struct pvr_apple_oc oc;
+	bool rows_logged;
+#endif
 	u32 gpu_oc_mhz;
-	int gpu_uv_offset;		/* j71t: 723 MHz uses PSINFO slot 5 when nonzero */
+	int gpu_uv_offset;		/* latched offset of the top stock state */
 	struct devfreq *devfreq;
 	struct devfreq_simple_ondemand_data ondemand_data;
 	struct mutex devfreq_lock;	/* serializes our devfreq suspend reference */
@@ -533,8 +550,9 @@ static inline struct device *apple_dev(struct pvr_apple *apple)
 	return from_pvr_device(apple->pvr_dev)->dev;
 }
 
-void pvr_apple_s8003_oc_init(struct pvr_apple *apple, struct dev_pm_opp *stock);
-void pvr_apple_s8003_oc_monitor(struct pvr_apple *apple);
+int pvr_apple_latch_tuning(struct pvr_apple *apple);
+void pvr_apple_oc_init(struct pvr_apple *apple, struct dev_pm_opp *stock);
+void pvr_apple_oc_monitor(struct pvr_apple *apple);
 void pvr_apple_report_mmu_fault(struct pvr_apple *apple);
 void pvr_apple_firmware_fault(struct pvr_apple *apple);
 bool pvr_apple_fence_faulted(struct dma_fence *fence);

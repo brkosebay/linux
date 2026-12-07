@@ -35,15 +35,14 @@ config DRM_POWERVR_APPLE
 	  If in doubt, say "N".
 
 config DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING
-	bool "EXPERIMENTAL, UNSUPPORTED: Apple A9 (iPad 5) GPU overclock and undervolt"
+	bool "EXPERIMENTAL, UNSUPPORTED: Apple j71t and d101 GPU overclock and undervolt"
 	depends on DRM_POWERVR_APPLE && DEVFREQ_THERMAL && EXPERT
 	default n
 	help
 	  EXPERIMENTAL and UNSUPPORTED. Adds the module parameters
-	  gpu_oc_mhz (a GPU state above the stock 723 MHz at stock voltage)
+	  gpu_oc_mhz (a GPU state above the fastest stock state)
 	  and gpu_uv_offset_uv (a lower voltage for the top state) on the
-	  iPad 5 (j71t). Without this option the parameters do not exist.
-	  With it, nothing changes until one of them is given a value.
+	  iPad 5 (j71t) and iPhone 7 (d101). Both default to zero.
 
 	  Running the GPU outside Apple's clock and voltage table may damage
 	  the hardware or corrupt data. A nonzero value logs a warning and

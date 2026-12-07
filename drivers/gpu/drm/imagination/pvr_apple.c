@@ -214,7 +214,12 @@ int pvr_apple_fender_power_on(struct pvr_apple *apple)
 	 * from there.
 	 */
 	mutex_lock(&apple->perf_lock);
-	err = pvr_apple_request_power_state(apple, pvr_apple_start_power_state(apple));
+	err = 0;
+	if (IS_ENABLED(CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING) &&
+	    apple->pvr_dev->device_data->tuning)
+		err = pvr_apple_latch_tuning(apple);
+	if (!err)
+		err = pvr_apple_request_power_state(apple, pvr_apple_start_power_state(apple));
 	mutex_unlock(&apple->perf_lock);
 	return err;
 }
@@ -344,7 +349,7 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 	apple->perf_state_max = dev_pm_opp_get_level(opp);
 	if (IS_ENABLED(CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING) && !pvr_apple_perf_state &&
 	    apple->pvr_dev->device_data->tuning)
-		pvr_apple_s8003_oc_init(apple, opp);
+		pvr_apple_oc_init(apple, opp);
 	dev_pm_opp_put(opp);
 	dev_dbg(dev, "OPP table: %d states, %lu..%lu Hz (states %u..%u)\n",
 		dev_pm_opp_get_opp_count(dev), min_freq, freq,
@@ -419,7 +424,7 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 			dev_warn(dev, "GPU is not a cooling device: %pe\n", cdev);
 		else if (!devm_add_action_or_reset(dev, pvr_apple_cooling_unregister, cdev) &&
 			 IS_ENABLED(CONFIG_DRM_POWERVR_APPLE_EXPERIMENTAL_TUNING) && apple->gpu_oc_mhz)
-			pvr_apple_s8003_oc_monitor(apple);
+			pvr_apple_oc_monitor(apple);
 	}
 }
 
