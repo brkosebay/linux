@@ -33,16 +33,15 @@ config ARM_APPLE_SOC_CPUFREQ
 	  (e.g. Apple M1).
 
 config ARM_APPLE_SOC_CPUFREQ_EXPERIMENTAL_TUNING
-	bool "EXPERIMENTAL, UNSUPPORTED: Apple A9 (iPad 5) CPU overclock and undervolt"
+	bool "EXPERIMENTAL, UNSUPPORTED: Apple j71t and d101 CPU overclock and undervolt"
 	depends on ARM_APPLE_SOC_CPUFREQ && THERMAL && EXPERT
 	default n
 	help
 	  EXPERIMENTAL and UNSUPPORTED. Adds the module parameters
-	  cpu_oc_mhz (an all-core boost above the stock 1.8 GHz at stock
-	  voltage) and cpu_uv_offset_uv (lower voltages for the upper
-	  states) on the iPad 5 (j71t). Without this option the parameters
-	  do not exist. With it, nothing changes until one of them is given
-	  a value.
+	  cpu_oc_mhz (an all-core boost at stock voltage) and cpu_uv_offset_uv (lower voltages for the upper
+	  states) on the iPad 5 (j71t) and iPhone 7 (d101). cpu_oc_bands
+	  selects the alternate PLL bands for d101 boosts at 2400 MHz and
+	  above. All three default to zero.
 
 	  Running the CPU outside Apple's clock and voltage table may damage
 	  the hardware or corrupt data. A nonzero value logs a warning and
