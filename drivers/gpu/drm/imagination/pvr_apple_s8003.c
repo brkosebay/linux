@@ -146,6 +146,10 @@
  * platform+0x77c; his driver had eight there.
  */
 #define S8003_PM_SETS			12
+/* PM sets, and so scenes in the firmware, one VM may hold (apple_pm_scenes) */
+#define S8003_VM_SETS			4
+/* Record slots a render channel may have (apple_records) */
+#define S8003_RECORDS_MAX		4
 #define S8003_PM_SET_SIZE		(3 * PVR_DEVICE_PAGE_SIZE)
 #define S8003_PM_SETS_VA		(S8003_SHARED_VA + S8003_SHARED_SIZE)
 /* The PM sets in the Apple layout (pvr_apple_s8003_init()): in META's uncached window */
@@ -519,6 +523,7 @@ enum s8003_refusal {
 	S8003_REFUSED_PREPARE_RT,	/* at the ioctl: the target */
 	S8003_REFUSED_PREPARE_SAMPLES,	/* at the ioctl: more than one sample */
 	S8003_REFUSED_PREPARE_RING,	/* at the ioctl: region headers not a mirrored ring */
+	S8003_REFUSED_FW_DEP,		/* firmware-held render dependency lost */
 	S8003_REFUSALS
 };
 
@@ -533,6 +538,7 @@ static const char *const s8003_refusal_name[S8003_REFUSALS] = {
 	[S8003_REFUSED_PREPARE_RT] = "prepare_rt",
 	[S8003_REFUSED_PREPARE_SAMPLES] = "prepare_samples",
 	[S8003_REFUSED_PREPARE_RING] = "prepare_ring",
+	[S8003_REFUSED_FW_DEP] = "fw_dep",
 };
 
 struct s8003_vm {
@@ -541,7 +547,7 @@ struct s8003_vm {
 	struct mutex prepare_lock;
 	u32 slot[2];			/* geometry and compute, fragment; 0: none */
 	u32 attached;			/* the firmware start the slots were loaded for */
-	struct s8003_pm pm[2];
+	struct s8003_pm pm[S8003_VM_SETS];
 	u32 fb_blocks;			/* pool size the firmware's feedback asked for */
 	ktime_t fb_at;			/* when that feedback was last taken */
 
@@ -619,7 +625,7 @@ struct pvr_apple_s8003 {
 	spinlock_t set_lock;		/* @sets, @next_set, @pm_scene2, &s8003_pm.set */
 	DECLARE_BITMAP(sets, S8003_PM_SETS);
 	u32 next_set;
-	unsigned int pm_scene2;		/* VMs holding a second set */
+	unsigned int pm_scene2;		/* VMs holding a second set (index 1) */
 	atomic64_t pm_pool_bytes;	/* bytes in live PM pool objects */
 	struct mutex pm_shared_lock;	/* creating pm_shared[] */
 	struct {
@@ -627,8 +633,9 @@ struct pvr_apple_s8003 {
 		void *map;
 		u32 zeroed;		/* the firmware start it was last zeroed for */
 		const struct s8003_pm *user;	/* last scene's set; submit_lock */
-	} pm_shared[2];
+	} pm_shared[S8003_VM_SETS];
 	u32 pm_shared_count;
+	u32 records;			/* a render channel's record slots; latched at a firmware start */
 	atomic64_t pm_guard_waits;
 	/*
 	 * Which sets the firmware may be writing, for s8003_touch(): per set
@@ -641,6 +648,27 @@ struct pvr_apple_s8003 {
 	unsigned long wb_sets;
 	struct s8003_vm *pm_last, *pm_prev; /* last two scenes for cache-line reads */
 	u64 gpu_ticks[2], gpu_jobs[2], gpu_zero[2]; /* retired TA/3D phase times */
+	u64 fw_dep_geom, fw_dep_frag, fw_dep_frag_ring, fw_dep_cpu, pm_records;
+	struct pvr_apple_fw_deps fw_deps; /* resolved under submit_lock for current submit */
+	/*
+	 * A9 per-phase firmware timestamps (debugfs apple_jobs), shared memory
+	 * only: @a9_kick, @a9_ta_dep and @a9_frag_ta are written at submit
+	 * under submit_lock (indexed by seq parity, before publishing the ring
+	 * producer index) and read in s8003_job_retired() under fence_lock.
+	 * The phase stats and end caches below are under fence_lock.
+	 */
+	u64 a9_kick[2][S8003_RECORDS_MAX];	/* [frag][seq % records], arch counter ticks */
+	u32 a9_ta_dep[S8003_RECORDS_MAX];	/* [seq % records], geometry job's df (0 if none) */
+	u32 a9_frag_ta[S8003_RECORDS_MAX];	/* [seq % records], fragment job's wait_seq */
+	u64 a9_ta_end[4];		/* [seq & 3], retired TA end ticks */
+	u32 a9_ta_end_seq[4];
+	u64 a9_frag_end[4];		/* [seq & 3], retired 3D end ticks */
+	u32 a9_frag_end_seq[4];
+	struct t7000_phases a9_ph[2];	/* [0] geometry, [1] fragment */
+	struct pvr_apple_stat a9_dep_to_start;	/* geometry h2: dep 3D end -> TA start */
+	u64 a9_end_w0[2], a9_end_w1[2];
+	u64 a9_raw_bad[2], a9_skipped[2];
+	u8 a9_raw_logged[2], a9_bad_logged[2];
 	struct pvr_vm_context *park_vm;	/* maps what every VM maps, nothing else */
 
 	/* Bus addresses the firmware is told: its registers' and ours */
@@ -1575,6 +1603,21 @@ static bool s8003_core_ready(struct pvr_apple *apple)
 #define S8003_TA_USEQ_SIZE		0xc0
 #define S8003_3D_USEQ_SIZE		0x180
 
+/*
+ * A render channel's third and fourth record slots (apple_records): behind
+ * the compute channel's quarter page, which both layouts leave unused up to
+ * the end of the root or shared memory. Offsets from the compute channel:
+ * four slots (geometry's two, then fragment's two), each a command, a W and
+ * a microsequence of the 3D's sizes as S8003_CH_SLOT1 is, then their
+ * timestamps. The firmware reaches a record through the addresses in its
+ * pointer-ring entry and in the record itself, as it does Apple's, which are
+ * apart for every command buffer.
+ */
+#define S8003_XSLOT_BASE		0x1000
+#define S8003_XSLOT_SIZE		(S8003_CMD_SIZE + S8003_3D_W_SIZE + S8003_3D_USEQ_SIZE)
+#define S8003_XSLOT_TIMES		(S8003_XSLOT_BASE + 4 * S8003_XSLOT_SIZE)
+#define S8003_XSLOT_END			(S8003_XSLOT_TIMES + 4 * 16)
+
 /* The compute channel: a quarter page, one job at a time */
 #define S8003_CU_W_SIZE			0x290
 #define S8003_CU_USEQ			0x800
@@ -2038,8 +2081,8 @@ static int pvr_apple_s8003_vm_init(struct pvr_apple *apple, struct pvr_vm_contex
 		return -ENOMEM;
 	vm->vm_ctx = vm_ctx;
 	mutex_init(&vm->prepare_lock);
-	vm->pm[0].set = -1;
-	vm->pm[1].set = -1;
+	for (err = 0; err < ARRAY_SIZE(vm->pm); err++)
+		vm->pm[err].set = -1;
 	err = s->v->vm_map(apple, vm_ctx);
 	if (!err)
 		err = xa_err(xa_store(&s->vms, (unsigned long)vm_ctx, vm, GFP_KERNEL));
@@ -2065,11 +2108,37 @@ static int pvr_apple_s8003_vm_init(struct pvr_apple *apple, struct pvr_vm_contex
  */
 #define S8003_PM_SCENE2_MAX	(S8003_PM_SETS / 4)
 
+/*
+ * Pipeline depth. A geometry job waits on the CPU for the fragment job
+ * apple_pm_scenes renders back (pvr_apple_job_add_deps()), so with two scenes
+ * a render's TA is kicked only after the 3D two renders back was signalled:
+ * for renders shorter than that hand-off (most of WebRender's) the 3D engine
+ * then idles for the TA's kick, run and TA-to-3D hand-off. More scenes let
+ * the TAs run ahead. Each scene index past the second takes another shared
+ * PM pool (16 MiB) the first time a VM gets that deep. A fragment job also
+ * needs a free record slot of its channel: apple_records.
+ *
+ * A third or fourth set is not counted in S8003_PM_SCENE2_MAX: a VM with a
+ * second set takes one, on demand as the second, only while
+ * S8003_PM_DEEP_SPARE sets stay free for new VMs' first scene.
+ */
+#define S8003_PM_DEEP_SPARE	2
+static unsigned int s8003_pm_scenes = 4;
+module_param_named(apple_pm_scenes, s8003_pm_scenes, uint, 0644);
+MODULE_PARM_DESC(apple_pm_scenes,
+		 "Apple A9: PM sets (scenes in the firmware) one VM may hold, 2 to 4 (default 4)");
+
+static unsigned int s8003_records = 4;
+module_param_named(apple_records, s8003_records, uint, 0644);
+MODULE_PARM_DESC(apple_records,
+		 "Apple A9: record slots per render channel, 2 to 4: jobs of one engine the firmware may hold; taken at the next firmware start (default 4); keep it >= apple_pm_scenes");
+
 static bool s8003_pm_idle(struct pvr_apple *apple, const struct s8003_pm *pm);
 
 /*
  * How many scenes of a VM the firmware may hold: as many as the VM has PM
- * sets. Reserve the first here, and the second on demand (S8003_PM_SCENE2_MAX).
+ * sets. Reserve the first here, the second on demand (S8003_PM_SCENE2_MAX),
+ * and the third and fourth on demand while S8003_PM_DEEP_SPARE stay free.
  * IOCTL context: arming counts only sets whose resources are fully ready.
  */
 static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
@@ -2083,7 +2152,7 @@ static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
 	if (!vm)
 		return 1;
 	spin_lock_irqsave(&s->set_lock, flags);
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
 		unsigned long set;
 
 		if (vm->pm[i].set >= 0) {
@@ -2091,11 +2160,23 @@ static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
 			continue;
 		}
 		if (i) {
-			if (s->pm_scene2 >= S8003_PM_SCENE2_MAX)
+			unsigned int j;
+
+			if (i >= clamp(READ_ONCE(s8003_pm_scenes), 2u, (unsigned int)S8003_VM_SETS))
 				break;
-			/* On demand: only while the first scene is still in flight */
-			if (vm->pm[0].set < 0 || !vm->pm[0].ready ||
-			    s8003_pm_idle(apple, &vm->pm[0]))
+			if (i == 1) {
+				if (s->pm_scene2 >= S8003_PM_SCENE2_MAX)
+					break;
+			} else if (bitmap_weight(s->sets, S8003_PM_SETS) + S8003_PM_DEEP_SPARE >=
+				   S8003_PM_SETS) {
+				break;
+			}
+			/* On demand: only while every scene it has is still in flight */
+			for (j = 0; j < i; j++)
+				if (vm->pm[j].set < 0 || !vm->pm[j].ready ||
+				    s8003_pm_idle(apple, &vm->pm[j]))
+					break;
+			if (j < i)
 				break;
 		}
 		/* In turn: the PM may still write a set a VM gave back */
@@ -2107,7 +2188,7 @@ static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
 		__set_bit(set, s->sets);
 		s->next_set = (set + 1) % S8003_PM_SETS;
 		vm->pm[i].set = set;
-		if (i)
+		if (i == 1)
 			s->pm_scene2++;
 		n++;
 	}
@@ -2130,6 +2211,8 @@ static unsigned int pvr_apple_s8003_vm_scenes(struct pvr_apple *apple,
 		if (vm->pm[i].set >= 0 && vm->pm[i].ready)
 			n++;
 	spin_unlock_irqrestore(&s->set_lock, flags);
+	/* Lowering apple_pm_scenes takes effect at once: the sets stay, unused */
+	n = min(n, clamp(READ_ONCE(s8003_pm_scenes), 2u, (unsigned int)S8003_VM_SETS));
 	return max(n, 1U);
 }
 
@@ -2140,7 +2223,7 @@ static void s8003_pm_put(struct pvr_apple_s8003 *s, struct s8003_pm *pm, unsigne
 	spin_lock_irqsave(&s->set_lock, flags);
 	if (pm->set >= 0) {
 		__clear_bit(pm->set, s->sets);
-		if (idx)
+		if (idx == 1)
 			s->pm_scene2--;
 	}
 	spin_unlock_irqrestore(&s->set_lock, flags);
@@ -2215,7 +2298,7 @@ static void s8003_vm_put(struct pvr_apple *apple, struct s8003_vm *vm)
 {
 	unsigned int e;
 
-	for (e = 0; e < 2; e++)
+	for (e = 0; e < ARRAY_SIZE(vm->pm); e++)
 		s8003_pm_put(apple->chip_data, &vm->pm[e], e);
 }
 
@@ -2605,27 +2688,41 @@ struct s8003_job_slot {
 	u32 cmd, w, useq, times;
 };
 
-static struct s8003_job_slot s8003_slot_of(u32 seq, bool frag)
+static struct s8003_job_slot s8003_slot_of(const struct pvr_apple_s8003 *s, u32 seq, bool frag)
 {
-	if (seq & 1)
+	u32 rec = seq % s->records, x, n;
+
+	if (rec == 1)
 		return (struct s8003_job_slot) {
 			S8003_CH_CMD, S8003_CH_W, frag ? S8003_CH_3D_USEQ : S8003_CH_TA_USEQ,
 			S8003_CH_TIMES,
 		};
+	if (!rec)
+		return (struct s8003_job_slot) {
+			S8003_CH_SLOT1, S8003_CH_SLOT1 + S8003_CMD_SIZE,
+			S8003_CH_SLOT1 + S8003_CMD_SIZE + S8003_3D_W_SIZE, S8003_CH_TIMES + 16,
+		};
+	/* The slots behind the compute channel, as offsets from this engine's channel */
+	x = s8003_channel_offset(s, APPLE_ENGINE_COMPUTE) -
+	    s8003_channel_offset(s, frag ? APPLE_ENGINE_FRAG : APPLE_ENGINE_GEOM);
+	n = (frag ? 2 : 0) + rec - 2;
 	return (struct s8003_job_slot) {
-		S8003_CH_SLOT1, S8003_CH_SLOT1 + S8003_CMD_SIZE,
-		S8003_CH_SLOT1 + S8003_CMD_SIZE + S8003_3D_W_SIZE, S8003_CH_TIMES + 16,
+		x + S8003_XSLOT_BASE + n * S8003_XSLOT_SIZE,
+		x + S8003_XSLOT_BASE + n * S8003_XSLOT_SIZE + S8003_CMD_SIZE,
+		x + S8003_XSLOT_BASE + n * S8003_XSLOT_SIZE + S8003_CMD_SIZE + S8003_3D_W_SIZE,
+		x + S8003_XSLOT_TIMES + n * 16,
 	};
 }
 
 /*
- * Submissions wait for last_seq - 1 before reusing either of the two records:
- * the prior occupant of s8003_slot_of(last_seq + 1) is last_seq - 1. Preserve
- * its result before fill_ta/fill_3d clears W. Failed fills do not count it.
+ * Submissions wait for last_seq + 1 - records before reusing a record: the
+ * prior occupant of s8003_slot_of(last_seq + 1) is that job (last_seq - 1
+ * with two records). Preserve its result before fill_ta/fill_3d clears W.
+ * Failed fills do not count it.
  */
-static u64 s8003_job_ticks(u8 *p, u32 seq, bool frag)
+static u64 s8003_job_ticks(const struct pvr_apple_s8003 *s, u8 *p, u32 seq, bool frag)
 {
-	struct s8003_job_slot at = s8003_slot_of(seq, frag);
+	struct s8003_job_slot at = s8003_slot_of(s, seq, frag);
 
 	dma_rmb();
 	return get_unaligned_le64(p + at.w + (frag ? 0x8ac : 0x550));
@@ -2663,7 +2760,7 @@ static void s8003_job_write(struct pvr_apple_s8003 *s, u8 *p, u32 addr, u32 glob
 			    u32 pm_id, u32 slot, bool frag, u32 seq, u32 wait_stamp, u32 wait_seq,
 			    bool pm_record, u64 gpu_ticks, bool op_f)
 {
-	struct s8003_job_slot at = s8003_slot_of(seq, frag);
+	struct s8003_job_slot at = s8003_slot_of(s, seq, frag);
 	u32 w = addr + at.w, record = pm + S8003_PM_RECORD;
 	u32 stamp = addr + S8003_CH_STAMP, times = addr + at.times;
 	/* In the record: the microsequence's result, and where its timestamps go */
@@ -2816,6 +2913,9 @@ static int s8003_publish(struct pvr_apple *apple, enum pvr_apple_engine engine, 
 	wmb();
 	put32(p + S8003_CH_CTL + S8003_CH_CTL_HOST, end);
 	wmb();
+	if (engine == APPLE_ENGINE_GEOM || engine == APPLE_ENGINE_FRAG)
+		WRITE_ONCE(s->a9_kick[engine == APPLE_ENGINE_FRAG][seq % s->records],
+			   arch_timer_read_counter());
 	WRITE_ONCE(*(__le32 *)(ctl + S8003_RING_PRODUCER),
 		   cpu_to_le32((start + 1) % APPLE_RING_ENTRIES));
 	mb();
@@ -2958,11 +3058,187 @@ static bool t7000_vm_evictable(struct pvr_apple *apple, struct pvr_vm_context *v
 	return !vm->t7000.open && s->t7000_geom_vm != vm && s->t7000_frag_vm != vm;
 }
 
+#define S8003_FW_TICKS_PER_US		24
+
+static bool s8003_pick_end(u64 w0, u64 w1, u64 kick, u64 now, u64 run_ticks,
+			   u64 *end_out, bool *picked_w1)
+{
+	if (!kick || now < kick)
+		return false;
+	if (w1 >= kick && w1 <= now && w1 - kick >= run_ticks) {
+		*end_out = w1;
+		*picked_w1 = true;
+		return true;
+	}
+	if (w0 >= kick && w0 <= now && w0 - kick >= run_ticks) {
+		*end_out = w0;
+		*picked_w1 = false;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * A9 per-phase firmware timestamps, called under fence_lock with interrupts
+ * off when a job retires. Reads shared channel memory only -- never GPU MMIO.
+ */
+static void s8003_job_retired(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	bool frag = engine == APPLE_ENGINE_FRAG;
+	struct s8003_job_slot at;
+	const u8 *p;
+	ktime_t now_kt, irq_at;
+	u64 now, kick, w0, w1, run, run_ticks, end, start, tail_us;
+	u32 freq;
+	bool ok, picked_w1 = false, log_raw;
+	struct t7000_phases *ph;
+	s64 irq_us;
+
+	if (engine == APPLE_ENGINE_COMPUTE)
+		return;
+
+	p = s8003_channel(s, engine);
+	at = s8003_slot_of(s, seq, frag);
+	dma_rmb();
+	if (get32(p + at.w + (frag ? 0x890 : 0x534)) != seq) {
+		s->a9_skipped[frag]++;
+		return;
+	}
+
+	now_kt = ktime_get();
+	now = arch_timer_read_counter();
+	freq = arch_timer_get_cntfrq() / 1000000;
+	if (!freq)
+		return;
+
+	w0 = get_unaligned_le64(p + at.times);
+	w1 = get_unaligned_le64(p + at.times + 8);
+	run = get_unaligned_le64(p + at.w + (frag ? 0x8ac : 0x550));
+	kick = READ_ONCE(s->a9_kick[frag][seq % s->records]);
+	run_ticks = mul_u64_u32_div(run, freq, S8003_FW_TICKS_PER_US);
+
+	ok = s8003_pick_end(w0, w1, kick, now, run_ticks, &end, &picked_w1);
+	log_raw = s->a9_raw_logged[frag] < 4;
+	if (log_raw)
+		s->a9_raw_logged[frag]++;
+	if (!ok) {
+		s->a9_raw_bad[frag]++;
+		if (s->a9_bad_logged[frag] < 4) {
+			s->a9_bad_logged[frag]++;
+			log_raw = true;
+		}
+	}
+	if (log_raw)
+		dev_dbg(apple_dev(apple),
+			 "A9 timeline raw: engine %d seq %u kick %#llx now %#llx w0 %#llx w1 %#llx result %#llx\n",
+			 engine, seq, kick, now, w0, w1, run);
+	if (!ok)
+		return;
+
+	if (picked_w1)
+		s->a9_end_w1[frag]++;
+	else
+		s->a9_end_w0[frag]++;
+
+	start = end - run_ticks;
+	tail_us = (now - end) / freq;
+	ph = &s->a9_ph[frag];
+	pvr_apple_stat_add(&ph->wait, (start - kick) / freq);
+	pvr_apple_stat_add(&ph->run, (end - start) / freq);
+	pvr_apple_stat_add(&ph->tail, tail_us);
+
+	irq_at = READ_ONCE(apple->irq_at);
+	irq_us = irq_at && !ktime_after(irq_at, now_kt) ? ktime_us_delta(now_kt, irq_at) : -1;
+	if (irq_us >= 0 && irq_us <= tail_us) {
+		pvr_apple_stat_add(&ph->end_to_irq, tail_us - irq_us);
+		pvr_apple_stat_add(&ph->irq_to_signal, irq_us);
+	} else {
+		pvr_apple_stat_add(&ph->end_to_check, tail_us);
+	}
+
+	if (!frag) {
+		u32 dep = READ_ONCE(s->a9_ta_dep[seq % s->records]);
+
+		s->a9_ta_end[seq & 3] = end;
+		s->a9_ta_end_seq[seq & 3] = seq;
+		if (dep) {
+			u64 dep_end = 0;
+			bool have_dep = false;
+
+			if (s->a9_frag_end_seq[dep & 3] == dep) {
+				dep_end = s->a9_frag_end[dep & 3];
+				have_dep = true;
+			} else {
+				const u8 *fp = s8003_channel(s, APPLE_ENGINE_FRAG);
+				struct s8003_job_slot fat = s8003_slot_of(s, dep, true);
+
+				if (get32(fp + fat.w + 0x890) == dep) {
+					u64 fw0 = get_unaligned_le64(fp + fat.times);
+					u64 fw1 = get_unaligned_le64(fp + fat.times + 8);
+					u64 frun = get_unaligned_le64(fp + fat.w + 0x8ac);
+					u64 fkick = READ_ONCE(s->a9_kick[1][dep % s->records]);
+					u64 frun_ticks = mul_u64_u32_div(frun, freq,
+									 S8003_FW_TICKS_PER_US);
+					bool dummy;
+
+					have_dep = s8003_pick_end(fw0, fw1, fkick, now,
+								  frun_ticks, &dep_end, &dummy);
+				}
+			}
+			if (have_dep && start >= dep_end && (start - dep_end) / freq <= USEC_PER_SEC)
+				pvr_apple_stat_add(&s->a9_dep_to_start, (start - dep_end) / freq);
+		}
+	} else {
+		u32 ta_seq = READ_ONCE(s->a9_frag_ta[seq % s->records]);
+
+		s->a9_frag_end[seq & 3] = end;
+		s->a9_frag_end_seq[seq & 3] = seq;
+		if (ta_seq && s->a9_ta_end_seq[ta_seq & 3] == ta_seq) {
+			u64 ta_end = s->a9_ta_end[ta_seq & 3];
+
+			if (start >= ta_end && (start - ta_end) / freq <= USEC_PER_SEC)
+				pvr_apple_stat_add(&ph->ta_to_3d, (start - ta_end) / freq);
+		}
+	}
+}
+
+static void s8003_debugfs_reset(struct pvr_apple *apple)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	unsigned int i;
+
+	if (!s)
+		return;
+	memset(s->a9_ph, 0, sizeof(s->a9_ph));
+	memset(&s->a9_dep_to_start, 0, sizeof(s->a9_dep_to_start));
+	memset(s->a9_end_w0, 0, sizeof(s->a9_end_w0));
+	memset(s->a9_end_w1, 0, sizeof(s->a9_end_w1));
+	memset(s->a9_raw_bad, 0, sizeof(s->a9_raw_bad));
+	memset(s->a9_skipped, 0, sizeof(s->a9_skipped));
+	memset(s->a9_ta_end_seq, 0, sizeof(s->a9_ta_end_seq));
+	memset(s->a9_frag_end_seq, 0, sizeof(s->a9_frag_end_seq));
+	WRITE_ONCE(s->fw_dep_geom, 0);
+	WRITE_ONCE(s->fw_dep_frag, 0);
+	WRITE_ONCE(s->fw_dep_frag_ring, 0);
+	WRITE_ONCE(s->fw_dep_cpu, 0);
+	WRITE_ONCE(s->pm_records, 0);
+	for (i = 0; i < S8003_REFUSALS; i++)
+		atomic64_set(&s->refused[i], 0);
+}
+
+static void s8003_phase_stat_show(struct seq_file *m, const char *label,
+				  const struct pvr_apple_stat *st)
+{
+	seq_printf(m, " %s %llu/%llu/%llu/%llu", label, st->last,
+		   st->n ? div64_u64(st->sum, st->n) : 0, st->max, st->n);
+}
+
 static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	struct s8003_vm *vm;
-	unsigned long index;
+	unsigned long index, flags;
 	unsigned int i;
 
 	if (!s)
@@ -2973,6 +3249,50 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   mul_u64_u32_div(READ_ONCE(s->gpu_ticks[1]), 125, 3),
 		   READ_ONCE(s->gpu_jobs[0]), READ_ONCE(s->gpu_jobs[1]),
 		   READ_ONCE(s->gpu_zero[0]), READ_ONCE(s->gpu_zero[1]));
+	seq_printf(m, "fw_deps geom %llu frag %llu (ta %llu ring %llu) cpu_fallback %llu pm_records %llu\n",
+		   READ_ONCE(s->fw_dep_geom),
+		   READ_ONCE(s->fw_dep_frag) + READ_ONCE(s->fw_dep_frag_ring),
+		   READ_ONCE(s->fw_dep_frag), READ_ONCE(s->fw_dep_frag_ring),
+		   READ_ONCE(s->fw_dep_cpu), READ_ONCE(s->pm_records));
+	seq_puts(m, "a9 refused");
+	for (i = 0; i < S8003_REFUSALS; i++)
+		seq_printf(m, " %s %lld", s8003_refusal_name[i],
+			   (long long)atomic64_read(&s->refused[i]));
+	seq_putc(m, '\n');
+
+	for (i = 0; i < 2; i++) {
+		struct pvr_apple_stat wait, run, tail, end_to_irq, irq_to_signal;
+		struct pvr_apple_stat end_to_check, handoff;
+		u64 w0, w1, bad, skipped;
+
+		spin_lock_irqsave(&apple->fence_lock, flags);
+		wait = s->a9_ph[i].wait;
+		run = s->a9_ph[i].run;
+		tail = s->a9_ph[i].tail;
+		end_to_irq = s->a9_ph[i].end_to_irq;
+		irq_to_signal = s->a9_ph[i].irq_to_signal;
+		end_to_check = s->a9_ph[i].end_to_check;
+		handoff = i ? s->a9_ph[i].ta_to_3d : s->a9_dep_to_start;
+		w0 = s->a9_end_w0[i];
+		w1 = s->a9_end_w1[i];
+		bad = s->a9_raw_bad[i];
+		skipped = s->a9_skipped[i];
+		spin_unlock_irqrestore(&apple->fence_lock, flags);
+
+		seq_printf(m, "a9 %s phases_us", i ? "fragment" : "geometry");
+		s8003_phase_stat_show(m, "kick_to_start", &wait);
+		s8003_phase_stat_show(m, "run", &run);
+		s8003_phase_stat_show(m, "end_to_signal", &tail);
+		s8003_phase_stat_show(m, "end_to_irq", &end_to_irq);
+		s8003_phase_stat_show(m, "irq_to_signal", &irq_to_signal);
+		s8003_phase_stat_show(m, "end_to_check", &end_to_check);
+		s8003_phase_stat_show(m, i ? "ta_end_to_start" : "dep_end_to_start", &handoff);
+		seq_printf(m, "; end_w0 %llu end_w1 %llu bad %llu skipped %llu\n",
+			   w0, w1, bad, skipped);
+	}
+	seq_printf(m, "a9 depth pm_scenes %u records %u (param %u)\n",
+		   clamp(READ_ONCE(s8003_pm_scenes), 2u, (unsigned int)S8003_VM_SETS), s->records,
+		   READ_ONCE(s8003_records));
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
@@ -3191,8 +3511,8 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	struct s8003_pm *pm = NULL;
 	struct s8003_rt rt;
 	u64 gpu_ticks;
-	u32 seq, blocks;
-	bool pm_record;
+	u32 seq, blocks, df, wait_stamp, wait_seq;
+	bool pm_record, hf;
 	unsigned int i;
 	int err;
 
@@ -3200,8 +3520,10 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_RT,
 					  "rt derive");
+	df = s->fw_deps.frag;
+	hf = s->fw_deps.has_frag;
 	/* The VM's sets were taken when the job was ordered (pvr_apple_s8003_vm_scenes()) */
-	for (i = 0; i < 2 && !pm; i++)
+	for (i = 0; i < ARRAY_SIZE(vm->pm) && !pm; i++)
 		if (vm->pm[i].set >= 0 && vm->pm[i].ready &&
 		    s8003_pm_idle(apple, &vm->pm[i]))
 			pm = &vm->pm[i];
@@ -3209,7 +3531,7 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	 * Each holds a scene still: one whose fragment job never came (a
 	 * geometry job alone) is given up once its geometry job is done.
 	 */
-	for (i = 0; i < 2 && !pm; i++)
+	for (i = 0; i < ARRAY_SIZE(vm->pm) && !pm; i++)
 		if (vm->pm[i].set >= 0 && vm->pm[i].ready && !vm->pm[i].td_seq &&
 		    !s8003_wait_done(apple, APPLE_ENGINE_GEOM, vm->pm[i].ta_seq))
 			pm = &vm->pm[i];
@@ -3262,9 +3584,9 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_PM,
 					  "PM pool build failed");
-	/* The record slot of the job before the last one is free again */
-	if (apple->ta_seq)
-		err = s8003_wait_done(apple, APPLE_ENGINE_GEOM, apple->ta_seq - 1);
+	/* The record slot this job takes is free again: its last job is done */
+	if (apple->ta_seq + 1 >= s->records)
+		err = s8003_wait_done(apple, APPLE_ENGINE_GEOM, apple->ta_seq + 1 - s->records);
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_SLOT_WAIT,
 					  "record slot wait");
@@ -3277,13 +3599,31 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 		if ((s32)(done - pm->rec_seq) < 0)
 			pm_record = true;
 	}
-	gpu_ticks = s8003_job_ticks(p, seq, false);
-	s8003_fill_ta(p + s8003_slot_of(seq, false).w, job->cmd, job->hwrt, &rt);
+	if (hf && (s32)(pvr_apple_s8003_engine_done(apple, APPLE_ENGINE_FRAG) - df) >= 0)
+		hf = false;
+	wait_stamp = s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4;
+	wait_seq = pm_record ? 0 : pm->rec_seq;
+	if (pm_record) {
+		s->pm_records++;
+		if (hf) {
+			s->fw_dep_cpu++;
+			err = s8003_wait_done(apple, APPLE_ENGINE_FRAG, df);
+			if (err)
+				return s8003_submit_error(apple, vm, "geometry", err,
+							  S8003_REFUSED_SLOT_WAIT,
+							  "render dependency wait");
+		}
+	} else if (hf) {
+		wait_stamp = s8003_channel_addr(s, APPLE_ENGINE_FRAG) + S8003_CH_STAMP + 4;
+		wait_seq = df;
+		s->fw_dep_geom++;
+	}
+	gpu_ticks = s8003_job_ticks(s, p, seq, false);
+	s8003_fill_ta(p + s8003_slot_of(s, seq, false).w, job->cmd, job->hwrt, &rt);
 	s8003_job_write(s, p, s8003_channel_addr(s, APPLE_ENGINE_GEOM),
 			s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[0], false,
-			seq, s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4,
-			pm_record ? 0 : pm->rec_seq, pm_record, gpu_ticks, false);
+			seq, wait_stamp, wait_seq, pm_record, gpu_ticks, false);
 	if (pm_record)
 		pm->rec_seq = seq;
 	pm->hwrt = job->hwrt;
@@ -3297,6 +3637,7 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	pm->td_seq = 0;
 	WRITE_ONCE(s->set_frag[pm->set], 0);
 	WRITE_ONCE(s->set_geom[pm->set], seq);
+	WRITE_ONCE(s->a9_ta_dep[seq % s->records], !pm_record && hf ? df : 0);
 	apple->ta_seq = seq;
 	err = s8003_publish(apple, APPLE_ENGINE_GEOM, seq, (2 * seq) % S8003_CH_ENTRIES);
 	if (err)
@@ -3313,11 +3654,12 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	struct s8003_rt rt;
 	unsigned int i;
 	u64 gpu_ticks;
-	u32 seq;
+	u32 seq, dg, wait_seq;
+	bool hg, hf;
 	int err;
 
 	/* The scene of this job's geometry job, which was submitted before it */
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < ARRAY_SIZE(vm->pm); i++)
 		if (vm->pm[i].scene == s->gen && vm->pm[i].hwrt == job->hwrt && !vm->pm[i].td_seq)
 			pm = &vm->pm[i];
 	if (!pm)
@@ -3327,25 +3669,38 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	if (err)
 		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_RT,
 					  "rt derive");
-	if (apple->frag_seq)
-		err = s8003_wait_done(apple, APPLE_ENGINE_FRAG, apple->frag_seq - 1);
+	if (apple->frag_seq + 1 >= s->records)
+		err = s8003_wait_done(apple, APPLE_ENGINE_FRAG, apple->frag_seq + 1 - s->records);
 	if (err)
 		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_SLOT_WAIT,
 					  "record slot wait");
 
 	seq = apple->frag_seq + 1;
-	gpu_ticks = s8003_job_ticks(p, seq, true);
-	err = s8003_fill_3d(p + s8003_slot_of(seq, true).w, job->cmd, job->hwrt, &rt);
+	dg = s->fw_deps.geom;
+	hg = s->fw_deps.has_geom;
+	hf = s->fw_deps.has_frag;
+	if (hg && (s32)(pvr_apple_s8003_engine_done(apple, APPLE_ENGINE_GEOM) - dg) >= 0)
+		hg = false;
+	wait_seq = pm->ta_seq;
+	if (hg && (s32)(dg - wait_seq) > 0) {
+		wait_seq = dg;
+		s->fw_dep_frag++;
+	}
+	if (hf)
+		s->fw_dep_frag_ring++;
+	gpu_ticks = s8003_job_ticks(s, p, seq, true);
+	err = s8003_fill_3d(p + s8003_slot_of(s, seq, true).w, job->cmd, job->hwrt, &rt);
 	if (err)
 		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_FILL,
 					  "3D record fill");
 	s8003_job_write(s, p, s8003_channel_addr(s, APPLE_ENGINE_FRAG),
 			s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[1], true, seq,
-			s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4, pm->ta_seq, true,
+			s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4, wait_seq, true,
 			gpu_ticks, false);
 	pm->td_seq = seq;
 	WRITE_ONCE(s->set_frag[pm->set], seq);
+	WRITE_ONCE(s->a9_frag_ta[seq % s->records], wait_seq);
 	apple->frag_seq = seq;
 	err = s8003_publish(apple, APPLE_ENGINE_FRAG, seq, (2 * seq) % S8003_CH_ENTRIES);
 	if (err)
@@ -3434,31 +3789,59 @@ static int pvr_apple_s8003_submit(struct pvr_apple *apple, struct pvr_job *job)
 	struct s8003_vm *vm;
 	int err;
 
-	mutex_lock(&apple->submit_lock);
-	vm = xa_load(&s->vms, (unsigned long)job->ctx->vm_ctx);
-	if (!apple->booted || !vm)
-		err = -ENODEV;
-	else
+	for (;;) {
+		struct dma_fence *wait_fence = NULL;
+
+		mutex_lock(&apple->submit_lock);
+		vm = xa_load(&s->vms, (unsigned long)job->ctx->vm_ctx);
+		if (!apple->booted || !vm) {
+			err = -ENODEV;
+			goto err_attach;
+		}
+		if (apple->chip->fw_render_deps &&
+		    (job->type == DRM_PVR_JOB_TYPE_GEOMETRY ||
+		     job->type == DRM_PVR_JOB_TYPE_FRAGMENT)) {
+			err = pvr_apple_job_fw_deps(job, &s->fw_deps, &wait_fence);
+			if (err == -EAGAIN) {
+				s->fw_dep_cpu++;
+				mutex_unlock(&apple->submit_lock);
+				dma_fence_wait(wait_fence, false);
+				dma_fence_put(wait_fence);
+				continue;
+			}
+			if (err) {
+				err = s8003_submit_error(apple, vm,
+							 job->type == DRM_PVR_JOB_TYPE_GEOMETRY ?
+								 "geometry" : "fragment",
+							 err, S8003_REFUSED_FW_DEP,
+							 "firmware fault");
+				goto out_unlock;
+			}
+		} else {
+			memset(&s->fw_deps, 0, sizeof(s->fw_deps));
+		}
 		err = s8003_vm_attach(apple, vm);
-	if (err) {
-		/* the chip's own refusals say why below; these said nothing */
-		if (apple->chip->wait_deadline)
-			dev_warn_ratelimited(apple_dev(apple), "job not submitted: %s (%d)\n",
-					     !apple->booted ? "the firmware is not running" :
-					     !vm ? "its VM is not known to the chip" :
-					     err == -EBUSY ? "every VM slot is taken" :
-					     "its VM did not attach", err);
-		goto out_unlock;
-	}
-	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY)
-		err = s->v->submit_geom(apple, vm, job);
-	else if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT)
-		err = s->v->submit_frag(apple, vm, job);
-	else
-		err = s->v->submit_compute(apple, vm, job);
+		if (err) {
+err_attach:
+			/* the chip's own refusals say why below; these said nothing */
+			if (apple->chip->wait_deadline)
+				dev_warn_ratelimited(apple_dev(apple), "job not submitted: %s (%d)\n",
+						     !apple->booted ? "the firmware is not running" :
+						     !vm ? "its VM is not known to the chip" :
+						     err == -EBUSY ? "every VM slot is taken" :
+						     "its VM did not attach", err);
+			goto out_unlock;
+		}
+		if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY)
+			err = s->v->submit_geom(apple, vm, job);
+		else if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT)
+			err = s->v->submit_frag(apple, vm, job);
+		else
+			err = s->v->submit_compute(apple, vm, job);
 out_unlock:
-	mutex_unlock(&apple->submit_lock);
-	return err;
+		mutex_unlock(&apple->submit_lock);
+		return err;
+	}
 }
 
 static void s8003_report_hang(struct pvr_apple *apple)
@@ -3517,6 +3900,23 @@ static void s8003_jobs_reset(struct pvr_apple_s8003 *s)
 	spin_lock_irqsave(&s->tag_lock, flags);
 	memset(s->tag, 0, sizeof(s->tag));
 	spin_unlock_irqrestore(&s->tag_lock, flags);
+	/*
+	 * No job is in the firmware: take apple_records. The extra slots are
+	 * the A9's (the A8 and A7 have their own channels and records).
+	 */
+	BUILD_BUG_ON(S8003_CU_CHANNEL + S8003_XSLOT_END > S8003_SHARED_SIZE);
+	BUILD_BUG_ON(S8003_ROOT_TA_CHANNEL + S8003_CU_CHANNEL - S8003_TA_CHANNEL + S8003_XSLOT_END >
+		     S8003_ROOT_SIZE);
+	s->records = s->v->root_channel[0] ?
+		     clamp(READ_ONCE(s8003_records), 2u, (unsigned int)S8003_RECORDS_MAX) : 2;
+	WRITE_ONCE(s->apple->frag_records, s->v->root_channel[0] ? s->records : 0);
+	memset(s->a9_kick, 0, sizeof(s->a9_kick));
+	memset(s->a9_ta_dep, 0, sizeof(s->a9_ta_dep));
+	memset(s->a9_frag_ta, 0, sizeof(s->a9_frag_ta));
+	spin_lock_irqsave(&s->apple->fence_lock, flags);
+	memset(s->a9_ta_end_seq, 0, sizeof(s->a9_ta_end_seq));
+	memset(s->a9_frag_end_seq, 0, sizeof(s->a9_frag_end_seq));
+	spin_unlock_irqrestore(&s->apple->fence_lock, flags);
 	bitmap_zero(s->parked, S8003_SLOTS);
 	if (!++s->gen)
 		s->gen = 1;
@@ -3647,6 +4047,7 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	spin_lock_init(&s->tag_lock);
 	spin_lock_init(&s->set_lock);
 	mutex_init(&s->pm_shared_lock);
+	s->records = 2;
 	xa_init(&s->vms);
 	s->next_slot = v->slot_first;
 	err = devm_mutex_init(dev, &s->event_lock);
@@ -6494,7 +6895,7 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	t7000_submit_times(s, APPLE_ENGINE_GEOM, t0, t1, t2);
 
 	seq = apple->ta_seq + 1;
-	s8003_fill_ta(p + s8003_slot_of(seq, false).w, job->cmd, job->hwrt, &rt);
+	s8003_fill_ta(p + s8003_slot_of(s, seq, false).w, job->cmd, job->hwrt, &rt);
 	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
 			vm->slot[0], false, seq, addr + S8003_CH_STAMP + 4, 0, true, 0, false);
@@ -6590,7 +6991,7 @@ static int t7001_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	t7000_submit_times(s, APPLE_ENGINE_FRAG, t0, t0, t2);
 
 	seq = apple->frag_seq + 1;
-	err = t7001_fill_3d(p + s8003_slot_of(seq, true).w, s->v->soc, job->cmd, job->hwrt, &rt);
+	err = t7001_fill_3d(p + s8003_slot_of(s, seq, true).w, s->v->soc, job->cmd, job->hwrt, &rt);
 	if (err)
 		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_FILL,
 					  "3D record fill");
@@ -8153,6 +8554,7 @@ const struct pvr_apple_chip pvr_apple_chip_s8003 = {
 	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G5P_REGS,
 	.compute_stream = &pvr_apple_g5p_cmd_compute_stream,
 	.scenes = 2,
+	.fw_render_deps = true,
 	.own_pm_pages = true,
 	.gate_off_ms = 10,
 	/* As often as s8003_touch() runs: the firmware needs those reads to go on */
@@ -8175,6 +8577,8 @@ const struct pvr_apple_chip pvr_apple_chip_s8003 = {
 	.vm_scenes = pvr_apple_s8003_vm_scenes,
 	.vm_evictable = pvr_apple_s8003_vm_evictable,
 	.debugfs_show = s8003_debugfs_show,
+	.debugfs_reset = s8003_debugfs_reset,
+	.job_retired = s8003_job_retired,
 	.mmu_flush = pvr_apple_s8003_mmu_flush,
 	.irq_ack = pvr_apple_s8003_irq_ack,
 };

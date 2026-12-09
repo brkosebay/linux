@@ -24,6 +24,7 @@
 #include "pvr_job.h"
 #include "pvr_mmu.h"
 #include "pvr_power.h"
+#include "pvr_queue.h"
 #include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_heap_config.h"
 #include "pvr_stream_defs.h"
@@ -85,6 +86,53 @@ static unsigned int pvr_apple_perf_state;
 module_param_named(apple_perf_state, pvr_apple_perf_state, uint, 0444);
 MODULE_PARM_DESC(apple_perf_state,
 		 "Apple A10: fixed GPU performance state, 1 (slowest) up; 0 (default) scales it with the load (devfreq), or runs the fastest without an OPP table");
+
+static bool pvr_apple_fw_deps_param = true;
+module_param_named(apple_fw_deps, pvr_apple_fw_deps_param, bool, 0644);
+MODULE_PARM_DESC(apple_fw_deps,
+		 "Apple A9: order a render job behind earlier render jobs in the firmware (stamp waits) instead of on the CPU; read when a job is armed (default 1)");
+
+static bool pvr_apple_cross_vm_fair;
+/* The gate held a job too long and fell back to arm order (pvr_apple_gate_work()) */
+static bool pvr_apple_fair_tripped;
+
+static int pvr_apple_cross_vm_fair_set(const char *val, const struct kernel_param *kp)
+{
+	int err = param_set_bool(val, kp);
+
+	if (!err)
+		WRITE_ONCE(pvr_apple_fair_tripped, false);
+	return err;
+}
+
+static const struct kernel_param_ops pvr_apple_cross_vm_fair_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = pvr_apple_cross_vm_fair_set,
+	.get = param_get_bool,
+};
+module_param_cb(apple_cross_vm_fair, &pvr_apple_cross_vm_fair_ops, &pvr_apple_cross_vm_fair, 0644);
+MODULE_PARM_DESC(apple_cross_vm_fair,
+		 "Apple: order render scenes of different VMs when they are dispatched instead of when they are armed, so a ready client does not wait behind another VM's queue; read when a job is armed; a write also ends a fallback to arm order (default 0)");
+
+static unsigned int pvr_apple_cross_vm_fair_hold_ms = 500;
+module_param_named(apple_cross_vm_fair_hold_ms, pvr_apple_cross_vm_fair_hold_ms, uint, 0644);
+MODULE_PARM_DESC(apple_cross_vm_fair_hold_ms,
+		 "Apple: longest time apple_cross_vm_fair may hold a job behind another VM before it logs that and falls back to arm order; 0 never falls back (default 500)");
+
+struct pvr_apple_vm_scenes {
+	/* The VM's last geometry job was armed for dispatch-time ordering */
+	bool geom_fair;
+	struct dma_fence *last_geom;
+	struct dma_fence *last_frag;
+	struct dma_fence *frag_hist[PVR_APPLE_FRAG_HIST];
+};
+
+static void pvr_apple_gate_work(struct work_struct *work);
+
+static unsigned int pvr_apple_devfreq_hold_windows;
+module_param_named(apple_devfreq_hold_windows, pvr_apple_devfreq_hold_windows, uint, 0644);
+MODULE_PARM_DESC(apple_devfreq_hold_windows,
+		 "Apple: report the peak busy share over the last N 20 ms devfreq windows so 30 fps frame gaps do not step the GPU clock down (0 = off, max 32, suggested 8 = 160 ms)");
 
 static struct pvr_apple *to_apple(struct pvr_device *pvr_dev)
 {
@@ -212,7 +260,9 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 	struct pvr_apple *apple = pvr_apple_from_dev(dev);
 	ktime_t now = ktime_get();
 	unsigned long flags;
-	u64 busy;
+	unsigned int windows;
+	u64 busy, total;
+	u16 permille, peak;
 
 	spin_lock_irqsave(&apple->fence_lock, flags);
 	busy = apple->busy_ns;
@@ -223,9 +273,30 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 	apple->busy_ns = 0;
 	spin_unlock_irqrestore(&apple->fence_lock, flags);
 
-	status->busy_time = busy;
-	status->total_time = ktime_to_ns(ktime_sub(now, apple->stat_since));
+	total = ktime_to_ns(ktime_sub(now, apple->stat_since));
 	apple->stat_since = now;
+	permille = total ? min_t(u64, div64_u64(min(busy, total) * 1000u, total), 1000u) : 0;
+	apple->load_hist[apple->load_pos] = permille;
+	apple->load_pos = (apple->load_pos + 1) % PVR_APPLE_LOAD_WINDOWS_MAX;
+
+	windows = min_t(unsigned int, READ_ONCE(pvr_apple_devfreq_hold_windows),
+			PVR_APPLE_LOAD_WINDOWS_MAX);
+	peak = permille;
+	if (windows > 1) {
+		unsigned int i;
+
+		for (i = 1; i < windows; i++) {
+			unsigned int idx = (apple->load_pos + PVR_APPLE_LOAD_WINDOWS_MAX - 1 - i) %
+					   PVR_APPLE_LOAD_WINDOWS_MAX;
+
+			peak = max(peak, apple->load_hist[idx]);
+		}
+		busy = div64_u64(total * peak, 1000u);
+	}
+	WRITE_ONCE(apple->load_peak_permille, peak);
+
+	status->busy_time = busy;
+	status->total_time = total;
 	status->current_frequency = apple->devfreq ? apple->devfreq->previous_freq : 0;
 	return 0;
 }
@@ -308,6 +379,9 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	apple->ondemand_data.upthreshold = PVR_APPLE_DEVFREQ_UPTHRESHOLD;
 	apple->ondemand_data.downdifferential = PVR_APPLE_DEVFREQ_DOWNDIFFERENTIAL;
 	apple->stat_since = ktime_get();
+	memset(apple->load_hist, 0, sizeof(apple->load_hist));
+	apple->load_pos = 0;
+	WRITE_ONCE(apple->load_peak_permille, 0);
 	apple->devfreq = devm_devfreq_add_device(dev, &profile, DEVFREQ_GOV_SIMPLE_ONDEMAND,
 						 &apple->ondemand_data);
 	if (IS_ERR(apple->devfreq)) {
@@ -398,6 +472,9 @@ static void pvr_apple_devfreq_resume(struct pvr_apple *apple)
 {
 	mutex_lock(&apple->devfreq_lock);
 	if (apple->devfreq && apple->devfreq_suspended) {
+		memset(apple->load_hist, 0, sizeof(apple->load_hist));
+		apple->load_pos = 0;
+		WRITE_ONCE(apple->load_peak_permille, 0);
 		devfreq_resume_device(apple->devfreq);
 		WRITE_ONCE(apple->devfreq_suspended, false);
 	}
@@ -432,6 +509,11 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	atomic_set(&apple->fault_pending, 0);
 	spin_lock_init(&apple->fence_lock);
 	spin_lock_init(&apple->event_lock);
+	xa_init(&apple->vm_scenes);
+	spin_lock_init(&apple->gate_lock);
+	INIT_LIST_HEAD(&apple->gate_waiters);
+	INIT_DELAYED_WORK(&apple->gate_work, pvr_apple_gate_work);
+	apple->gate_context = dma_fence_context_alloc(1);
 	for (i = 0; i < APPLE_ENGINES; i++)
 		INIT_LIST_HEAD(&apple->pending[i]);
 	INIT_DELAYED_WORK(&apple->poll_work, pvr_apple_poll_work);
@@ -774,6 +856,8 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 	struct pvr_apple_stat irq_to_signal_us, geom_to_frag_us, boot_us, prepare_us;
 	struct pvr_apple_stat ioctl_us[APPLE_IOCTLS];
 	u64 retired_after_irq, retired_by_poll, irq_empty, retired_after_irq_recheck;
+	u64 fair_waits, fair_yields, fair_switches, fair_input_waits, fair_trips, fair_unpaired;
+	bool fair_engaged;
 	struct pvr_apple_stat irq_to_check_us, irq_recheck_to_signal_us;
 	static const char *const ioctl_names[APPLE_IOCTLS] = {
 		[APPLE_IOCTL_CREATE_BO] = "ioctl CREATE_BO us",
@@ -820,6 +904,13 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 	retired_by_poll = apple->retired_by_poll;
 	irq_empty = apple->irq_empty;
 	retired_after_irq_recheck = apple->retired_after_irq_recheck;
+	fair_waits = apple->fair_waits;
+	fair_yields = apple->fair_yields;
+	fair_switches = apple->fair_switches;
+	fair_input_waits = apple->fair_input_waits;
+	fair_trips = apple->fair_trips;
+	fair_unpaired = apple->fair_unpaired;
+	fair_engaged = apple->fair_engaged;
 	irq_recheck_to_signal_us = apple->irq_recheck_to_signal_us;
 	irq_to_check_us = apple->irq_to_check_us;
 	geom_to_frag_us = apple->geom_to_frag_us;
@@ -879,6 +970,15 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 		   (long long)atomic64_read(&apple->polls));
 	seq_printf(s, "retired after_irq %llu after_irq_recheck %llu by_poll %llu; interrupts that found nothing %llu\n",
 		   retired_after_irq, retired_after_irq_recheck, retired_by_poll, irq_empty);
+	seq_printf(s, "fair_sched %s%s%s waits %llu yields %llu switches %llu input_waits %llu unpaired %llu trips %llu\n",
+		   READ_ONCE(pvr_apple_cross_vm_fair) ? "on" : "off",
+		   fair_engaged ? "" : " (never used)",
+		   READ_ONCE(pvr_apple_fair_tripped) ? " TRIPPED: arm order" : "",
+		   fair_waits, fair_yields, fair_switches, fair_input_waits, fair_unpaired, fair_trips);
+	seq_printf(s, "devfreq_hold windows %u peak_permille %u\n",
+		   min_t(unsigned int, READ_ONCE(pvr_apple_devfreq_hold_windows),
+			 PVR_APPLE_LOAD_WINDOWS_MAX),
+		   READ_ONCE(apple->load_peak_permille));
 	pvr_apple_stat_show(s, "irq_recheck_to_signal_us", &irq_recheck_to_signal_us);
 	pvr_apple_stat_show(s, "irq_to_check_us", &irq_to_check_us);
 
@@ -927,6 +1027,12 @@ static ssize_t pvr_apple_jobs_write(struct file *file, const char __user *buf, s
 	apple->retired_by_poll = 0;
 	apple->irq_empty = 0;
 	apple->retired_after_irq_recheck = 0;
+	apple->fair_waits = 0;
+	apple->fair_yields = 0;
+	apple->fair_switches = 0;
+	apple->fair_input_waits = 0;
+	apple->fair_trips = 0;
+	apple->fair_unpaired = 0;
 	memset(&apple->irq_to_check_us, 0, sizeof(apple->irq_to_check_us));
 	memset(&apple->irq_recheck_to_signal_us, 0, sizeof(apple->irq_recheck_to_signal_us));
 	if (apple->chip->debugfs_reset)
@@ -1852,15 +1958,51 @@ void pvr_apple_report_hang(struct pvr_device *pvr_dev, struct dma_fence *fence)
 		apple->chip->report_hang(apple);
 }
 
+static void pvr_apple_vm_scenes_clear_locked(struct pvr_apple_vm_scenes *vs)
+{
+	unsigned int i;
+
+	dma_fence_put(vs->last_geom);
+	vs->last_geom = NULL;
+	dma_fence_put(vs->last_frag);
+	vs->last_frag = NULL;
+	for (i = 0; i < PVR_APPLE_FRAG_HIST; i++) {
+		dma_fence_put(vs->frag_hist[i]);
+		vs->frag_hist[i] = NULL;
+	}
+}
+
 /* No job is ordered after the scenes submitted so far any more */
 static void pvr_apple_forget_scenes(struct pvr_apple *apple)
 {
+	struct pvr_apple_vm_scenes *vs;
+	unsigned long idx;
+	unsigned int i;
+
+	spin_lock_irq(&apple->fence_lock);
 	dma_fence_put(apple->last_frag);
 	apple->last_frag = NULL;
-	dma_fence_put(apple->prev_frag);
-	apple->prev_frag = NULL;
+	apple->last_frag_vm = NULL;
+	for (i = 0; i < PVR_APPLE_FRAG_HIST; i++) {
+		dma_fence_put(apple->frag_hist[i]);
+		apple->frag_hist[i] = NULL;
+		apple->frag_hist_vm[i] = NULL;
+	}
 	dma_fence_put(apple->last_geom);
 	apple->last_geom = NULL;
+	apple->fair_active_vm = NULL;
+	for (i = 0; i < ARRAY_SIZE(apple->fair_active); i++) {
+		dma_fence_put(apple->fair_active[i]);
+		apple->fair_active[i] = NULL;
+	}
+	apple->fair_wait_vm = NULL;
+	dma_fence_put(apple->fair_wait_fence);
+	apple->fair_wait_fence = NULL;
+	dma_fence_put(apple->fair_barrier);
+	apple->fair_barrier = NULL;
+	xa_for_each(&apple->vm_scenes, idx, vs)
+		pvr_apple_vm_scenes_clear_locked(vs);
+	spin_unlock_irq(&apple->fence_lock);
 }
 
 static unsigned int pvr_apple_cancel_fences(struct pvr_apple *apple, int error)
@@ -2087,9 +2229,29 @@ static void pvr_apple_switch_to_kernel_vm(struct pvr_apple *apple, struct pvr_vm
 void pvr_apple_vm_fini(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
+	struct pvr_apple_vm_scenes *vs;
+	unsigned int i;
 
 	if (vm_ctx == pvr_dev->kernel_vm_ctx)
 		return;
+	vs = xa_erase(&apple->vm_scenes, (unsigned long)vm_ctx);
+	spin_lock_irq(&apple->fence_lock);
+	if (apple->fair_active_vm == vm_ctx) {
+		apple->fair_active_vm = NULL;
+		for (i = 0; i < ARRAY_SIZE(apple->fair_active); i++) {
+			dma_fence_put(apple->fair_active[i]);
+			apple->fair_active[i] = NULL;
+		}
+	}
+	if (apple->fair_wait_vm == vm_ctx) {
+		apple->fair_wait_vm = NULL;
+		dma_fence_put(apple->fair_wait_fence);
+		apple->fair_wait_fence = NULL;
+	}
+	if (vs)
+		pvr_apple_vm_scenes_clear_locked(vs);
+	spin_unlock_irq(&apple->fence_lock);
+	kfree(vs);
 	if (apple->chip->vm_fini)
 		apple->chip->vm_fini(apple, vm_ctx);
 	if (!apple->booted)
@@ -2269,6 +2431,11 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 				   irqs_before);
 }
 
+static bool pvr_apple_chip_is_joint(struct pvr_apple *apple)
+{
+	return apple->chip->scenes > 1 || (apple->chip->joint && apple->chip->joint(apple));
+}
+
 /**
  * pvr_apple_job_add_deps() - Order a job against the parameter manager's scene
  * @job: Job about to be armed.
@@ -2293,25 +2460,675 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 int pvr_apple_job_add_deps(struct pvr_job *job)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
-	struct dma_fence *last;
-	unsigned int scenes = 1;
+	struct pvr_apple_vm_scenes *vs = NULL;
+	struct dma_fence *last, *last_sched = NULL, *slot = NULL;
+	bool want = READ_ONCE(pvr_apple_cross_vm_fair) && !READ_ONCE(pvr_apple_fair_tripped) &&
+		    pvr_apple_chip_is_joint(apple);
+	bool fair = false;
+	unsigned int scenes = 1, records;
+	int err;
 
 	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY && job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
 		return 0;
+	if (want || READ_ONCE(apple->fair_engaged))
+		vs = xa_load(&apple->vm_scenes, (unsigned long)job->ctx->vm_ctx);
 	spin_lock_irq(&apple->fence_lock);
 	/* Take this VM's first scene even when another VM rendered last. */
 	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && apple->chip->vm_scenes)
 		scenes = apple->chip->vm_scenes(apple, job->ctx->vm_ctx);
-	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT)
+	if (vs && job->type == DRM_PVR_JOB_TYPE_GEOMETRY) {
+		fair = want;
+		if (fair && !apple->fair_engaged) {
+			/*
+			 * The first job ordered when it is dispatched. No VM has a
+			 * scene history yet, and the scenes armed so far are not
+			 * known to the gate: such jobs wait for the last of them.
+			 */
+			apple->fair_barrier = dma_fence_get(apple->last_frag);
+			WRITE_ONCE(apple->fair_engaged, true);
+		}
+		vs->geom_fair = fair;
+		if (fair) {
+			job->apple_fair = true;
+			job->apple_fifo_prev = dma_fence_get(apple->last_frag);
+		}
+	} else if (vs) {
+		/* A fragment job is ordered the way its geometry job was */
+		fair = vs->geom_fair && apple->fair_engaged;
+	}
+	if (fair) {
+		/*
+		 * Dependencies inside this VM only. The order between VMs,
+		 * and that one VM at a time has scenes in the firmware, is
+		 * settled when the geometry job is dispatched
+		 * (pvr_apple_prepare_sched_job()). The record slot is one
+		 * firmware resource for all VMs; this VM's history stands
+		 * for it because no other VM has a scene in the firmware.
+		 */
+		if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
+			last = vs->last_geom;
+			records = READ_ONCE(apple->frag_records);
+			if (records >= 2 && records <= PVR_APPLE_FRAG_HIST + 1)
+				slot = dma_fence_get(vs->frag_hist[records - 2]);
+		} else if (apple->chip->scenes > 1 && scenes > 1) {
+			unsigned int depth = min_t(unsigned int, scenes - 2,
+						   PVR_APPLE_FRAG_HIST - 1);
+
+			last = vs->frag_hist[depth];
+			if (vs->last_frag) {
+				struct drm_sched_fence *s = to_drm_sched_fence(vs->last_frag);
+
+				if (s)
+					last_sched = dma_fence_get(&s->scheduled);
+			}
+		} else {
+			last = vs->last_frag;
+		}
+	} else if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
 		last = apple->last_geom;
-	else if (apple->chip->scenes > 1 && apple->last_frag_vm == job->ctx->vm_ctx &&
-		 scenes > 1)
-		last = apple->prev_frag;
-	else
+		/*
+		 * Its record slot: the fragment job that many back is done.
+		 * The chip waits for it too when it submits, with its lock
+		 * held; this keeps that wait off the lock.
+		 */
+		records = READ_ONCE(apple->frag_records);
+		if (records >= 2 && records <= PVR_APPLE_FRAG_HIST + 1)
+			slot = dma_fence_get(apple->frag_hist[records - 2]);
+	} else if (apple->chip->scenes > 1 && apple->last_frag_vm == job->ctx->vm_ctx &&
+		   scenes > 1) {
+		unsigned int depth = 0;
+
+		/*
+		 * With @scenes scenes this VM may have scenes - 1 in the
+		 * firmware when this one is added: wait for the fragment job
+		 * that many back, or for an earlier VM's last one if that
+		 * comes first.
+		 */
+		while (depth + 2 < scenes && depth + 1 < PVR_APPLE_FRAG_HIST &&
+		       apple->frag_hist[depth] && apple->frag_hist_vm[depth] == job->ctx->vm_ctx)
+			depth++;
+		last = apple->frag_hist[depth];
+		/*
+		 * Keep the previous pair's fragment job scheduled before this
+		 * geometry job runs, even across contexts in the same VM or
+		 * uncombined submits, so s8003_submit_geom() cannot reclaim
+		 * that scene's PM set while its td_seq is still 0.
+		 */
+		if (apple->last_frag) {
+			struct drm_sched_fence *s = to_drm_sched_fence(apple->last_frag);
+
+			if (s)
+				last_sched = dma_fence_get(&s->scheduled);
+		}
+	} else {
 		last = apple->last_frag;
+	}
 	last = dma_fence_get(last);
 	spin_unlock_irq(&apple->fence_lock);
-	return last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+	err = last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+	if (err) {
+		dma_fence_put(last_sched);
+		dma_fence_put(slot);
+		return err;
+	}
+	err = slot ? drm_sched_job_add_dependency(&job->base, slot) : 0;
+	if (err) {
+		dma_fence_put(last_sched);
+		return err;
+	}
+	return last_sched ? drm_sched_job_add_dependency(&job->base, last_sched) : 0;
+}
+
+/* Whether @f is a scheduler fence of a render job of @job's VM */
+static bool pvr_apple_fence_in_vm(struct pvr_job *job, struct dma_fence *f)
+{
+	struct drm_sched_fence *s = to_drm_sched_fence(f);
+	struct pvr_queue *queue;
+
+	if (!s || !pvr_apple_sched_is_render(s->sched))
+		return false;
+	queue = container_of(s->sched, struct pvr_queue, scheduler);
+	return queue->ctx->pvr_dev == job->pvr_dev && queue->ctx->vm_ctx == job->ctx->vm_ctx;
+}
+
+/**
+ * pvr_apple_job_paired() - Record what a scene waits for outside its VM
+ * @geom_job: Armed geometry job.
+ * @frag_job: Its armed fragment job, with all its dependencies added.
+ *
+ * The dispatch gate lets a scene into the firmware only when its fragment job
+ * waits for nothing outside its own VM any more. A scene in the firmware then
+ * always finishes without a job the gate holds, so the gate cannot be part of
+ * a dependency cycle. (A compositor's fragment job waits for the client's
+ * render of the buffer it samples, and a client's for the compositor's read
+ * of the buffer it reuses: either may be a scene the gate holds.)
+ */
+void pvr_apple_job_paired(struct pvr_job *geom_job, struct pvr_job *frag_job)
+{
+	struct pvr_apple *apple = to_apple(geom_job->pvr_dev);
+	struct dma_fence *f;
+	unsigned long index;
+	u32 id;
+
+	if (!frag_job->base.s_fence)
+		return;
+	geom_job->apple_pair_done = dma_fence_get(&frag_job->base.s_fence->finished);
+	if (!READ_ONCE(apple->fair_engaged))
+		return;
+	xa_for_each(&frag_job->base.dependencies, index, f) {
+		if (dma_fence_is_signaled(f) || pvr_apple_fence_in_vm(geom_job, f))
+			continue;
+		dma_fence_get(f);
+		if (xa_alloc(&geom_job->apple_pair_inputs, &id, f, xa_limit_32b, GFP_KERNEL)) {
+			/*
+			 * Not recorded: order the scene by a plain dependency
+			 * instead, which the geometry job may still take.
+			 */
+			if (drm_sched_job_add_dependency(&geom_job->base, f))
+				dev_warn_ratelimited(apple_dev(apple),
+						     "scene input not recorded\n");
+		}
+	}
+}
+
+/**
+ * pvr_apple_job_linked() - Finish the ordering of an armed job
+ * @job: Armed job, paired with its fragment job or not.
+ *
+ * A geometry job without its fragment job in the same submission cannot be
+ * ordered at dispatch: when its scene ends and what that waits for are not
+ * known. It gets the arm-time order after all.
+ */
+void pvr_apple_job_linked(struct pvr_job *job)
+{
+	struct pvr_apple *apple = to_apple(job->pvr_dev);
+	struct dma_fence *prev;
+
+	if (!job->apple_fair || job->paired_job)
+		return;
+	prev = job->apple_fifo_prev;
+	job->apple_fifo_prev = NULL;
+	job->apple_fair = false;
+	spin_lock_irq(&apple->fence_lock);
+	apple->fair_unpaired++;
+	spin_unlock_irq(&apple->fence_lock);
+	if (prev && drm_sched_job_add_dependency(&job->base, prev))
+		dev_warn_ratelimited(apple_dev(apple), "lone geometry job not ordered\n");
+}
+
+/*
+ * A job the gate holds waits on one of these rather than on the fence it
+ * really waits for (@on), so that the watchdog can release it.
+ */
+struct pvr_apple_gate_wait {
+	struct dma_fence base;	/* first: freed as the fence */
+	struct dma_fence_cb cb;
+	struct list_head node;
+	struct dma_fence *on;
+	struct pvr_apple *apple;
+	ktime_t since;
+};
+
+static const char *pvr_apple_gate_name(struct dma_fence *f)
+{
+	return "pvr-apple-gate";
+}
+
+static void pvr_apple_gate_release(struct dma_fence *f)
+{
+	struct pvr_apple_gate_wait *w = container_of(f, struct pvr_apple_gate_wait, base);
+
+	dma_fence_put(w->on);
+	dma_fence_free(f);
+}
+
+static const struct dma_fence_ops pvr_apple_gate_ops = {
+	.get_driver_name = pvr_apple_gate_name,
+	.get_timeline_name = pvr_apple_gate_name,
+	.release = pvr_apple_gate_release,
+};
+
+/* @w->on signalled, or the watchdog took its callback off: release the job */
+static void pvr_apple_gate_cb(struct dma_fence *f, struct dma_fence_cb *cb)
+{
+	struct pvr_apple_gate_wait *w = container_of(cb, struct pvr_apple_gate_wait, cb);
+	unsigned long flags;
+	bool listed;
+
+	spin_lock_irqsave(&w->apple->gate_lock, flags);
+	listed = !list_empty(&w->node);
+	list_del_init(&w->node);
+	dma_fence_signal_locked(&w->base);
+	spin_unlock_irqrestore(&w->apple->gate_lock, flags);
+	if (listed)
+		dma_fence_put(&w->base);	/* the list's */
+}
+
+/* Takes the reference to @on. Return: the fence the scheduler waits on. */
+static struct dma_fence *pvr_apple_gate_wait(struct pvr_apple *apple, struct dma_fence *on)
+{
+	unsigned int hold = READ_ONCE(pvr_apple_cross_vm_fair_hold_ms);
+	struct pvr_apple_gate_wait *w;
+
+	/* dispatch is part of fence signalling: no reclaim */
+	w = kzalloc(sizeof(*w), GFP_NOWAIT);
+	if (!w)
+		return on;
+	dma_fence_init(&w->base, &pvr_apple_gate_ops, &apple->gate_lock, apple->gate_context,
+		       atomic64_inc_return(&apple->gate_seq));
+	w->on = on;
+	w->apple = apple;
+	w->since = ktime_get();
+	INIT_LIST_HEAD(&w->node);
+	if (dma_fence_add_callback(on, &w->cb, pvr_apple_gate_cb)) {
+		pvr_apple_gate_cb(on, &w->cb);
+		return &w->base;
+	}
+	/*
+	 * Listed only with its callback in place, which the watchdog takes
+	 * off again; the callback may have run already.
+	 */
+	spin_lock_irq(&apple->gate_lock);
+	if (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &w->base.flags)) {
+		dma_fence_get(&w->base);	/* the list's */
+		list_add_tail(&w->node, &apple->gate_waiters);
+	}
+	spin_unlock_irq(&apple->gate_lock);
+	if (hold)
+		queue_delayed_work(system_wq, &apple->gate_work, msecs_to_jiffies(hold) + 1);
+	return &w->base;
+}
+
+/*
+ * The gate's watchdog. By its rules no job it holds waits for long: a scene
+ * in the firmware finishes by itself, and a turn lasts one scene. If a job is
+ * held for apple_cross_vm_fair_hold_ms all the same, say so, release every
+ * held job and order by arm time from then on (until apple_cross_vm_fair is
+ * written again): new jobs are armed the old way, and the ones armed for the
+ * gate wait for the fragment job armed before them.
+ */
+static void pvr_apple_gate_work(struct work_struct *work)
+{
+	struct pvr_apple *apple = container_of(to_delayed_work(work), struct pvr_apple, gate_work);
+	unsigned int hold = READ_ONCE(pvr_apple_cross_vm_fair_hold_ms);
+	struct pvr_apple_gate_wait *w;
+	struct dma_fence *claim;
+	s64 age = 0, on_ctx = 0, on_seq = 0;
+	bool first;
+
+	spin_lock_irq(&apple->gate_lock);
+	w = list_first_entry_or_null(&apple->gate_waiters, struct pvr_apple_gate_wait, node);
+	if (w) {
+		age = ktime_ms_delta(ktime_get(), w->since);
+		on_ctx = w->on->context;
+		on_seq = w->on->seqno;
+	}
+	spin_unlock_irq(&apple->gate_lock);
+	if (!w || !hold)
+		return;
+	if (age < hold) {
+		queue_delayed_work(system_wq, &apple->gate_work, msecs_to_jiffies(hold - age) + 1);
+		return;
+	}
+
+	spin_lock_irq(&apple->fence_lock);
+	first = !READ_ONCE(pvr_apple_fair_tripped);
+	WRITE_ONCE(pvr_apple_fair_tripped, true);
+	apple->fair_trips++;
+	claim = apple->fair_wait_fence;
+	apple->fair_wait_fence = NULL;
+	apple->fair_wait_vm = NULL;
+	spin_unlock_irq(&apple->fence_lock);
+	dma_fence_put(claim);
+	if (first)
+		dev_warn(apple_dev(apple),
+			 "cross-VM dispatch held a job %lld ms on fence %lld:%lld: back to arm order until apple_cross_vm_fair is written again\n",
+			 age, on_ctx, on_seq);
+
+	for (;;) {
+		spin_lock_irq(&apple->gate_lock);
+		w = list_first_entry_or_null(&apple->gate_waiters, struct pvr_apple_gate_wait,
+					     node);
+		if (w)
+			dma_fence_get(&w->base);
+		spin_unlock_irq(&apple->gate_lock);
+		if (!w)
+			break;
+		/* false: its callback has run, and has taken it off the list */
+		if (dma_fence_remove_callback(w->on, &w->cb))
+			pvr_apple_gate_cb(w->on, &w->cb);
+		dma_fence_put(&w->base);
+	}
+}
+
+/**
+ * pvr_apple_prepare_sched_job() - Order scenes of different VMs at dispatch
+ * @sched_job: Job whose dependencies have signalled.
+ * @entity: Its scheduler entity.
+ *
+ * Does nothing until a job has been armed with apple_cross_vm_fair set
+ * (&pvr_apple.fair_engaged). From then on, for every geometry job:
+ *
+ * - A scene enters the firmware only when its fragment job waits for nothing
+ *   outside its VM (pvr_apple_job_paired()).
+ * - One VM at a time has scenes in the firmware: a job of another VM waits
+ *   for them to finish. Each is in the firmware and waits for nothing else,
+ *   so it does finish.
+ * - A VM that has to wait takes the next turn: the VM in the firmware gets no
+ *   further scene in until that one scene has finished. Its queue no longer
+ *   stands in front of a ready job of another VM.
+ *
+ * Every wait is thus for a fence armed earlier (an input, the barrier, the
+ * fragment job before it in arm order) or for scenes that finish by
+ * themselves: there is no cycle. Waits on other VMs' scenes and turns go
+ * through pvr_apple_gate_wait(), whose watchdog ends any that lasts too long.
+ *
+ * With apple_cross_vm_fair off again, or after the watchdog, there are no
+ * turns: jobs armed for the gate keep the arm order, and jobs armed the old
+ * way have it in their dependencies.
+ *
+ * Return: a fence to wait on, or %NULL when the job may run.
+ */
+struct dma_fence *pvr_apple_prepare_sched_job(struct drm_sched_job *sched_job,
+					      struct drm_sched_entity *entity)
+{
+	struct pvr_job *job = container_of(sched_job, struct pvr_job, base);
+	struct pvr_apple *apple = to_apple(job->pvr_dev);
+	const struct pvr_vm_context *vm = job->ctx->vm_ctx;
+	struct dma_fence *done = job->apple_pair_done, *on, *f;
+	int free_slot = -1, last_active = -1;
+	unsigned long index;
+	unsigned int i;
+	bool fair;
+
+	if (!apple || !READ_ONCE(apple->fair_engaged) || job->type != DRM_PVR_JOB_TYPE_GEOMETRY)
+		return NULL;
+	fair = READ_ONCE(pvr_apple_cross_vm_fair) && !READ_ONCE(pvr_apple_fair_tripped);
+
+	xa_for_each(&job->apple_pair_inputs, index, f) {
+		if (dma_fence_is_signaled(f))
+			continue;
+		spin_lock_irq(&apple->fence_lock);
+		apple->fair_input_waits++;
+		spin_unlock_irq(&apple->fence_lock);
+		return dma_fence_get(f);
+	}
+
+	spin_lock_irq(&apple->fence_lock);
+	if (apple->fair_barrier && dma_fence_is_signaled(apple->fair_barrier)) {
+		dma_fence_put(apple->fair_barrier);
+		apple->fair_barrier = NULL;
+	}
+	if (job->apple_fair && apple->fair_barrier) {
+		on = dma_fence_get(apple->fair_barrier);
+		spin_unlock_irq(&apple->fence_lock);
+		return on;
+	}
+	if (job->apple_fair && !fair && job->apple_fifo_prev &&
+	    !dma_fence_is_signaled(job->apple_fifo_prev)) {
+		on = dma_fence_get(job->apple_fifo_prev);
+		spin_unlock_irq(&apple->fence_lock);
+		return on;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(apple->fair_active); i++) {
+		if (!apple->fair_active[i]) {
+			if (free_slot < 0)
+				free_slot = i;
+			continue;
+		}
+		if (dma_fence_is_signaled(apple->fair_active[i])) {
+			dma_fence_put(apple->fair_active[i]);
+			apple->fair_active[i] = NULL;
+			if (free_slot < 0)
+				free_slot = i;
+		} else {
+			last_active = i;
+		}
+	}
+	if (last_active < 0)
+		apple->fair_active_vm = NULL;
+
+	if (apple->fair_wait_fence && (!fair || dma_fence_is_signaled(apple->fair_wait_fence))) {
+		dma_fence_put(apple->fair_wait_fence);
+		apple->fair_wait_fence = NULL;
+		apple->fair_wait_vm = NULL;
+	}
+
+	if (apple->fair_active_vm && apple->fair_active_vm != vm) {
+		/* Another VM has scenes in the firmware */
+		if (fair && !apple->fair_wait_vm) {
+			apple->fair_wait_vm = vm;
+			apple->fair_wait_fence = dma_fence_get(done ?: &sched_job->s_fence->finished);
+			apple->fair_waits++;
+		}
+		on = fair && apple->fair_wait_vm != vm ? apple->fair_wait_fence :
+							 apple->fair_active[last_active];
+	} else if (fair && apple->fair_wait_vm && apple->fair_wait_vm != vm) {
+		/* Another VM has the next turn */
+		apple->fair_yields++;
+		on = apple->fair_wait_fence;
+	} else {
+		if (apple->fair_wait_vm == vm) {
+			dma_fence_put(apple->fair_wait_fence);
+			apple->fair_wait_fence = NULL;
+			apple->fair_wait_vm = NULL;
+			apple->fair_switches++;
+		}
+		/* When a scene without its fragment job ends is not known: as before, not held */
+		if (!done) {
+			spin_unlock_irq(&apple->fence_lock);
+			return NULL;
+		}
+		if (free_slot >= 0) {
+			apple->fair_active_vm = vm;
+			apple->fair_active[free_slot] = dma_fence_get(done);
+			spin_unlock_irq(&apple->fence_lock);
+			return NULL;
+		}
+		on = apple->fair_active[0];
+	}
+	on = dma_fence_get(on);
+	spin_unlock_irq(&apple->fence_lock);
+	return pvr_apple_gate_wait(apple, on);
+}
+
+/**
+ * pvr_apple_fw_dep() - Whether @f can be ordered in the firmware for @job
+ * @job: Render job collecting sync dependencies.
+ * @f: Unwrapped dependency fence.
+ *
+ * Return: true iff @f is an unsignaled finished fence of another render job
+ * in the same VM on the same Apple device and the chip supports firmware-side
+ * render waits. Cross-VM scenes are already serialized on the CPU by
+ * pvr_apple_job_add_deps().
+ */
+bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
+{
+	struct pvr_apple *apple = to_apple(job->pvr_dev);
+	struct drm_sched_fence *s;
+	struct pvr_queue *queue;
+
+	if (!apple || !apple->chip->fw_render_deps ||
+	    !READ_ONCE(pvr_apple_fw_deps_param))
+		return false;
+	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
+	    job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
+		return false;
+	if (!f || dma_fence_is_signaled(f))
+		return false;
+	s = to_drm_sched_fence(f);
+	if (!s || f != &s->finished)
+		return false;
+	if (!pvr_apple_sched_is_render(s->sched))
+		return false;
+	queue = container_of(s->sched, struct pvr_queue, scheduler);
+	return queue->ctx->pvr_dev == job->pvr_dev &&
+	       queue->ctx->vm_ctx == job->ctx->vm_ctx;
+}
+
+/**
+ * pvr_apple_job_add_fw_dep() - Record a firmware-held render dependency
+ * @job: Render job collecting sync dependencies.
+ * @uf: Borrowed render finished fence (from dma_fence_unwrap_for_each()).
+ *
+ * Waits in drm_sched only until @uf's job is scheduled into the firmware ring,
+ * and saves @uf in @job->apple_fw_deps so the chip's submit path emits a
+ * firmware stamp wait for it (pvr_apple_job_fw_deps()).
+ *
+ * Return: 0 or a negative error.
+ */
+int pvr_apple_job_add_fw_dep(struct pvr_job *job, struct dma_fence *uf)
+{
+	struct drm_sched_fence *s = to_drm_sched_fence(uf);
+	u32 id = 0;
+	int err;
+
+	err = xa_alloc(&job->apple_fw_deps, &id, dma_fence_get(uf),
+		       xa_limit_32b, GFP_KERNEL);
+	if (err) {
+		dma_fence_put(uf);
+		return err;
+	}
+
+	err = drm_sched_job_add_dependency(&job->base,
+					   dma_fence_get(&s->scheduled));
+	if (err) {
+		xa_erase(&job->apple_fw_deps, id);
+		dma_fence_put(uf);
+		return err;
+	}
+
+	return 0;
+}
+
+/**
+ * pvr_apple_job_fw_deps() - Resolve firmware-held render dependencies at submit
+ * @job: Render job being submitted under &pvr_apple.submit_lock.
+ * @deps: Highest still-pending geometry/fragment sequence numbers waited on.
+ * @wait_fence: On -%EAGAIN, returns a refcounted dependency finished fence
+ *	that the caller must wait on outside &pvr_apple.submit_lock and retry.
+ *
+ * Never cancels a job unless the GPU itself has faulted (&pvr_apple.fault).
+ * An already cleanly signaled hardware parent needs no wait (note: Linux 7.3's
+ * dma_fence_signal_timestamp_locked() clears ops to NULL on signal for fences
+ * without .release/.wait, such as pvr_apple_fence_ops). Any dependency that
+ * cannot be proven safe for a firmware stamp wait (missing or errored parent,
+ * refused predecessor, killed entity, unrecognized fence, or sequence outside
+ * the current firmware generation) returns -%EAGAIN with @wait_fence set so
+ * the caller falls back to a CPU wait on the dependency's finished fence.
+ *
+ * Return: 0 on success, -%EAGAIN to wait on *@wait_fence on the CPU and retry,
+ * or -%ECANCELED if &pvr_apple.fault is set. Never sleeps.
+ */
+int pvr_apple_job_fw_deps(struct pvr_job *job, struct pvr_apple_fw_deps *deps,
+			  struct dma_fence **wait_fence)
+{
+	struct pvr_apple *apple = to_apple(job->pvr_dev);
+	struct dma_fence *f;
+	unsigned long index;
+
+	lockdep_assert_held(&apple->submit_lock);
+	memset(deps, 0, sizeof(*deps));
+	*wait_fence = NULL;
+
+	if (xa_empty(&job->apple_fw_deps))
+		return 0;
+	if (READ_ONCE(apple->fault))
+		return -ECANCELED;
+
+	xa_for_each(&job->apple_fw_deps, index, f) {
+		struct drm_sched_fence *s;
+		struct dma_fence *parent;
+		const struct dma_fence_ops *ops;
+		int parent_error;
+		u64 context;
+		u32 seq, engine;
+
+		if (dma_fence_is_signaled(f))
+			continue;
+
+		s = to_drm_sched_fence(f);
+		if (!s) {
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+
+		rcu_read_lock();
+		parent = smp_load_acquire(&s->parent);
+		if (!parent) {
+			rcu_read_unlock();
+			if (READ_ONCE(apple->fault))
+				return -ECANCELED;
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+		if (dma_fence_is_signaled(parent)) {
+			smp_rmb(); /* order error read after signaled bit */
+			parent_error = READ_ONCE(parent->error);
+			rcu_read_unlock();
+			if (!parent_error)
+				continue;
+			if (READ_ONCE(apple->fault))
+				return -ECANCELED;
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+		ops = rcu_dereference(parent->ops);
+		if (ops != &pvr_apple_fence_ops) {
+			/*
+			 * parent may have signaled just before ops was read,
+			 * clearing ops to NULL after setting SIGNALED_BIT.
+			 */
+			if (dma_fence_is_signaled(parent)) {
+				smp_rmb();
+				parent_error = READ_ONCE(parent->error);
+				rcu_read_unlock();
+				if (!parent_error)
+					continue;
+				if (READ_ONCE(apple->fault))
+					return -ECANCELED;
+			} else {
+				rcu_read_unlock();
+			}
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+		context = parent->context;
+		seq = (u32)parent->seqno;
+		rcu_read_unlock();
+
+		if (context < apple->fence_context ||
+		    context >= apple->fence_context + APPLE_ENGINES) {
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+		engine = context - apple->fence_context;
+		if (engine == APPLE_ENGINE_GEOM) {
+			if ((s32)(seq - apple->ta_seq) > 0) {
+				*wait_fence = dma_fence_get(f);
+				return -EAGAIN;
+			}
+			if (!deps->has_geom || (s32)(seq - deps->geom) > 0) {
+				deps->geom = seq;
+				deps->has_geom = true;
+			}
+		} else if (engine == APPLE_ENGINE_FRAG) {
+			if ((s32)(seq - apple->frag_seq) > 0) {
+				*wait_fence = dma_fence_get(f);
+				return -EAGAIN;
+			}
+			if (!deps->has_frag || (s32)(seq - deps->frag) > 0) {
+				deps->frag = seq;
+				deps->has_frag = true;
+			}
+		} else {
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+	}
+
+	return 0;
 }
 
 /**
@@ -2322,8 +3139,9 @@ int pvr_apple_job_add_deps(struct pvr_job *job)
 void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
-	bool joint = apple->chip->scenes > 1 || (apple->chip->joint && apple->chip->joint(apple));
-	struct dma_fence **last, *old;
+	struct pvr_apple_vm_scenes *vs;
+	bool joint = pvr_apple_chip_is_joint(apple);
+	struct dma_fence **last, *old, *vm_old = NULL;
 
 	job->apple_armed = ktime_get();	/* statistics: pvr_apple_job_ran() */
 
@@ -2336,16 +3154,48 @@ void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished)
 	/* The firmware orders a fragment job after its geometry job itself */
 	if (joint && job->type == DRM_PVR_JOB_TYPE_GEOMETRY)
 		finished = &job->base.s_fence->scheduled;
+	/* A VM's own history is kept only once the dispatch gate is in use */
+	vs = READ_ONCE(apple->fair_engaged) ?
+	     xa_load(&apple->vm_scenes, (unsigned long)job->ctx->vm_ctx) : NULL;
 	spin_lock_irq(&apple->fence_lock);
 	old = *last;
 	*last = dma_fence_get(finished);
 	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
+		if (joint) {
+			struct dma_fence *oldest = apple->frag_hist[PVR_APPLE_FRAG_HIST - 1];
+			unsigned int i;
+
+			for (i = PVR_APPLE_FRAG_HIST - 1; i; i--) {
+				apple->frag_hist[i] = apple->frag_hist[i - 1];
+				apple->frag_hist_vm[i] = apple->frag_hist_vm[i - 1];
+			}
+			apple->frag_hist[0] = old;
+			apple->frag_hist_vm[0] = apple->last_frag_vm;
+			old = oldest;
+		}
 		apple->last_frag_vm = job->ctx->vm_ctx;
-		if (joint)
-			swap(old, apple->prev_frag);
+	}
+	if (vs) {
+		if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY) {
+			vm_old = vs->last_geom;
+			vs->last_geom = dma_fence_get(finished);
+		} else {
+			vm_old = vs->last_frag;
+			vs->last_frag = dma_fence_get(finished);
+			if (joint) {
+				struct dma_fence *oldest = vs->frag_hist[PVR_APPLE_FRAG_HIST - 1];
+				unsigned int i;
+
+				for (i = PVR_APPLE_FRAG_HIST - 1; i; i--)
+					vs->frag_hist[i] = vs->frag_hist[i - 1];
+				vs->frag_hist[0] = vm_old;
+				vm_old = oldest;
+			}
+		}
 	}
 	spin_unlock_irq(&apple->fence_lock);
 	dma_fence_put(old);
+	dma_fence_put(vm_old);
 }
 
 /**
@@ -2362,7 +3212,17 @@ void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished)
 int pvr_apple_vm_init(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
+	struct pvr_apple_vm_scenes *vs;
 	int err;
+
+	vs = kzalloc(sizeof(*vs), GFP_KERNEL);
+	if (!vs)
+		return -ENOMEM;
+	err = xa_err(xa_store(&apple->vm_scenes, (unsigned long)vm_ctx, vs, GFP_KERNEL));
+	if (err) {
+		kfree(vs);
+		return err;
+	}
 
 	err = pvr_vm_map_reserved(vm_ctx, apple->data.obj, PVR_APPLE_GPU_DATA,
 				  PVR_APPLE_GPU_DATA_SIZE);
@@ -2370,6 +3230,10 @@ int pvr_apple_vm_init(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
 		err = pvr_vm_map_reserved(vm_ctx, apple->zero_obj, 0, PVR_DEVICE_PAGE_SIZE);
 	if (!err && apple->chip->vm_init)
 		err = apple->chip->vm_init(apple, vm_ctx);
+	if (err) {
+		xa_erase(&apple->vm_scenes, (unsigned long)vm_ctx);
+		kfree(vs);
+	}
 	return err;
 }
 
@@ -2697,6 +3561,7 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 	mutex_unlock(&apple->submit_lock);
 	hrtimer_cancel(&apple->poll_timer);
 	cancel_delayed_work_sync(&apple->poll_work);
+	cancel_delayed_work_sync(&apple->gate_work);
 	pvr_apple_forget_scenes(apple);
 	pvr_apple_cancel_fences(apple, -ENODEV);
 	/* the interrupt is off now; a check its thread runs reads the rings */
@@ -2713,6 +3578,16 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 	}
 	if (apple->chip->fini)
 		apple->chip->fini(apple);
+	{
+		struct pvr_apple_vm_scenes *vs;
+		unsigned long idx;
+
+		xa_for_each(&apple->vm_scenes, idx, vs) {
+			pvr_apple_vm_scenes_clear_locked(vs);
+			kfree(vs);
+		}
+		xa_destroy(&apple->vm_scenes);
+	}
 }
 
 /*
