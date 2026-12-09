@@ -137,6 +137,13 @@ struct sftl_geometry {
 	 * name at boot and reuses them for data.
 	 */
 	bool stale_context_role;
+	/*
+	 * 12H321's block scan (s_btoc_read, 0x80dcf0f8) takes a journal
+	 * record by its type and LBA alone: type 1 or 2, an LBA below the
+	 * logical page count or a token. The subtype and the user word are
+	 * not looked at; the user word only feeds the block's statistics.
+	 */
+	bool type_lba_records;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -239,6 +246,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.equal_sequences = true,
 	.torn_in_place = true,
 	.stale_context_role = true,
+	.type_lba_records = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -1680,6 +1688,14 @@ static bool sftl_journal_meta(const struct apple_sftl *sftl, const u8 *meta)
 {
 	u64 sequence = sftl_sequence(meta);
 
+	if (sftl->geo->type_lba_records) {
+		u32 key = get_unaligned_le32(meta + 8);
+
+		return sftl_erased(meta, SFTL_META) ||
+			((meta[0] == 1 || meta[0] == 2) &&
+			 (key < sftl->geo->lpages || key >= SFTL_PAD));
+	}
+
 	/* Native subtype-1 data covered by the checkpoint can retain an
 	 * earlier user epoch. On 16 GB media allow the same shape in replay:
 	 * a move has a new sequence but can retain the original user epoch.
@@ -2052,8 +2068,18 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				ret = SFTL_EBADMSG;
 			records = !ret && !erased && sftl->oob[0] != 0x1c;
 			for (chunk = 0; records && chunk < sftl->lpp; chunk++)
-				if (!sftl_journal_meta(sftl, sftl->oob + chunk * SFTL_META))
+				if (!sftl_journal_meta(sftl, sftl->oob + chunk * SFTL_META)) {
+					static unsigned int logged;
+
+					if (logged++ < 24)
+						pr_err("apple-sftl diag: journal block %u pos %u chunk %u meta %16ph (head %16ph, checkpoint %llu)\n",
+						       block, position, chunk, sftl->oob + chunk * SFTL_META,
+						       head, sftl->checkpoint_sequence);
 					ret = SFTL_EBADMSG;
+				}
+			if (ret == -EBADMSG && !records && !erased)
+				pr_err("apple-sftl diag: journal block %u pos %u unreadable or torn (oob %16ph)\n",
+				       block, position, sftl->oob);
 			/* Nothing may follow a torn page in its block. */
 			if (torn && (ret || !erased)) {
 				ret = SFTL_EBADMSG;
@@ -2126,8 +2152,12 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		if (sftl->geo->equal_sequences && prev &&
 		    sequence == (prev->stamp & SFTL_SEQUENCE))
 			sftl->nr_equal++;
-		else if (sequence != expected++)
+		else if (sequence != expected++) {
+			pr_err("apple-sftl diag: replay gap at record %u of %u: expected %llu, found %llu (key %08x address %u kind %02x)\n",
+			       i, journal->count, expected - 1, sequence, record->key, record->address,
+			       sftl_kind(record));
 			goto out;
+		}
 		/* Context and summary chunks, and padding, map nothing. */
 		if (sftl_kind(record) == 0x1f || sftl_kind(record) == 0x1c ||
 		    record->key == SFTL_PAD)
