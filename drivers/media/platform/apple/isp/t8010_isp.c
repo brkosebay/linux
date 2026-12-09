@@ -28,7 +28,8 @@
  * The A9 (S8000/S8003, "H8" ISP, version 5) runs a 32-bit firmware of the
  * A8's generation through the same handshake, rings and commands. Its DART
  * sits lower in the window, its PMU gates are the A8's, it has two
- * reference clocks and three rails, and it needs three writes before its
+ * reference clocks and three rails (four on the iPad 5, with its focus
+ * actuator's), and it needs three writes before its
  * CPU starts. Its buffer pools follow the A8's numbering, per channel, and
  * it streams with the A8's setup. Its cameras (rear channel 0, front
  * channel 1) are V4L2 devices too, NV12 at the firmware's rate, with the
@@ -2127,6 +2128,27 @@ static const struct isp_mode isp_s8000_se_front_modes[] = {
 	S8000_FRONT(1280, 960, 0, 1280, 960, 192, 32),
 	S8000_FRONT(1024, 768, 0, 1280, 960, 192, 32),
 	S8000_FRONT(640, 480, 0, 1280, 960, 192, 32),
+};
+
+/*
+ * The iPad 5 (J71s and J71t, platform 0x23; J72s and J72t, 0x24): the iPad
+ * 7's sensors, an 8 MP rear (sensor 0x229) and the SE's 1.2 MP front
+ * (OV9762), as iPadOS 16.7.10's CameraSetup.plist names them. The rear's
+ * presets in this firmware: 0 3272x2456, 1 3272x1844 and 4 1288x728 at
+ * 30 fps, 2 1636x924 binned at 120 and 3 1636x1228 binned at 30. The sizes take
+ * iPadOS's sensor formats (AVCaptureSession.plist): video from preset 1,
+ * 4:3 and the full 8 MP from preset 0. The front has the SE's presets.
+ */
+#define S8000_IPAD5_169(w, h)	\
+	{ w, h, 1, 30, 224, 80, .crop_w = 3272, .crop_h = 1844 }
+#define S8000_IPAD5_43(w, h)	\
+	{ w, h, 0, 30, 288, 112, .crop_w = 3272, .crop_h = 2456 }
+
+static const struct isp_mode isp_s8000_ipad5_rear_modes[] = {
+	S8000_IPAD5_169(1920, 1080), S8000_IPAD5_169(1280, 720), S8000_IPAD5_169(1024, 576),
+	S8000_IPAD5_169(640, 360),
+	S8000_IPAD5_43(1600, 1200), S8000_IPAD5_43(1024, 768), S8000_IPAD5_43(640, 480),
+	S8000_IPAD5_43(3264, 2448),
 };
 
 /*
@@ -4656,7 +4678,12 @@ static const u32 isp_s8000_pmu_gates[] = {
 	0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40,
 	0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64,
 };
-static const char * const isp_s8000_rails[] = { "cam-avdd", "cam-avdd2", "cam0" };
+/*
+ * The sensors' rails, then the focus actuator's, in the order iOS's
+ * power_on_hardware enables them. Only the iPad 5 has a focus supply of its
+ * own (ADT focus_ldo); the phones get a dummy.
+ */
+static const char * const isp_s8000_rails[] = { "cam-avdd", "cam-avdd2", "cam0", "focus" };
 /* iOS's version 5 path (AppleH6CamIn) */
 static const struct isp_reg_val isp_s8000_pre_boot[] = {
 	{ 0x20, 0x80550034 }, { 0x10080c, 0x60000001 }, { 0x100040, 0x000f0401 },
@@ -4682,7 +4709,21 @@ static const struct isp_cam isp_s8000_se_cams[] = {
 	  .n_modes = ARRAY_SIZE(isp_s8000_se_front_modes) },
 };
 
+/* the iPad 5: wired as the phones (ADT isp), no flash */
+static const struct isp_cam isp_s8000_ipad5_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .af = true,
+	  .modes = isp_s8000_ipad5_rear_modes,
+	  .n_modes = ARRAY_SIZE(isp_s8000_ipad5_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2,
+	  .front = true,
+	  .modes = isp_s8000_se_front_modes,
+	  .n_modes = ARRAY_SIZE(isp_s8000_se_front_modes) },
+};
+
 static const struct isp_board isp_s8000_boards[] = {
+	{ 0x23, isp_s8000_ipad5_cams, ARRAY_SIZE(isp_s8000_ipad5_cams) },
+	{ 0x24, isp_s8000_ipad5_cams, ARRAY_SIZE(isp_s8000_ipad5_cams) },	/* cellular */
 	{ 0x84, isp_s8000_se_cams, ARRAY_SIZE(isp_s8000_se_cams) },
 };
 
