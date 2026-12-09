@@ -537,3 +537,76 @@
 			      <&pmu_adc 0x61>, <&pmu_adc 0x58>, <&pmu_adc 0x59>;
 	};
 };
+
+/*
+ * The cameras (ADT isp, the same on all four iPad 5 boards; the .dts files
+ * set the platform id): rear 8 MP on channel 0 (shutdown GPIO 48, clock pad
+ * 49, reference clock 0), front 1.2 MP on channel 1 (GPIO 52, pad 53,
+ * reference clock 1), no flash. Rails: cam_avdd_ldo pmuL(0x20c), cam_dvdd_gpio
+ * AP GPIO 111, cam0_ldo pmuL(0x208) and the focus actuator's focus_ldo
+ * pmuL(0x30a). iPadOS's AppleH6CamIn switches cam_dvdd_gpio where the phones'
+ * cam_avdd_gpio goes, between the analog LDOs and cam0, so it is the second
+ * sensor supply here as well; it enables focus_ldo after the sensor rails.
+ */
+/ {
+	cam_dvdd: regulator-cam-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-dvdd";
+		gpio = <&pinctrl_ap 111 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&d2365_pmic {
+	cam_avdd: regulator-cam-avdd {
+		compatible = "apple,angel-cam-avdd-regulator";
+		regulator-name = "cam-avdd";
+	};
+
+	cam_focus: regulator-cam-focus {
+		compatible = "apple,angel-cam-focus-regulator";
+		regulator-name = "cam-focus";
+	};
+
+	cam0: regulator-cam0 {
+		compatible = "apple,angel-cam0-regulator";
+		regulator-name = "cam0";
+	};
+};
+
+&pinctrl_ap {
+	/* ADT isp function-sensor_extclk and _extclk2 */
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(49, 0)>,
+			 <APPLE_PINMUX(53, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(49, 1)>,
+			 <APPLE_PINMUX(53, 1)>;
+	};
+
+	isp_refclk_f2: isp-refclk-f2-pins {
+		pinmux = <APPLE_PINMUX(49, 2)>,
+			 <APPLE_PINMUX(53, 2)>;
+	};
+};
+
+&isp {
+	cam-avdd-supply = <&cam_avdd>;
+	cam-avdd2-supply = <&cam_dvdd>;
+	cam0-supply = <&cam0>;
+	focus-supply = <&cam_focus>;
+	rear-shutdown-gpios = <&pinctrl_ap 48 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 52 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-s8000.bin";
+	status = "okay";
+};
+
+&dart_isp {
+	status = "okay";
+};

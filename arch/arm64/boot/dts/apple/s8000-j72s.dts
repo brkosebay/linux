@@ -22,3 +22,8 @@
 &wifi {
 	brcm,board-type = "apple,fearb";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x24>;
+};
