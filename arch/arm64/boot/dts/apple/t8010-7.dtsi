@@ -56,10 +56,18 @@
 		regulator-name = "home-vdd";
 		gpio = <&pinctrl_aop 25 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+		/* Disabled with i2c-home: unclaimed, it would pull pad 25 low. */
+		status = "disabled";
 	};
 
+	/*
+	 * Disabled, with home_vdd: the AOP firmware samples the same AD7149
+	 * for its Home button service (aop_button, aop_turtle below), so only
+	 * one of the two may drive pads 9, 10 and 25.
+	 */
 	i2c-home {
 		compatible = "i2c-gpio";
+		status = "disabled";
 		sda-gpios = <&pinctrl_aop 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 		scl-gpios = <&pinctrl_aop 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 		i2c-gpio,delay-us = <5>;
