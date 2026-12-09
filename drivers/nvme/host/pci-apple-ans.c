@@ -103,6 +103,8 @@ static const struct apple_ans_host apple_ans_host_s8003 = {
 static const struct apple_ans_host apple_ans_host_t8010 = {
 	.l1ss_ctl1 = APPLE_ANS_L1SS_CTL1_T8010,
 	.sleep_stop = true,
+	/* d101: the same seven namespaces as j71t, NSID 1 is data */
+	.protect_system_ns = true,
 };
 
 /*
