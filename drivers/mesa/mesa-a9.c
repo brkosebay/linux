@@ -612,6 +612,9 @@ struct mesa_a9_bio {
 	u8 nonce[SEP_BIO_NONCE_LEN];
 	u8 token_nonce[SEP_BIO_NONCE_LEN];
 	u8 token_identity[SEP_BIO_UUID_LEN];
+	/* Shared mode: what the keystore gave for the passcode, until it is sent */
+	u8 enrol_token[SEP_BIO_A9_AUTH_TOKEN_LEN];
+	bool enrol_shared;
 	u64 minted_mono, minted_boot;
 	u64 generation;
 	bool news;
@@ -2840,7 +2843,8 @@ static void mesa_bio_touch(struct mesa_a9 *mesa)
  * deleting or saving would seal them to keys iOS does not have, so each such
  * path ends here, before anything is sent to sepOS.  Logged once per path.
  * A delete and the save after it pass while the sep-bio file is in write-back
- * mode: its holder writes the result into the files of iOS.
+ * mode: its holder writes the result into the files of iOS.  So does the one
+ * enrolment that the file may start there, with a token for iOS's passcode.
  */
 #define mesa_a9_shared_refused(mesa, what)				\
 ({									\
@@ -2852,7 +2856,8 @@ static void mesa_bio_touch(struct mesa_a9 *mesa)
 	__shared;							\
 })
 
-static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
+static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
+				 const u8 *token)
 {
 	static const u8 no_catacomb[4] = { 0xff, 0xff, 0xff, 0xff };
 	u8 record[MESA_A9_MATCH_MODE_LEN] = { };
@@ -2861,7 +2866,8 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	unsigned int i, idle = 0;
 	int ret;
 
-	if (mesa_a9_shared_refused(mesa, "enrol"))
+	if (!(token && apple_sep_a9_bio_enrolling()) &&
+	    mesa_a9_shared_refused(mesa, "enrol"))
 		return -EPERM;
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
@@ -2881,7 +2887,8 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
 	if (ret)
 		goto out;
-	if (!mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
+	/* Never beside the fingers of iOS: it would start an empty record */
+	if (!token && !mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
 	    !mesa->bio.user_loaded && !mesa->bio.ids.count) {
 		ret = mesa_a9_sbio_xfer(0x2d, no_catacomb, sizeof(no_catacomb),
 					NULL, 0, &out_len, &status);
@@ -2894,10 +2901,16 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 	}
 	put_unaligned_le32(MESA_A9_USER_ID, record + 4);
 	put_unaligned_le32(1, record + 8);	/* auth-token form, length 0 */
+	if (token) {
+		/* A keybag with a passcode wants the keystore's token for it */
+		put_unaligned_le32(SEP_BIO_A9_AUTH_TOKEN_LEN, record + 12);
+		memcpy(record + 16, token, SEP_BIO_A9_AUTH_TOKEN_LEN);
+	}
 	out_len = 0;
 	status = 0;
 	ret = mesa_a9_sbio_xfer(0x03, record, sizeof(record), NULL, 0,
 				&out_len, &status);
+	memzero_explicit(record, sizeof(record));
 	if (ret) {
 		mesa->enroll_failed_cmd = 0x03;
 		mesa->enroll_sep_status = status;
@@ -3014,11 +3027,20 @@ static void mesa_bio_clear_op(struct mesa_a9_bio *bio)
 	memzero_explicit(bio->nonce, sizeof(bio->nonce));
 	memzero_explicit(bio->token_nonce, sizeof(bio->token_nonce));
 	memset(bio->token_identity, 0, sizeof(bio->token_identity));
+	memzero_explicit(bio->enrol_token, sizeof(bio->enrol_token));
+	bio->enrol_shared = false;
 	memset(bio->label, 0, sizeof(bio->label));
 	WRITE_ONCE(bio->news, false);
 }
 
-static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce)
+/* @token: an enrolment beside the fingers of iOS, which may be five */
+static u32 mesa_bio_enrol_max(const u8 *token)
+{
+	return token ? SEP_BIO_A9_CAPACITY : MESA_A9_BIO_ENROL_MAX;
+}
+
+static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce,
+			  const u8 *token)
 {
 	struct mesa_a9_bio *bio = &mesa->bio;
 	int ret = 0;
@@ -3028,12 +3050,23 @@ static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce
 		ret = -EBUSY;
 	else if (!mesa_bio_present(mesa) || READ_ONCE(bio->needs_recovery))
 		ret = -ENODEV;
-	else if (label && bio->ids.count >= MESA_A9_BIO_ENROL_MAX)
+	else if (label && bio->ids.count >= mesa_bio_enrol_max(token))
 		ret = -ENOSPC;
+	/*
+	 * The first template of a user also binds the keybag, and a user
+	 * without a record gets an empty one: not with the keybag of iOS.
+	 */
+	else if (token && !(bio->global_loaded && bio->user_loaded &&
+			    bio->ids.count))
+		ret = -ENODATA;
 	if (ret)
 		goto out;
 	mesa_bio_clear_op(bio);
 	WRITE_ONCE(bio->cancel, false);
+	if (token) {
+		memcpy(bio->enrol_token, token, sizeof(bio->enrol_token));
+		bio->enrol_shared = true;
+	}
 	if (label) {
 		memcpy(bio->label, label, sizeof(bio->label));
 		bio->enrol.state = SEP_BIO_STATE_PENDING;
@@ -3062,12 +3095,26 @@ static int mesa_bio_enrol(void *priv, const struct sep_bio_enrol_start *req)
 	/* Here, so that the ioctl fails and not the worker behind it. */
 	if (mesa_a9_shared_refused((struct mesa_a9 *)priv, "enrol start"))
 		return -EPERM;
-	return mesa_bio_start(priv, req->label, NULL);
+	return mesa_bio_start(priv, req->label, NULL, NULL);
+}
+
+/*
+ * The enrolment of write-back: the misc layer lets it through at its step of
+ * that mode only, and holds its lock from that check to the end of this.
+ */
+static int mesa_bio_enrol_token(void *priv,
+				const struct sep_bio_a9_enrol_start *req)
+{
+	if (!apple_sep_a9_bio_enrolling()) {
+		mesa_a9_shared_refused((struct mesa_a9 *)priv, "enrol start");
+		return -EPERM;
+	}
+	return mesa_bio_start(priv, req->label, NULL, req->token);
 }
 
 static int mesa_bio_verify(void *priv, const struct sep_bio_verify_start *req)
 {
-	return mesa_bio_start(priv, NULL, req->nonce);
+	return mesa_bio_start(priv, NULL, req->nonce, NULL);
 }
 
 /* Both the SEP user and its per-finger UUID must match the local index. */
@@ -3129,11 +3176,17 @@ static void mesa_bio_work(struct work_struct *work)
 {
 	struct mesa_a9_bio *bio = container_of(work, struct mesa_a9_bio, work);
 	struct mesa_a9 *mesa = container_of(bio, struct mesa_a9, bio);
-	bool enrol, stored = false, dirty = false;
+	bool enrol, stored = false, dirty = false, shared;
+	u8 token[SEP_BIO_A9_AUTH_TOKEN_LEN];
 	int ret;
 
 	mutex_lock(&mesa->lock);
 	enrol = bio->enrol.state != SEP_BIO_STATE_IDLE;
+	mutex_lock(&bio->lock);
+	shared = enrol && bio->enrol_shared;
+	memcpy(token, bio->enrol_token, sizeof(token));
+	memzero_explicit(bio->enrol_token, sizeof(bio->enrol_token));
+	mutex_unlock(&bio->lock);
 	bio->capturing = true;
 	if (READ_ONCE(bio->cancel))
 		ret = -ECANCELED;
@@ -3141,17 +3194,19 @@ static void mesa_bio_work(struct work_struct *work)
 		ret = -ENODEV;
 	else if (bio->restoring)
 		ret = -EBUSY;
-	else if (enrol && bio->ids.count >= MESA_A9_BIO_ENROL_MAX)
+	else if (enrol &&
+		 bio->ids.count >= mesa_bio_enrol_max(shared ? token : NULL))
 		ret = -ENOSPC;
 	else if (enrol) {
 		mesa->enroll_complete = false;
-		ret = mesa_a9_enroll_locked(mesa, 0);
+		ret = mesa_a9_enroll_locked(mesa, 0, shared ? token : NULL);
 		stored = mesa->enroll_complete;
 	} else {
 		ret = mesa_a9_capture_once_locked(mesa, 1, true);
 		if (READ_ONCE(bio->cancel) && mesa_a9_match_cancel_locked(mesa))
 			WRITE_ONCE(bio->needs_recovery, true);
 	}
+	memzero_explicit(token, sizeof(token));
 	bio->capturing = false;
 	mutex_lock(&bio->lock);
 	if (enrol) {
@@ -3168,6 +3223,9 @@ static void mesa_bio_work(struct work_struct *work)
 		}
 		if (!ret && !dirty)
 			ret = -EPROTO;
+		/* Before the caller can see the end and ask for the save */
+		if (shared)
+			apple_sep_a9_bio_enrol_done(!ret);
 		bio->enrol.guidance = SEP_BIO_GUIDANCE_NONE;
 		bio->enrol.status = 0;
 		if (ret) {
@@ -3507,6 +3565,7 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 	.delete = mesa_bio_delete,
 	.blob = mesa_bio_blob,
 	.identities = mesa_bio_identities,
+	.enrol_token = mesa_bio_enrol_token,
 };
 
 static ssize_t mesa_a9_enroll_write(struct file *file,
@@ -3525,7 +3584,7 @@ static ssize_t mesa_a9_enroll_write(struct file *file,
 		return -EINVAL;
 
 	mutex_lock(&mesa->lock);
-	ret = mesa_a9_enroll_locked(mesa, touches);
+	ret = mesa_a9_enroll_locked(mesa, touches, NULL);
 	if (!ret && mesa->enroll_complete) {
 		mutex_lock(&mesa->bio.lock);
 		mesa_bio_record(mesa, NULL);
