@@ -27,3 +27,8 @@
 &sep {
 	compatible = "apple,s8003-sep", "apple,s8000-sep";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x24>;
+};

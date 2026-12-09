@@ -66,3 +66,8 @@
 	memory-region = <&sep_root>, <&sep_tz0>;
 	memory-region-names = "root", "tz0";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x23>;
+};
