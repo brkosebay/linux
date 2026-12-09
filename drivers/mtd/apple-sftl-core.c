@@ -891,6 +891,9 @@ static int sftl_vfl_index(struct apple_sftl *sftl, struct sftl_vfl_scan *scan)
 					return SFTL_EBADMSG;
 			}
 			if (slot->copies != 0xf) {
+				dev_info(sftl->ppn->dev,
+					 "diag vfl degraded A (partial copies): group %u page %u age %08x tag %02x copies %x\n",
+					 group, page, slot->age, slot->tag, slot->copies);
 				sftl->vfl_degraded = true;
 				continue;
 			}
@@ -902,9 +905,38 @@ static int sftl_vfl_index(struct apple_sftl *sftl, struct sftl_vfl_scan *scan)
 				source->page = page;
 			}
 		}
-		if (scan->slots[group][0].copies != 0xf)
+		{
+			unsigned int used = 0, last = 0, headers = 0;
+
+			for (page = 0; page < sftl->geo->vfl_pages; page++)
+				if (scan->slots[group][page].copies) {
+					used++;
+					last = page;
+					if (scan->slots[group][page].tag == SFTL_VFL_HEADER)
+						headers++;
+				}
+			dev_info(sftl->ppn->dev,
+				 "diag vfl group %u: members %u/%u %u/%u %u/%u %u/%u (block/lane), page0 age %08x tag %02x copies %x, %u pages used (last %u, age %08x tag %02x), %u headers\n",
+				 group,
+				 source->members[group * 4].block, source->members[group * 4].lane,
+				 source->members[group * 4 + 1].block, source->members[group * 4 + 1].lane,
+				 source->members[group * 4 + 2].block, source->members[group * 4 + 2].lane,
+				 source->members[group * 4 + 3].block, source->members[group * 4 + 3].lane,
+				 scan->slots[group][0].age, scan->slots[group][0].tag,
+				 scan->slots[group][0].copies, used, last,
+				 scan->slots[group][last].age, scan->slots[group][last].tag, headers);
+		}
+		if (scan->slots[group][0].copies != 0xf) {
+			dev_info(sftl->ppn->dev,
+				 "diag vfl degraded B (bank page 0 not on all copies): group %u page 0 age %08x tag %02x copies %x\n",
+				 group, scan->slots[group][0].age, scan->slots[group][0].tag,
+				 scan->slots[group][0].copies);
 			sftl->vfl_degraded = true;
+		}
 	}
+	if (have_checkpoint)
+		dev_info(sftl->ppn->dev, "diag vfl source: group %u page %u age %08x\n",
+			 source->group, source->page, source->age);
 	return have_checkpoint ? 0 : SFTL_EBADMSG;
 }
 
@@ -998,6 +1030,10 @@ static int sftl_vfl_check_tail(struct apple_sftl *sftl, struct sftl_vfl_scan *sc
 				continue;
 			if (slot->age == source->age)
 				return SFTL_EBADMSG;
+			dev_info(sftl->ppn->dev,
+				 "diag vfl degraded C (newer than the source): group %u page %u age %08x tag %02x copies %x; source group %u page %u age %08x\n",
+				 group, page, slot->age, slot->tag, slot->copies,
+				 source->group, source->page, source->age);
 			sftl->vfl_degraded = true;
 			if (slot->tag != SFTL_VFL_HEADER) {
 				ret = sftl_vfl_same_table(sftl, scan, refs[slot->tag], group, page);
@@ -1046,8 +1082,14 @@ static int sftl_vfl(struct apple_sftl *sftl)
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
 		u16 ref = refs[lane];
 
-		if (!source->page && (ref >> 15) != source->group)
+		dev_info(sftl->ppn->dev, "diag vfl lane %u ref %04x (group %u page %u)\n",
+			 lane, ref, ref >> 15, ref & 0x7fff);
+		if (!source->page && (ref >> 15) != source->group) {
+			dev_info(sftl->ppn->dev,
+				 "diag vfl degraded D (page-0 source, lane table in other group): lane %u ref %04x source group %u\n",
+				 lane, ref, source->group);
 			sftl->vfl_degraded = true;
+		}
 		ret = sftl_vfl_reread(sftl, scan, ref >> 15, ref & 0x7fff);
 		if (ret)
 			goto out;
