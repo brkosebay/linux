@@ -9,6 +9,7 @@
 #include <linux/vmalloc.h>
 
 #include "apple-sftl-vfl.h"
+#include "apple-sftl-diag.h"
 
 #define VFL_LANES	16
 #define VFL_COPIES	4
@@ -57,7 +58,7 @@ static int vfl_read_copies(struct vfl_rotation *r, unsigned int group,
 		if (ret)
 			return ret;
 		if (i && memcmp(out, &r->other, sizeof(*out)))
-			return -EBADMSG;
+			return SFTL_EBADMSG;
 	}
 	return 0;
 }
@@ -145,7 +146,7 @@ static int vfl_source_pages(struct vfl_rotation *r)
 		if (ret)
 			return ret;
 		if (!vfl_tag_matches(&r->tables[lane], lane, s->age + (s->page - page)))
-			return -EBADMSG;
+			return SFTL_EBADMSG;
 	}
 	/* A full bank can end with a table update after its last global save. */
 	for (page = s->page + 1; page < VFL_PAGES; page++) {
@@ -189,7 +190,7 @@ static int vfl_check_target(struct vfl_rotation *r)
 		    (lane == VFL_GLOBAL && !vfl_members_match(s, r->first.data)) ||
 		    first_age < page || first_age - page <= s->age + s->page ||
 		    !vfl_tag_matches(&r->first, lane, first_age - page))
-			return -EBADMSG;
+			return SFTL_EBADMSG;
 	}
 	return 0;
 }
@@ -208,7 +209,7 @@ static int vfl_erase_target(struct vfl_rotation *r)
 			if (ret)
 				return ret;
 			if (memchr_inv(&r->first, 0xff, sizeof(r->first)))
-				return -EBADMSG;
+				return SFTL_EBADMSG;
 		}
 	}
 	return 0;
@@ -230,7 +231,7 @@ static int vfl_program(struct vfl_rotation *r, unsigned int page, struct vfl_pag
 		if (ret)
 			return ret;
 		if (memcmp(&r->first, p, sizeof(*p)))
-			return -EBADMSG;
+			return SFTL_EBADMSG;
 	}
 	return 0;
 }

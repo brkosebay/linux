@@ -24,6 +24,7 @@
 #include <linux/unaligned.h>
 
 #include "apple-sftl-lwvm.h"
+#include "apple-sftl-diag.h"
 
 #define LWVM_MEDIA_OFFSET	0x20
 #define LWVM_COUNT_OFFSET	0x28
@@ -114,7 +115,7 @@ int apple_sftl_lwvm_decode(const u8 *header, u64 media_bytes, struct apple_sftl_
 	if (!lwvm_crc_ok(header) ||
 	    get_unaligned_le64(header + LWVM_MEDIA_OFFSET) != media_bytes ||
 	    count < 1 || count > APPLE_SFTL_LWVM_MAX_PARTS)
-		return -EBADMSG;
+		return SFTL_EBADMSG;
 
 	memset(lwvm, 0, sizeof(*lwvm));
 	lwvm->media_bytes = media_bytes;
@@ -393,7 +394,7 @@ int apple_sftl_lwvm_foreign_chunks(const u8 *header, u64 media_bytes,
 	u32 count, k;
 
 	if (!foreign || !apple_sftl_lwvm_header_sound(header, media_bytes))
-		return -EBADMSG;
+		return SFTL_EBADMSG;
 	count = get_unaligned_le32(header + LWVM_COUNT_OFFSET);
 	/* Chunk 0 holds both header pages and belongs to no partition. */
 	for (k = 1; k < APPLE_SFTL_LWVM_CHUNKS; k++) {
