@@ -541,6 +541,14 @@ static int dwc2_driver_probe(struct platform_device *dev)
 	if (retval)
 		goto error;
 
+	if (of_property_read_bool(dev->dev.of_node, "wakeup-source")) {
+		retval = devm_device_init_wakeup(&dev->dev);
+		if (retval)
+			goto error;
+	} else if (hsotg->need_phy_for_wake) {
+		device_set_wakeup_capable(&dev->dev, true);
+	}
+
 	if (hsotg->params.activate_stm_id_vb_detection) {
 		u32 ggpio;
 
@@ -577,14 +585,6 @@ static int dwc2_driver_probe(struct platform_device *dev)
 			goto error_drd;
 		hsotg->gadget_enabled = 1;
 	}
-
-	/*
-	 * If we need PHY for wakeup we must be wakeup capable.
-	 * When we have a device that can wake without the PHY we
-	 * can adjust this condition.
-	 */
-	if (hsotg->need_phy_for_wake)
-		device_set_wakeup_capable(&dev->dev, true);
 
 	hsotg->reset_phy_on_wake =
 		of_property_read_bool(dev->dev.of_node,
@@ -652,8 +652,8 @@ error:
  * host has addressed, in L0 or bus-suspended in L2, is left as it is. The
  * controller and its PHY stay powered and the device stays connected, so the
  * host keeps the device configured and keeps its current grant. The
- * controller's interrupt is off while the system sleeps: the host sees NAKs,
- * and what it sent is handled on resume. Putting the controller and its PHY
+ * controller's interrupt can wake the system for host traffic. The pending
+ * events are handled on resume. Putting the controller and its PHY
  * on the wakeup path keeps their power domains on, for domains that stay on
  * for it (GENPD_FLAG_ACTIVE_WAKEUP).
  */
@@ -724,8 +724,16 @@ static int __maybe_unused dwc2_suspend(struct device *dev)
 	if (!dwc2->ll_hw_enabled)
 		return 0;
 
-	if (dwc2_keep_session_for_s2idle(dwc2))
-		return 0;
+	if (dwc2_keep_session_for_s2idle(dwc2)) {
+		if (device_may_wakeup(dev)) {
+			ret = enable_irq_wake(dwc2->irq);
+			if (ret) {
+				dwc2->session_kept_for_s2idle = 0;
+				dev_err(dev, "failed to arm USB wake IRQ: %d\n", ret);
+			}
+		}
+		return ret;
+	}
 
 	is_device_mode = dwc2_is_device_mode(dwc2);
 	if (is_device_mode)
@@ -807,8 +815,11 @@ static int __maybe_unused dwc2_resume(struct device *dev)
 	if (!dwc2->ll_hw_enabled)
 		return 0;
 
-	if (dwc2->session_kept_for_s2idle)
+	if (dwc2->session_kept_for_s2idle) {
+		if (device_may_wakeup(dev))
+			disable_irq_wake(dwc2->irq);
 		return dwc2_resume_kept_session(dwc2);
+	}
 
 	if (dwc2->phy_off_for_suspend && dwc2->ll_hw_enabled) {
 		ret = __dwc2_lowlevel_hw_enable(dwc2);
