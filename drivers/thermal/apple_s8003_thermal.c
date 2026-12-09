@@ -11,8 +11,7 @@
  *
  * Each sensor accumulates samples between a "start" (CTL0 set, bit 3) and a
  * "freeze" (CTL0 clear, bit 3). A read freezes the accumulator, reads the
- * result word (BK: bit 31 valid, signed Q6 degrees Celsius in the low bits),
- * the interval's hottest and coolest codes (BK1, Q6 in bits 31:16 and 15:0)
+ * result word (BK: bit 31 valid, signed Q6 degrees Celsius in the low bits)
  * and the sample count, and starts the next interval, as iOS's timer
  * callback does.
  *
@@ -31,9 +30,11 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
 
+#include "apple_s8003_thermal.h"
 #include "thermal_hwmon.h"
 
 #define S8003_CTL0_ENABLE	BIT(0)
@@ -57,8 +58,6 @@ enum s8003_page {
  * @ctl_set: CTL0 set register
  * @ctl_clear: CTL0 clear register
  * @bk: result register
- * @bk1: interval maximum (31:16) and minimum (15:0) register, or 0 if
- *	 the interval maximum is not used
  * @count: accumulated sample count
  * @sign_bit: sign bit of the Q6 value (14 for sensor-accuracy 2, else 15)
  */
@@ -67,7 +66,6 @@ struct s8003_sensor_desc {
 	u16 ctl_set;
 	u16 ctl_clear;
 	u16 bk;
-	u16 bk1;
 	u16 count;
 	u8 sign_bit;
 };
@@ -80,26 +78,27 @@ struct s8003_sensor_desc {
  * and is not exposed.
  */
 static const struct s8003_sensor_desc s8003_sensors[S8003_SENSORS] = {
-	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x01c, 0x024, 14 },
-	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x11c, 0x124, 14 },
-	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x028, 0x038, 15 },
-	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x068, 0x078, 15 },
-	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x228, 0x238, 15 },
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
 };
 
 /*
- * The T8010 offsets are the J171 (iPad 7) device tree's sensor-offset-*
- * properties: CTL0 set and clear and the sample count as on the A9, the
- * result (readBK) at 0x4000 + 0x10 per sensor, and its interval maximum and
- * minimum (readBK1) 4 bytes after it in the power manager page and 8 bytes
- * after it in the CPU complex page. SOC2 is left out as on the A9.
+ * The T8010 offsets are the J171 (iPad 7) and D101 (iPhone 7) device trees'
+ * sensor-offset-* properties: CTL0 set and clear and the sample count as on
+ * the A9, the result (readBK) at 0x4000 + 0x10 per sensor. iOS registers
+ * SOC2 with its die temperature controller on the A10, so it is exposed
+ * here for that controller; no device tree gives it a thermal zone.
  */
 static const struct s8003_sensor_desc t8010_sensors[S8003_SENSORS] = {
-	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x4004, 0x01c, 14 },
-	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x4014, 0x11c, 14 },
-	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x4008, 0x038, 15 },
-	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x4018, 0x078, 15 },
-	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x4028, 0x238, 15 },
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x01c, 14 },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x11c, 14 },
+	[2] = { S8003_PAGE_SOC, 0x200, 0x204, 0x4020, 0x21c, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x238, 15 },
 };
 
 /**
@@ -160,14 +159,12 @@ static int s8003_sample(struct s8003_sensor *s)
 {
 	const struct s8003_sensor_desc *d = s->desc;
 	struct s8003_thermal *priv = s->priv;
-	u32 ctl, bk, bk1 = 0, count;
-	int temp, max, min;
+	u32 ctl, bk, count;
+	int temp;
 
 	s8003_write(priv, d->page, d->ctl_clear, S8003_CTL0_ACCUMULATE);
 	ctl = s8003_read(priv, d->page, d->ctl_set);
 	bk = s8003_read(priv, d->page, d->bk);
-	if (d->bk1)
-		bk1 = s8003_read(priv, d->page, d->bk1);
 	count = s8003_read(priv, d->page, d->count);
 	s8003_write(priv, d->page, d->ctl_set, S8003_CTL0_ACCUMULATE);
 
@@ -177,20 +174,10 @@ static int s8003_sample(struct s8003_sensor *s)
 
 	temp = sign_extend32(bk, d->sign_bit) * 1000 / 64;
 	/*
-	 * Report the hottest code of the interval. Under load the CPU
-	 * sensors swing by 10 C and more within 100 ms, so the last code
-	 * alone often catches a dip, and a dip below the trip's hysteresis
-	 * makes step_wise release the CPUs while the die is still hot.
-	 * A new interval starts with BK1 at -25 C (max) and 125 C (min),
-	 * and BK1 can lag the count by one sample: use it only when the
-	 * pair is ordered, and never report less than the last code.
+	 * The last code, as iOS reports it: AppleT700XTempSensor_readQ6 reads
+	 * only sensor-offset-readBK. iOS publishes the interval maximum (BK1)
+	 * and average as separate "Max:"/"Avg:" sensors, not as the reading.
 	 */
-	if (d->bk1 && count >= 2) {
-		max = sign_extend32(bk1 >> 16, d->sign_bit) * 1000 / 64;
-		min = sign_extend32(bk1, d->sign_bit) * 1000 / 64;
-		if (min <= max && max > temp)
-			temp = max;
-	}
 	/*
 	 * Reject impossible codes; iOS substitutes 30 C instead. Except a
 	 * code above 150 C right after a reading of 100 C or more: that is
@@ -213,20 +200,26 @@ static int s8003_sample(struct s8003_sensor *s)
 	return 0;
 }
 
-static int s8003_get_temp(struct thermal_zone_device *tz, int *temp)
+/*
+ * Sample at most every S8003_MIN_INTERVAL_MS, or, for @fresh, also as soon
+ * as the sensor has converted since the last sample: the count register
+ * counts the conversions since the accumulator started, so a non-zero
+ * count means a newer code. A zero count leaves the accumulator alone, so a
+ * fast reader cannot keep restarting it before a conversion completes.
+ */
+static int s8003_read_temp(struct s8003_sensor *s, int *temp, bool fresh)
 {
-	struct s8003_sensor *s = thermal_zone_device_priv(tz);
+	const struct s8003_sensor_desc *d = s->desc;
+	unsigned long interval = msecs_to_jiffies(S8003_MIN_INTERVAL_MS);
 	int ret = 0;
 
 	mutex_lock(&s->lock);
-	if (!s->valid ||
-	    time_after_eq(jiffies, s->sampled +
-			  msecs_to_jiffies(S8003_MIN_INTERVAL_MS)))
+	if (!s->valid || time_after_eq(jiffies, s->sampled + interval) ||
+	    (fresh && s8003_read(s->priv, d->page, d->count)))
 		ret = s8003_sample(s);
 	/* A too-short interval keeps the previous sample if there is one. */
 	if (ret == -EAGAIN && s->valid &&
-	    time_before(jiffies, s->sampled +
-			2 * msecs_to_jiffies(S8003_MIN_INTERVAL_MS)))
+	    time_before(jiffies, s->sampled + 2 * interval))
 		ret = 0;
 	if (!ret)
 		*temp = s->temp;
@@ -234,6 +227,66 @@ static int s8003_get_temp(struct thermal_zone_device *tz, int *temp)
 
 	return ret;
 }
+
+static int s8003_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	return s8003_read_temp(thermal_zone_device_priv(tz), temp, false);
+}
+
+/**
+ * apple_s8003_thermal_get() - look up a sensor for the die temperature controller
+ * @consumer: the controller's device
+ * @spec: the sensor's thermal-sensors specifier
+ *
+ * Links @consumer to the sensor driver, so that it is unbound first.
+ *
+ * Return: the sensor, or an ERR_PTR(); -EPROBE_DEFER until the sensor
+ * driver has bound.
+ */
+struct s8003_sensor *apple_s8003_thermal_get(struct device *consumer,
+					     const struct of_phandle_args *spec)
+{
+	struct platform_device *pdev;
+	struct s8003_thermal *priv;
+	struct s8003_sensor *s;
+
+	if (spec->args_count != 1 || spec->args[0] >= S8003_SENSORS)
+		return ERR_PTR(-EINVAL);
+
+	pdev = of_find_device_by_node(spec->np);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+	if (!device_link_add(consumer, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		put_device(&pdev->dev);
+		return ERR_PTR(-EINVAL);
+	}
+	priv = platform_get_drvdata(pdev);
+	put_device(&pdev->dev);
+	if (!priv)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	s = &priv->sensor[spec->args[0]];
+	if (!s->desc)
+		return ERR_PTR(-ENODEV);
+	return s;
+}
+EXPORT_SYMBOL_GPL(apple_s8003_thermal_get);
+
+/**
+ * apple_s8003_thermal_read() - read a sensor's latest temperature
+ * @s: the sensor
+ * @temp: the temperature in millidegrees Celsius
+ *
+ * Samples the sensor again whenever it has converted since the last sample,
+ * else returns the last sample.
+ *
+ * Return: 0, or a negative error code if the sensor has no valid sample.
+ */
+int apple_s8003_thermal_read(struct s8003_sensor *s, int *temp)
+{
+	return s8003_read_temp(s, temp, true);
+}
+EXPORT_SYMBOL_GPL(apple_s8003_thermal_read);
 
 static const struct thermal_zone_device_ops s8003_thermal_ops = {
 	.get_temp = s8003_get_temp,
@@ -295,6 +348,7 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 				 i, ret);
 	}
 
+	platform_set_drvdata(pdev, priv);
 	return 0;
 }
 
