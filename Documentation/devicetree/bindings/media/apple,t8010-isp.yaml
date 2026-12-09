@@ -104,7 +104,7 @@ properties:
   apple,platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: the board's camera platform, which selects the firmware's
-      sensor setup (0x30 on the iPad mini 2, 0x1a on the iPhone 6 Plus, 0x2a on the iPhone 6, 0x38/0x39 on the iPad mini 4, 0x3b on the iPad Air 2, 0x88 on the iPhone 6s, 0x90 on
+      sensor setup (0x30 on the iPad mini 2, 0x1a on the iPhone 6 Plus, 0x2a on the iPhone 6, 0x38/0x39 on the iPad mini 4, 0x3b on the iPad Air 2, 0x88 on the iPhone 6s, 0x23/0x24 on the iPad 5, 0x90 on
       the iPhone 7, 0x91 on the iPhone 7 Plus, 0xa1 on the iPhone 8 Plus, 0x95/0x96/0x9c/0x9d on the A10X
       iPad Pro 2 models)
 
@@ -142,13 +142,22 @@ allOf:
             - const: sens1
         cam-avdd3-supply: false
         cam1-supply: false
-        focus-supply: false
         sphere-svdd-supply: false
         tele-shutdown-gpios: false
         iommus:
           maxItems: 4
         pmu-reset-gpios: false
         apple,telephoto: false
+  - if:
+      properties:
+        compatible:
+          enum:
+            - apple,s5l8960x-isp
+            - apple,t7000-isp
+            - apple,t7001-isp
+    then:
+      properties:
+        focus-supply: false
   - if:
       properties:
         compatible:
