@@ -3787,11 +3787,11 @@ static ssize_t mesa_a9_status_read(struct file *file, char __user *ubuf,
 				  mesa->last_status.flags9,
 				  mesa->last_status.flags11,
 				  mesa->last_status.context);
-		/* Every completed status read tears down even on SPI/setup/header
-		 * failure or a later copy_to_user fault. The saved text stays raw.
-		 */
-		mesa_a9_power_off_locked(mesa);
-		mesa->armed = false;
+		/* Only standalone polls own the rails, even on failure. */
+		if (!mesa->session_ready) {
+			mesa_a9_power_off_locked(mesa);
+			mesa->armed = false;
+		}
 	}
 
 	len = simple_read_from_buffer(ubuf, count, ppos, mesa->status_text,
