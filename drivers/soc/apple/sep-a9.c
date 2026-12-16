@@ -165,6 +165,12 @@ struct sep_soc_data {
 	 */
 	const struct sep_boot_ep *cap0_eps;
 	unsigned int cap0_n_eps;
+	/*
+	 * sbio keeps the fingers of its one user in a single catacomb: saved
+	 * with 0x56, sealed with the next key of its xART entry, and that key
+	 * is made the current one with 0x0d.  No 0x6c, 0x37 or 0x6d.
+	 */
+	bool bio_single_catacomb;
 };
 
 static const struct sep_soc_data sep_s800x = {
@@ -185,6 +191,7 @@ static const struct sep_soc_data sep_t8010 = {
 	.handoff = 0x5f0000ff, .dram_base = 0x800000000ULL, .alloc_root = true,
 	.cap0_eps = sep_t8010_cap0_eps,
 	.cap0_n_eps = ARRAY_SIZE(sep_t8010_cap0_eps),
+	.bio_single_catacomb = true,
 };
 
 /*
@@ -3956,6 +3963,11 @@ static bool sep_gl_save_refused(struct sep_a9 *sep)
  * state says so from before the worker is queued until the worker itself
  * reports the end, which is the one write without the lock.  In this mode
  * the first error ends write-back.
+ *
+ * Where sbio has a single catacomb (bio_single_catacomb) there is no global
+ * one and no remove in this mode: one enrolment, the save, then its confirm,
+ * which is the step that reaches the xART store there.  The file is written
+ * between the last two.
  */
 enum sep_bio_wb {
 	SEP_BIO_WB_OFF,
@@ -3992,9 +4004,29 @@ void apple_sep_a9_bio_enrol_done(bool stored)
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_bio_enrol_done);
 
+static bool sep_bio_single_catacomb(void)
+{
+	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
+
+	return sep && sep->soc->bio_single_catacomb;
+}
+
 /* The SBIO command that the armed file may send at this step, and no other. */
 static bool sep_bio_wb_allows(u8 command)
 {
+	if (sep_bio_single_catacomb()) {
+		/* Reached only by a file that is armed for an enrolment */
+		switch (READ_ONCE(bio_wb)) {
+		case SEP_BIO_WB_ENROLLING:
+			return command == 0x03 || command == 0x08;
+		case SEP_BIO_WB_ENROLLED:
+			return command == 0x56;
+		case SEP_BIO_WB_USER_PREPARED:
+			return command == 0x0d;
+		default:
+			return false;
+		}
+	}
 	switch (READ_ONCE(bio_wb)) {
 	case SEP_BIO_WB_ARMED:
 		return command == 0x57;
@@ -5914,6 +5946,9 @@ static int sep_bio_wb_arm(u32 on)
 		return -EROFS;
 	if (bio_wb != SEP_BIO_WB_OFF)
 		return -EALREADY;
+	/* A remove alone is not offered for a single catacomb */
+	if (on != 2 && sep_bio_single_catacomb())
+		return -EOPNOTSUPP;
 	bio_wb_enrol = on == 2;
 	WRITE_ONCE(bio_wb, SEP_BIO_WB_ARMED);
 	pr_info("sep-a9: shared write-back armed by %s[%d]%s\n", current->comm,
@@ -5933,6 +5968,35 @@ static int sep_bio_wb_step(unsigned int cmd, u32 kind, enum sep_bio_wb *next)
 	*next = now;
 	if (now == SEP_BIO_WB_OFF)
 		return 0;
+	if (sep_bio_single_catacomb()) {
+		switch (cmd) {
+		case SEP_BIO_DELETE_ALL:
+		case SEP_BIO_DELETE:
+			return -EPERM;
+		case SEP_BIO_A9_ENROL_START:
+			if (now != SEP_BIO_WB_ARMED)
+				return -EBADFD;
+			*next = SEP_BIO_WB_ENROLLING;
+			return 0;
+		case SEP_BIO_A9_CATACOMB_PREPARE:
+			if (kind == SEP_BIO_A9_GLOBAL ||
+			    now != SEP_BIO_WB_ENROLLED)
+				return -EBADFD;
+			*next = SEP_BIO_WB_USER_PREPARED;
+			return 0;
+		case SEP_BIO_A9_CATACOMB_CONFIRM:
+			if (kind == SEP_BIO_A9_GLOBAL ||
+			    now != SEP_BIO_WB_USER_PREPARED)
+				return -EBADFD;
+			/* sepOS would move to its next key with nowhere to save it. */
+			if (!sep_bio_store_writable())
+				return -EROFS;
+			*next = SEP_BIO_WB_OFF;
+			return 0;
+		default:
+			return 0;
+		}
+	}
 	switch (cmd) {
 	case SEP_BIO_DELETE_ALL:
 		return -EPERM;
