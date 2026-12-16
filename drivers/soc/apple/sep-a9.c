@@ -3928,6 +3928,17 @@ static int sep_xarm_debug_check(struct sep_a9 *sep, unsigned int ep, bool zero)
 	return 0;
 }
 
+/* True after a main SAVE of this boot was answered with an error. */
+static bool sep_gl_save_refused(struct sep_a9 *sep)
+{
+	bool refused;
+
+	mutex_lock(&sep->lock);
+	refused = sep->gl_save_refused;
+	mutex_unlock(&sep->lock);
+	return refused;
+}
+
 /*
  * Shared mode, write-back.  The fingers are those of iOS, but a caller that
  * also writes the result into the two catacomb files of iOS may delete one
@@ -4052,13 +4063,15 @@ static int sep_sbio_transfer(u8 command, const void *input, size_t input_len,
 	/*
 	 * The validated T8010 restore and write-back each open only their own
 	 * command here.  The generic path and the debug files keep the full
-	 * shared-store refusal.
+	 * shared-store refusal.  Write-back also stays closed after a refused
+	 * record save.
 	 */
 	if (t8010_catacomb_load)
 		ret = sep_gl_t8010_load_check(sep, ep);
+	else if (sep_bio_wb_allows(command))
+		ret = sep_gl_save_refused(sep) ? -EPERM : 0;
 	else
-		ret = sep_bio_wb_allows(command) ? 0 :
-		      sep_gl_shared_check(sep, ep, command);
+		ret = sep_gl_shared_check(sep, ep, command);
 	if (ret)
 		goto out;
 
