@@ -3786,13 +3786,20 @@ static void mesa_bio_loaded(struct mesa_a9 *mesa, bool global)
 }
 
 /*
- * The single-user catacomb has no DSID, nonce table or commit.
- * PREPARE exports the user blob; the global export is empty. CONFIRM is
- * local. LOAD accepts the empty global or imports the user's sealed blob.
+ * The single-user catacomb has no DSID or nonce table here.
+ * PREPARE exports the user blob; the global export is empty. LOAD accepts
+ * the empty global or imports the user's sealed blob.
+ *
+ * sbio seals the export with the next key of its xART entry and 0x0d makes
+ * that key the current one, with two saves to the store.  A load of such a
+ * blob does the same by itself, so CONFIRM stays local for a store of our
+ * own.  In write-back the store is the one of iOS and the caller writes the
+ * file of iOS between the two: there the user CONFIRM is 0x0d.
  */
 static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			   void *data, u32 *len)
 {
+	u32 capacity = *len;
 	size_t length;
 	u32 status;
 	int ret;
@@ -3803,15 +3810,20 @@ static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			*len = 0;
 			return 0;
 		}
-		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_MAX,
+		if (capacity < SEP_BIO_A9_BLOB_MAX || capacity > SEP_BIO_A9_LOAD_MAX)
+			return -EINVAL;
+		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, capacity,
 					&length, &status);
 		if (ret)
 			return ret;
-		if (length < 0x80 || length > SEP_BIO_A9_BLOB_MAX)
+		if (length < 0x80 || length > capacity)
 			return -EPROTO;
 		*len = length;
 		return 0;
 	case SEP_BIO_A9_CATACOMB_CONFIRM:
+		if (kind != SEP_BIO_A9_GLOBAL && apple_sep_a9_bio_writeback())
+			return mesa_a9_sbio_xfer(0x0d, NULL, 0, NULL, 0, &length,
+						 &status);
 		return 0;
 	case SEP_BIO_A9_CATACOMB_LOAD:
 		/* Reject malformed headers before 0x55 clears the live record. */
