@@ -2,7 +2,7 @@
 config APPLE_MESA_A9
 	# Built in only, like the SEP driver it depends on; module builds of
 	# the pair are not supported yet.
-	bool "Apple A9 Mesa sensor AP-side power and status transport"
+	bool "Apple A9 Touch ID (Mesa) sensor (EXPERIMENTAL)"
 	depends on SPI
 	depends on REGULATOR
 	depends on APPLE_SEP_A9
@@ -17,4 +17,11 @@ config APPLE_MESA_A9
 	  mesa_a9.enable=1 kernel parameter, and every sensor operation is an
 	  explicit debugfs write gated by CAP_SYS_RAWIO.
 
-	  Say Y here for Apple A9 iPads.
+	  This is experimental. It was tested on one model, the iPad 5
+	  (j71t) with iPadOS 16.7 installed: a finger enrolled in iPadOS is
+	  matched and one that is not enrolled is refused. The Secure
+	  Enclave does the matching; see APPLE_SEP_A9 for what that driver
+	  touches of the installed iOS and for its switches. The control
+	  interface is debugfs and will change.
+
+	  If unsure, say N.
