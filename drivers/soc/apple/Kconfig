@@ -165,6 +165,26 @@ config APPLE_SEP_A9
 	  (S8000/S8003). The driver is inert unless sep_a9.enable=1 is
 	  passed on the kernel command line.
 
+config APPLE_SEP_A9_LINUX_STORE
+	bool "Apple A9 Secure Enclave: xART store owned by Linux (DANGEROUS)"
+	depends on APPLE_SEP_A9 && DEBUG_FS
+	help
+	  Adds the debugfs file xart-no-ios, the override behind which the
+	  driver answers the Secure Enclave's storage requests from a store
+	  that Linux keeps in memory, in place of the store of the installed
+	  iOS.
+
+	  When sepOS saves a record into such a store it rolls the
+	  anti-replay nonce in its EEPROM. The record in the store of iOS
+	  was sealed with the old nonce and cannot be opened again: an
+	  installed iOS then fails at every boot until an erase restore.
+	  One boot is enough. It has made an iPad unbootable this way.
+
+	  Touch ID with the fingers of an installed iOS does not need this.
+	  It is for a device that has no iOS to lose.
+
+	  If unsure, say N.
+
 config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST

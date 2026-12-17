@@ -7215,8 +7215,13 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 			    &sep_dbg_advertise_fops);
 	debugfs_create_file("send", 0200, sep->dbg, sep, &sep_dbg_send_fops);
 	debugfs_create_file("ool", 0200, sep->dbg, sep, &sep_dbg_ool_fops);
-	debugfs_create_file("xart-no-ios", 0200, sep->dbg, sep,
-			    &sep_dbg_xart_no_ios_fops);
+	/*
+	 * Without this file the override cannot be set, and without the
+	 * override the Linux-owned xART store cannot be selected.
+	 */
+	if (IS_ENABLED(CONFIG_APPLE_SEP_A9_LINUX_STORE))
+		debugfs_create_file("xart-no-ios", 0200, sep->dbg, sep,
+				    &sep_dbg_xart_no_ios_fops);
 	debugfs_create_file("xart-gl", 0200, sep->dbg, sep,
 			    &sep_dbg_xart_gl_fops);
 	debugfs_create_file("xart-ram", 0600, sep->dbg, sep,
