@@ -7213,7 +7213,10 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 			    &sep_dbg_endpoints_fops);
 	debugfs_create_file("advertise", 0200, sep->dbg, sep,
 			    &sep_dbg_advertise_fops);
-	debugfs_create_file("send", 0200, sep->dbg, sep, &sep_dbg_send_fops);
+	/* One word by hand; nothing that unlocks a boot writes this file. */
+	if (IS_ENABLED(CONFIG_APPLE_SEP_A9_RAW_DEBUG))
+		debugfs_create_file("send", 0200, sep->dbg, sep,
+				    &sep_dbg_send_fops);
 	debugfs_create_file("ool", 0200, sep->dbg, sep, &sep_dbg_ool_fops);
 	/*
 	 * Without this file the override cannot be set, and without the

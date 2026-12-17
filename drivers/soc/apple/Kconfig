@@ -185,6 +185,22 @@ config APPLE_SEP_A9_LINUX_STORE
 
 	  If unsure, say N.
 
+config APPLE_SEP_A9_RAW_DEBUG
+	bool "Apple A9 Secure Enclave: debugfs file for a word by hand"
+	depends on APPLE_SEP_A9 && DEBUG_FS
+	help
+	  Adds the debugfs file send, through which root puts one mailbox
+	  word of its choice on any endpoint of the Secure Enclave. It is a
+	  bring-up tool: the sequence that boots sepOS and unlocks with the
+	  fingers of an installed iOS does not write it.
+
+	  It removes nothing else. The files advertise, xfer, rawx and ool
+	  can address any endpoint as well and stay without this option,
+	  because that sequence drives the Secure Enclave through them
+	  until those steps have an interface that is not debugfs.
+
+	  If unsure, say N.
+
 config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST
