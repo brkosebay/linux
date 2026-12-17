@@ -179,7 +179,15 @@ config APPLE_SEP_A9
 	  the driver does nothing unless sep_a9.enable=1 is passed on the
 	  kernel command line, and it serves the store of iOS only after
 	  root has named that store in the debugfs file sep-a9/xart-gl.
-	  Fingers cannot be enrolled or deleted from Linux.
+
+	  Fingers of iOS are enrolled and deleted from Linux only in the
+	  write-back mode, which the one open /dev/sep-bio file asks for
+	  with SEP_BIO_A9_SHARED_WRITEBACK. The Secure Enclave then changes
+	  the templates of iOS, and userspace writes the result into the
+	  fingerprint files of the installed iOS (see
+	  NVME_APPLE_ANS_KEYED_WRITE). Tested on the same iPad 5: an
+	  enrolment that replaces a finger, one that adds a fourth finger,
+	  and a delete, each then seen in iPadOS.
 
 	  If unsure, say N.
 
