@@ -157,13 +157,31 @@ config APPLE_MIPI_DSI_PANEL_PM
 config APPLE_SEP_A9
 	# Built in only: it uses dcache_clean_poc(), dcache_inval_poc() and
 	# dcache_clean_inval_poc(), which arm64 does not export to modules.
-	bool "Apple A9 Secure Enclave mailbox"
+	bool "Apple A9 Secure Enclave (EXPERIMENTAL)"
 	depends on ARCH_APPLE || (ARM64 && COMPILE_TEST)
 	depends on BLOCK
 	help
-	  Mailbox and debug transport for the Secure Enclave on Apple A9
-	  (S8000/S8003). The driver is inert unless sep_a9.enable=1 is
-	  passed on the kernel command line.
+	  Driver for the Secure Enclave of Apple A9 SoCs (S8000/S8003): the
+	  mailbox, its endpoints and transfers, the cold boot of the device's
+	  own sepOS image, the storage service sepOS asks for, and
+	  /dev/sep-bio for Touch ID.
+
+	  This is experimental. It was tested on one model, the iPad 5
+	  (j71t) with iPadOS 16.7 installed, booted tethered: sepOS boots,
+	  takes the passcode of iPadOS and unlocks with the fingers enrolled
+	  in iPadOS. The other A9 boards are untested. The control interface
+	  is debugfs and will change.
+
+	  sepOS keeps its records in the Secure Enclave storage of the
+	  installed iOS, and in that mode this driver writes them there. A
+	  fault in that path can leave iOS unable to boot until an erase
+	  restore. That is why everything is off until it is switched on:
+	  the driver does nothing unless sep_a9.enable=1 is passed on the
+	  kernel command line, and it serves the store of iOS only after
+	  root has named that store in the debugfs file sep-a9/xart-gl.
+	  Fingers cannot be enrolled or deleted from Linux.
+
+	  If unsure, say N.
 
 config APPLE_SEP_A9_LINUX_STORE
 	bool "Apple A9 Secure Enclave: xART store owned by Linux (DANGEROUS)"
