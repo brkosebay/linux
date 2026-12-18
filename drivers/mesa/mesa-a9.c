@@ -1041,6 +1041,26 @@ static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
 }
 
 /*
+ * Apple completes patch setup asynchronously and reads sensor status from
+ * the IRQ path.  Until that edge, Mesa may return an all-zero frame.  Poll a
+ * malformed reply as "not ready" for the same bounded interval already used
+ * by the patch state machine; a bus error remains terminal.  This helper is
+ * deliberately patch-only so other status callers retain their stricter
+ * three-read contract.
+ */
+static int mesa_a9_patch_status_locked(struct mesa_a9 *mesa,
+				       struct mesa_a9_status *status)
+{
+	u8 rx[MESA_A9_STATUS_XFER_LEN] = { 0 };
+	int ret;
+
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
+	if (ret)
+		return ret;
+	return mesa_a9_status_parse(rx, sizeof(rx), status);
+}
+
+/*
  * Exactly one bounded full-duplex transfer, exactly once per call. Nothing
  * retries: a caller either gets a validated status or the raw bytes and an
  * error. The transfer is 23 bytes at no more than 8 MHz.
@@ -1204,9 +1224,20 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	mesa->patch_attempted = true;
 	mesa->patch_result = -EINPROGRESS;
 
-	ret = mesa_a9_status_once_locked(mesa, &st);
-	if (ret)
+	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
+				 MESA_A9_POLL_INTERVAL_MS);
+	for (polls = 0; polls < max_polls; polls++) {
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && ret != -EPROTO)
+			goto done;
+		if (!ret)
+			break;
+		msleep(MESA_A9_POLL_INTERVAL_MS);
+	}
+	if (polls == max_polls) {
+		ret = -ETIMEDOUT;
 		goto done;
+	}
 	if (st.state != 0 || (st.context & 0xffff) != MESA_A9_SENSOR_ID) {
 		ret = -ENODEV;
 		goto done;
@@ -1221,10 +1252,10 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && ret != -EPROTO)
 			goto done;
-		if (st.state == 0)
+		if (!ret && st.state == 0)
 			break;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
@@ -1242,11 +1273,11 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	max_polls = DIV_ROUND_UP(MESA_A9_PATCH_POLL_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
-		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		ret = mesa_a9_patch_status_locked(mesa, &st);
+		if (ret && ret != -EPROTO)
 			goto done;
 		/* AppleMesa case 0x19 gates completion only on status 0x29. */
-		if (st.raw[MESA_A9_STATUS_ST_STATUS] ==
+		if (!ret && st.raw[MESA_A9_STATUS_ST_STATUS] ==
 					MESA_A9_PATCH_DONE_STATUS) {
 			WRITE_ONCE(mesa->patch_loaded, true);
 			mesa->patch_version = st.raw[15] |
