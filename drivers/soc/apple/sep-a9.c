@@ -3860,6 +3860,36 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 }
 
 /*
+ * The T8010 legacy catacomb has no AP-side save/confirm transaction.  Its
+ * 0x55 imports a previously sealed user blob into volatile sepOS state.  Keep
+ * the generic/raw 0x55 gate above unchanged: only Mesa's validated legacy
+ * LOAD path may use this exception, and only while this boot is serving the
+ * installed iOS xART store.  A refused xART save remains terminal.
+ *
+ * Called under cfg_lock.
+ */
+static int sep_gl_t8010_load_check(struct sep_a9 *sep, unsigned int ep)
+{
+	bool has_name, save_refused;
+	u32 name;
+
+	if (sep->soc != &sep_t8010 ||
+	    READ_ONCE(sep->gl_mode) == SEP_GL_OFF ||
+	    ep > SEP_EP_CLIENT_MAX)
+		return -EPERM;
+
+	mutex_lock(&sep->lock);
+	has_name = sep->eps[ep].has_name;
+	name = sep->eps[ep].name;
+	save_refused = sep->gl_save_refused;
+	mutex_unlock(&sep->lock);
+
+	if (save_refused)
+		return -EPERM;
+	return has_name && name == SEP_NAME_SBIO ? 0 : -EPERM;
+}
+
+/*
  * What a debug file may send to 'xarm', the endpoint on which sepOS asks
  * for xART storage.  sepOS takes the first word that carries the tag of its
  * request as the answer.  A word written by hand could so answer the
@@ -3904,9 +3934,10 @@ bool apple_sep_a9_xart_shared(void)
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_xart_shared);
 
-int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
-			       void *output, size_t output_capacity,
-			       size_t *output_len, u32 *sep_status)
+static int sep_sbio_transfer(u8 command, const void *input, size_t input_len,
+			     void *output, size_t output_capacity,
+			     size_t *output_len, u32 *sep_status,
+			     bool t8010_catacomb_load)
 {
 	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
 	int ep, ret;
@@ -3938,7 +3969,10 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 		goto out;
 	}
 	/* The Touch ID driver refuses these itself; this is the last gate. */
-	ret = sep_gl_shared_check(sep, ep, command);
+	if (t8010_catacomb_load)
+		ret = sep_gl_t8010_load_check(sep, ep);
+	else
+		ret = sep_gl_shared_check(sep, ep, command);
 	if (ret)
 		goto out;
 
@@ -3948,7 +3982,29 @@ out:
 	mutex_unlock(&sep->cfg_lock);
 	return ret;
 }
+
+int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
+			       void *output, size_t output_capacity,
+			       size_t *output_len, u32 *sep_status)
+{
+	return sep_sbio_transfer(command, input, input_len, output,
+				 output_capacity, output_len, sep_status, false);
+}
 EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_transfer);
+
+int apple_sep_a9_t8010_catacomb_load(const void *input, size_t input_len,
+				     u32 *sep_status)
+{
+	size_t output_len;
+
+	if (!input || input_len < 0x80 || input_len > SEP_BIO_A9_LOAD_MAX ||
+	    !sep_status)
+		return -EINVAL;
+
+	return sep_sbio_transfer(0x55, input, input_len, NULL, 0,
+				 &output_len, sep_status, true);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_t8010_catacomb_load);
 
 int apple_sep_a9_sbio_next_notification(
 	struct apple_sep_a9_notification *notification)

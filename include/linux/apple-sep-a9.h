@@ -16,6 +16,15 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 			       size_t *output_len, u32 *sep_status);
 
 /*
+ * T8010's legacy user catacomb restore is an SBIO 0x55 load, not a save.
+ * The generic bridge deliberately keeps raw 0x55 blocked while an iOS xART
+ * store is shared.  Mesa may use this narrower entry point only after it has
+ * validated the sealed legacy blob supplied through SEP_BIO_A9_CATACOMB_LOAD.
+ */
+int apple_sep_a9_t8010_catacomb_load(const void *input, size_t input_len,
+				     u32 *sep_status);
+
+/*
  * One unsolicited SBIO service word.  The SEP transport owns the queue; Mesa
  * may pop it only from process context, after SBIO has been selected.  There
  * is no payload pointer: the service word itself carries the complete event.

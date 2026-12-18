@@ -3760,7 +3760,7 @@ static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 			    get_unaligned_le32(blob + 8) || blob[0x18] != 0x3a ||
 			    get_unaligned_be24(blob + 0x25) != *len - 0x38)
 				return -EINVAL;
-			ret = mesa_a9_sbio_xfer(0x55, data, *len, NULL, 0, &length, &status);
+			ret = apple_sep_a9_t8010_catacomb_load(data, *len, &status);
 			if (ret) {
 				/* 0x55 can clear user 501 before checking the tag. */
 				mutex_lock(&mesa->bio.lock);
