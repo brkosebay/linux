@@ -3890,6 +3890,9 @@ static int sep_gl_t8010_load_check(struct sep_a9 *sep, unsigned int ep)
 	    READ_ONCE(sep->gl_mode) == SEP_GL_OFF ||
 	    ep > SEP_EP_CLIENT_MAX)
 		return -EPERM;
+	/* A restore must never interleave with an ordered enrolment write-back. */
+	if (apple_sep_a9_bio_writeback())
+		return -EPERM;
 
 	mutex_lock(&sep->lock);
 	has_name = sep->eps[ep].has_name;
