@@ -3037,14 +3037,25 @@ static int mesa_a9_enroll_result_locked(struct mesa_a9 *mesa,
 {
 	size_t out_len = 0, close_len = 0;
 	u32 status = 0, close_status = 0;
+	u8 eligible = image->image_for_enroll;
 	u8 *reply = NULL;
 	int ret = 0, close_ret;
 
-	mesa->enroll_image_eligible = image->image_for_enroll;
+	/*
+	 * The 14.1 sepOS decides in 0x08 by the byte at +0x07 of the 0x07
+	 * reply, and its kernel extension looks at that byte while it enrols;
+	 * +0x06 is the byte of the plain match.  Either one set sends the
+	 * image on: when sepOS does not want it, 0x08 says so with 0x191 and
+	 * the enrolment goes on.
+	 */
+	if (mesa->variant->image_result_min)
+		eligible = image->image_for_enroll || image->image_for_match;
+
+	mesa->enroll_image_eligible = eligible;
 	mesa->enroll_image_error = image->error_raw;
 	mesa->enroll_touch_sent = false;
 	mesa->enroll_touch_status = 0;
-	if (image->image_for_enroll) {
+	if (eligible) {
 		reply = kvzalloc(MESA_A9_ENROLL_RESULT_LEN, GFP_KERNEL);
 		if (!reply)
 			return -ENOMEM;
