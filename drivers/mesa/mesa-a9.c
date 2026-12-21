@@ -911,6 +911,7 @@ struct mesa_a9 {
 	u8 relay_failed_cmd;
 	u32 relay_sep_status;
 	size_t relay_reply_len;
+	u32 relay_image_number;		/* image of the operation, 0 = first */
 	unsigned long last_match_frame;	/* jiffies of the last frame a verify consumed, 0 = none */
 	bool match_result_fetched;
 	bool match_identity_found;
@@ -2577,6 +2578,10 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
  * AppleMesaSEPDriver.  This single-frame attempt marks only firstImage; the
  * optional identity/template tails are absent.  The frame and the 192-byte
  * result remain in kernel memory and are explicitly erased.
+ *
+ * Not for the 14.1 sepOS before a plain match: its 0x09 without record flag
+ * bit 1 answers 1 unless the mode is the idle one, which 0x03 and 0x04
+ * leave.
  */
 static __maybe_unused int mesa_a9_match_begin_locked(struct mesa_a9 *mesa)
 {
@@ -2616,6 +2621,37 @@ static __maybe_unused int mesa_a9_match_begin_locked(struct mesa_a9 *mesa)
 	return ret;
 }
 
+/*
+ * The flags of the image record.  For the 14.1 sepOS a plain match has
+ * neither bit 1 (an operation started with 0x03 or 0x04; SBIO 0x09 then
+ * wants that operation and answers 1 in the idle mode this driver matches
+ * in) nor bit 3 (a context follows the record: the kernel extension never
+ * sets it with a zero length, and this record has none).
+ */
+static u32 mesa_a9_image_flags(const struct mesa_a9 *mesa, bool enroll)
+{
+	if (enroll)
+		return 0;
+	if (mesa->variant->image_result_min)
+		return MESA_A9_MATCH_FLAGS & ~(BIT(1) | BIT(3));
+	return MESA_A9_MATCH_FLAGS;
+}
+
+/*
+ * AppleMesaSEPDriver of iOS 14.1 sends 0x22 from every exit once 0x23 went
+ * through, also after a command in between failed.  An open bracket keeps
+ * sepOS from its postponed template work.  The result is not looked at: the
+ * failure that led here is the one to report.
+ */
+static void mesa_a9_bracket_abort_locked(struct mesa_a9 *mesa)
+{
+	size_t out_len = 0;
+	u32 status = 0;
+
+	if (mesa->variant->image_result_min)
+		mesa_a9_sbio_xfer(0x22, NULL, 0, NULL, 0, &out_len, &status);
+}
+
 static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 				      struct mesa_a9_image_result *decoded,
 				      bool enroll, bool first)
@@ -2625,7 +2661,8 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 	u8 result[MESA_A9_IMAGE_RESULT_LEN] = { };
 	size_t out_len = 0;
 	u64 start = 0, end = 0;
-	u32 status = 0;
+	u32 status = 0, flags = mesa_a9_image_flags(mesa, enroll);
+	bool bracket = false;
 	int ret;
 
 	ret = mesa_a9_sbio_xfer(0x23, NULL, 0, NULL, 0, &out_len, &status);
@@ -2633,8 +2670,9 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		mesa->relay_failed_cmd = 0x23;
 		goto done;
 	}
+	bracket = true;
 
-	put_unaligned_le32(enroll ? 0 : MESA_A9_MATCH_FLAGS, image + 0x00);
+	put_unaligned_le32(flags, image + 0x00);
 	image[0x07] = first;			/* firstImage */
 	image[0x12] = !enroll;			/* mode == match */
 	image[0x13] = enroll;			/* mode == enrollment */
@@ -2652,6 +2690,23 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 	put_unaligned_le32(1, image + 0x4f);	/* local Mesa image */
 	put_unaligned_le32(MESA_A9_USER_ID, image + 0x67);
 	/* +0x53 UUID, +0x83 identity, +0x93 count stay zero. */
+	if (result_min) {
+		/*
+		 * The record as the 14.1 kernel extension fills it.  +0x04 is
+		 * its "postpone the match processing".  +0x48 counts the
+		 * images of the operation from 0; 4 is its last image and
+		 * comes with +0x08 and +0x09, which one image per touch never
+		 * needs, so the count stays at 3.  +0x53 is a new UUID for
+		 * every image of the local sensor.
+		 */
+		image[0x04] = !(flags & 0x109);
+		if (first)
+			mesa->relay_image_number = 0;
+		else if (mesa->relay_image_number < 3)
+			mesa->relay_image_number++;
+		put_unaligned_le32(mesa->relay_image_number, image + 0x48);
+		get_random_bytes(image + 0x53, 16);
+	}
 
 	ret = mesa_a9_sbio_xfer(0x06, image, sizeof(image), NULL, 0,
 				&out_len, &status);
@@ -2706,6 +2761,8 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 done:
 	mesa->relay_sep_status = status;
 	mesa->relay_result = ret;
+	if (ret && bracket)
+		mesa_a9_bracket_abort_locked(mesa);
 	memzero_explicit(image, sizeof(image));
 	memzero_explicit(result, sizeof(result));
 	return ret;
@@ -2791,28 +2848,48 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 	u8 *match = NULL;
 	size_t out_len = 0;
 	u32 status = 0;
+	u8 eligible = image->image_for_match;
 	int ret = 0;
+
+	/*
+	 * The 14.1 sepOS gates a match without record flag bit 1 on the byte
+	 * at +0x06 of the 0x07 reply and answers 0x09 with 0x191 when that
+	 * one is clear; +0x07 is for a match with bit 1.  The kernel
+	 * extension picks the byte the same way.
+	 */
+	if (mesa->variant->image_result_min &&
+	    !(mesa_a9_image_flags(mesa, false) & BIT(1)))
+		eligible = image->image_for_enroll;
 
 	mesa->match_processing_error = image->error_raw;
 	mesa->match_assessment = image->assessment;
 	mesa->match_feedback = image->feedback;
 	mesa->match_purpose = image->purpose;
-	mesa->match_image_eligible = image->image_for_match;
+	mesa->match_image_eligible = eligible;
 	mesa->match_dirt_on_sensor = image->dirt_on_sensor;
 
 	/* Apple does not fabricate a 0x09 result for an ineligible image. */
-	if (!image->image_for_match)
+	if (!eligible)
 		goto notifications;
 
 	match = kvzalloc(MESA_A9_MATCH_RESULT_LEN, GFP_KERNEL);
-	if (!match)
+	if (!match) {
+		mesa_a9_bracket_abort_locked(mesa);
 		return -ENOMEM;
+	}
 	ret = mesa_a9_sbio_xfer(0x09, NULL, 0, match,
 				MESA_A9_MATCH_RESULT_LEN, &out_len, &status);
 	if (ret || out_len != MESA_A9_MATCH_RESULT_LEN) {
 		if (!ret)
 			ret = -EPROTO;
 		mesa->relay_failed_cmd = 0x09;
+		if (mesa->variant->image_result_min) {
+			if (status == 0x191)
+				dev_warn(mesa->dev, "match: 0x09 answered 0x191: the image was not eligible\n");
+			else if (status == 0x194)
+				dev_warn(mesa->dev, "match: 0x09 answered 0x194: postponed match, too many images\n");
+		}
+		mesa_a9_bracket_abort_locked(mesa);
 		goto done;
 	}
 	mesa->match_result_fetched = true;
