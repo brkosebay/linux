@@ -309,6 +309,18 @@ static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
  * Apple's failcode-8 type-3 retry and the two further resetSensor calls are
  * not run: on this unit that branch failed with 0x2d and 0x16.  Any other
  * failure stops before 0x5b.  j71t has no modulation-ratio, so no 0x61.
+ * The T8010 sensors get none either: their calibration record has a version
+ * above 4, and for those sepOS takes the value 0x61 would set from the
+ * record itself when 0x5b loads it.
+ *
+ * A flow with "reload" set (the sensors whose calibration record carries a
+ * per-pixel table) does what setCalibrationData does for them after 0x63:
+ * it resets the sensor, opens the session again and fetches the patch a
+ * second time.  sepOS puts the table into the patch only when the
+ * calibration was loaded before that 0x5f, so the first patch of a boot is
+ * without it.  The second pass runs once: reset, status, 0x17, pairing,
+ * counter, 0x5f, patch, parameters, 0x01, 0x1f and then 0x48.  It sends
+ * neither 0x5b nor 0x63 again.
  */
 #define MESA_A9_FAILCODE_COLD		4
 #define MESA_A9_FAILCODE_TYPE1		8
@@ -373,6 +385,9 @@ struct mesa_a9_flow_result {
 
 struct mesa_a9_flow {
 	bool sanddollar;
+	bool reload;			/* reload the patch after 0x63 */
+	bool reloading;			/* the second pass has been issued */
+	unsigned int reload_step;	/* steps count of the second reset */
 	u8 pair_failcode;
 	enum mesa_a9_step step;		/* issued, result pending; or terminal */
 	enum mesa_a9_step stop_step;
@@ -429,7 +444,9 @@ static inline bool mesa_a9_flow_step_allowed(const struct mesa_a9_flow *flow,
 		return false;
 	switch (step) {
 	case MESA_A9_STEP_RESET:
-		return flow->steps == 1;
+		return flow->steps == 1 ||
+		       (flow->reloading && flow->calibration_loaded &&
+			flow->steps == flow->reload_step);
 	case MESA_A9_STEP_CAL_LOAD:
 		return mesa_a9_flow_calibration_gate(flow);
 	case MESA_A9_STEP_CAL_INFO:
@@ -493,8 +510,10 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 
 	if (flow->step == MESA_A9_STEP_DONE || flow->step == MESA_A9_STEP_STOP)
 		return flow->step;	/* terminal: no retry */
+	/* Two passes issue 23 steps; neither pass may issue a step twice. */
 	if (flow->step == MESA_A9_STEP_NONE || flow->step >= MESA_A9_STEP_COUNT ||
-	    flow->steps >= MESA_A9_STEP_COUNT)
+	    flow->steps >= (flow->reload ? 2 * MESA_A9_STEP_COUNT :
+					   MESA_A9_STEP_COUNT))
 		return mesa_a9_flow_stop(flow, MESA_A9_STOP_GATE, r);
 
 	switch (flow->step) {
@@ -536,6 +555,21 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 		flow->calibration_loaded = true;
 		next = MESA_A9_STEP_CAL_INFO;
 		break;
+	case MESA_A9_STEP_CAL_INFO:
+		if (r->ret)
+			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
+		if (!flow->reload || flow->reloading || flow->session_failed) {
+			next = MESA_A9_STEP_CAL_PARAMS;
+			break;
+		}
+		/* The session of the first pass ends with the reset. */
+		flow->reloading = true;
+		flow->reload_step = flow->steps + 1;
+		flow->status_parsed = false;
+		flow->status_reported = false;
+		flow->session_complete = false;
+		next = MESA_A9_STEP_RESET;
+		break;
 	case MESA_A9_STEP_CAL_SERIAL:
 		/*
 		 * Apple logs and ignores a rejected 0x48.  An SEP application
@@ -559,6 +593,9 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 		if (flow->step == MESA_A9_STEP_OPSTATE)
 			flow->session_complete = true;
 		next = flow->step + 1;
+		/* The second pass has its calibration already: 0x48 is left. */
+		if (flow->step == MESA_A9_STEP_OPSTATE && flow->reloading)
+			next = MESA_A9_STEP_CAL_SERIAL;
 		break;
 	}
 
@@ -657,6 +694,8 @@ struct mesa_variant {
 	u32 frame_len, fallback_len, subarray_len;
 	u32 on_gap_ms, on_delay_ms, off_gap_ms, off_delay_ms;
 	bool sanddollar;
+	/* The calibration record carries a table that goes into the patch. */
+	bool cal_reload;
 };
 
 static const struct mesa_variant mesa_s8000 = {
@@ -675,7 +714,7 @@ static const struct mesa_variant mesa_t8010 = {
 	.extra_param_len = 77, .module_serial_len = 73,
 	.frame_len = 29184, .fallback_len = 18432, .subarray_len = 2432,
 	.on_gap_ms = 3, .on_delay_ms = 7, .off_gap_ms = 4, .off_delay_ms = 6,
-	.sanddollar = true,
+	.sanddollar = true, .cal_reload = true,
 };
 
 enum mesa_a9_boot_session {
@@ -787,6 +826,7 @@ struct mesa_a9 {
 	unsigned int session_status_samples;
 	unsigned int session_sensor_power_cycles;
 	size_t session_patch_len;
+	size_t session_patch_len_cal;	/* the patch fetched after the calibration */
 	u8 session_command_mode;
 	u8 session_sensor_type;
 	u16 session_commit_value;
@@ -2182,9 +2222,58 @@ static int mesa_a9_patch_fetch_locked(struct mesa_a9 *mesa,
 		return ret;
 	}
 	mesa->patch_len = out_len;
-	mesa->session_patch_len = out_len;
+	if (mesa->flow.reloading)
+		mesa->session_patch_len_cal = out_len;
+	else
+		mesa->session_patch_len = out_len;
 	mesa->patch_half = -1;
 	return 0;
+}
+
+/*
+ * SBIO 0x19 ends the session the first pass opened: sepOS drops the
+ * session keys, the frame counter and the operating mode, and keeps the
+ * calibration.  The kernel extension sends it when the sensor has answered
+ * after the reset and before it asks for the serial number.  No input, no
+ * output.
+ */
+static int mesa_a9_session_teardown_locked(struct mesa_a9 *mesa,
+					   struct mesa_a9_flow_result *r)
+{
+	size_t out_len = 0;
+	int ret;
+
+	r->failed_cmd = 0x19;
+	mesa->session_teardown_attempted = true;
+	ret = mesa_a9_sbio_xfer(0x19, NULL, 0, NULL, 0, &out_len,
+				&r->sep_status);
+	mesa->session_teardown_sep_status = r->sep_status;
+	if (!ret && out_len)
+		ret = -EPROTO;
+	if (!ret) {
+		mesa->session_teardown_complete = true;
+		r->failed_cmd = 0;
+	}
+	dev_info(mesa->dev, "reload: session closed with 0x19: ret=%d sep_status=%#x\n",
+		 ret, r->sep_status);
+	return ret;
+}
+
+/*
+ * The second pass starts.  What the first pass reached no longer holds:
+ * the reset drops the patch, and 0x19 the session.  The one patch load per
+ * session is allowed again for this pass only.
+ */
+static void mesa_a9_reload_begin_locked(struct mesa_a9 *mesa)
+{
+	mesa->patch_attempted = false;
+	mesa->session_exchange_complete = false;
+	mesa->session_counter_complete = false;
+	mesa->session_params_complete = false;
+	mesa->session_commit_complete = false;
+	mesa->session_result = -EINPROGRESS;
+	dev_info(mesa->dev, "reload: calibration loaded, second pass for the patch (first patch %zu bytes)\n",
+		 mesa->session_patch_len);
 }
 
 /* Run exactly one flow step; every payload stays inside these helpers. */
@@ -2202,11 +2291,17 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 	case MESA_A9_STEP_RESET:
 		mesa->flow.sanddollar = mesa->variant->sanddollar;
 		mesa->flow.pair_failcode = mesa->variant->pair_failcode;
+		mesa->flow.reload = mesa->variant->cal_reload;
+		if (mesa->flow.reloading)
+			mesa_a9_reload_begin_locked(mesa);
 		/* With apple,aop-mesa the owner sends the AOP's reset notices. */
 		/* resetSensorAndLoadPatch: reset type 2 is a full rail cycle. */
 		return mesa_a9_session_power_cycle_locked(mesa);
 	case MESA_A9_STEP_STATUS:
-		return mesa_a9_session_status_locked(mesa, st, r);
+		ret = mesa_a9_session_status_locked(mesa, st, r);
+		if (!ret && mesa->flow.reloading)
+			ret = mesa_a9_session_teardown_locked(mesa, r);
+		return ret;
 	case MESA_A9_STEP_REPORT:
 		return mesa_a9_session_report_locked(mesa, st, r);
 	case MESA_A9_STEP_PAIR:
@@ -2292,8 +2387,10 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
 		return ret;
-	/* A second session would need reset notice 0x19 or 0x1a on T8010.
-	 * Their selecting condition is unread. Keep the one-attempt limit.
+	/*
+	 * One prepare per boot.  The reload of the patch after the calibration
+	 * is a second pass inside that one prepare, with 0x19 in between; a
+	 * second prepare stays refused (when 0x1a is due is unread).
 	 */
 	if (mesa->session_attempted && mesa->variant->sanddollar)
 		dev_warn(mesa->dev, "second session refused: reset notice selector unknown\n");
@@ -2329,6 +2426,7 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 	mesa->session_status_samples = 0;
 	mesa->session_sensor_power_cycles = 0;
 	mesa->session_patch_len = 0;
+	mesa->session_patch_len_cal = 0;
 	mesa->session_command_mode = 0;
 	mesa->session_sensor_type = 0;
 	mesa->session_commit_value = 0;
@@ -2351,6 +2449,9 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 				mesa->session_result = r.ret;
 				mesa->session_failed_cmd = r.failed_cmd;
 				mesa->session_sep_status = r.sep_status;
+				/* The calibration is of no use without its patch. */
+				if (mesa->flow.reloading)
+					mesa->calibration_result = r.ret;
 			} else if (ran == MESA_A9_STEP_OPSTATE) {
 				mesa->session_result = 0;
 			}
@@ -2398,6 +2499,9 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 		 mesa_a9_stop_name(mesa->flow.stop_reason),
 		 mesa->flow.stop_ret, mesa->flow.stop_cmd,
 		 mesa->flow.stop_sep_status, mesa->flow.steps);
+	if (mesa->flow.reloading)
+		dev_info(mesa->dev, "reload: patch %zu bytes before the calibration, %zu bytes after it\n",
+			 mesa->session_patch_len, mesa->session_patch_len_cal);
 	if (mesa->session_ready) {
 		apple_sep_a9_bio_sensor_ready();
 		return 0;
@@ -4225,6 +4329,12 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 			(unsigned int)mesa->match_dirt_on_sensor,
 			mesa->match_notifications,
 			mesa->match_background_fetches);
+	/* Lines of their own: the lines above stay as they are for every sensor. */
+	if (mesa->variant->cal_reload)
+		len += scnprintf(buf + len, 4096 - len,
+				 "session_reload=%u session_patch_len_cal=%zu\n",
+				 (unsigned int)mesa->flow.reloading,
+				 mesa->session_patch_len_cal);
 	mutex_unlock(&mesa->lock);
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
