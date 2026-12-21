@@ -911,6 +911,8 @@ struct mesa_a9 {
 	u16 enroll_step_status;
 	u16 enroll_progress;
 	u8 enroll_failed_cmd;
+	bool enroll_abort_sent;		/* 0x05 after an unfinished enrolment */
+	u32 enroll_abort_status;
 	u8 enroll_identity[20];
 	bool relay_attempted;
 	bool relay_complete;
@@ -3651,6 +3653,8 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
 	mesa->enroll_step_status = 0;
 	mesa->enroll_progress = 0;
 	mesa->enroll_stored = 0;
+	mesa->enroll_abort_sent = false;
+	mesa->enroll_abort_status = 0;
 
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
 	if (ret)
@@ -3710,11 +3714,22 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
 				msleep(900);
 		}
 	}
-	if (mesa->bio.capturing && ret && !mesa->enroll_complete) {
+	/*
+	 * The 14.1 sepOS stays in its enrolment mode until the enrolment is
+	 * complete, a 0x08 fails or 0x05 arrives, and answers a match with 1
+	 * while it is there.  So 0x05 follows every enrolment that ends
+	 * unfinished, also one from debugfs that ran out of touches without an
+	 * error.  Outside that mode 0x05 does nothing and answers 0.
+	 */
+	if ((mesa->variant->image_result_min ||
+	     (mesa->bio.capturing && ret)) && !mesa->enroll_complete) {
 		int abort_ret;
 
 		/* 0x05 leaves EnrollMode even when no frame was ready. */
+		status = 0;
 		abort_ret = mesa_a9_sbio_xfer(0x05, NULL, 0, NULL, 0, &out_len, &status);
+		mesa->enroll_abort_sent = true;
+		mesa->enroll_abort_status = status;
 		if (abort_ret) {
 			WRITE_ONCE(mesa->bio.needs_recovery, true);
 			dev_warn(mesa->dev, "enrol abort failed: %d SEP %#x\n", abort_ret, status);
@@ -4445,7 +4460,7 @@ static ssize_t mesa_a9_enroll_read(struct file *file, char __user *ubuf,
 				   size_t count, loff_t *ppos)
 {
 	struct mesa_a9 *mesa = file->private_data;
-	char buf[320];
+	char buf[512];
 	int len;
 
 	mutex_lock(&mesa->lock);
@@ -4458,6 +4473,12 @@ static ssize_t mesa_a9_enroll_read(struct file *file, char __user *ubuf,
 			mesa->enroll_sep_status, mesa->relay_failed_cmd,
 			mesa->relay_sep_status, mesa->match_result_fetched,
 			mesa->match_identity_found);
+	/* A line of its own: the line above stays as it is for every sensor. */
+	if (mesa->variant->image_result_min)
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "enroll_abort_sent=%u enroll_abort_status=%#x\n",
+				 (unsigned int)mesa->enroll_abort_sent,
+				 mesa->enroll_abort_status);
 	mutex_unlock(&mesa->lock);
 	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
 }
