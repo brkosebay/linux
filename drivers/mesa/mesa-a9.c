@@ -3158,6 +3158,20 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			mesa->match_score = 0;
 			mesa->match_aux = 0;
 		}
+		/*
+		 * A further match in a boot is a new operation.  What the
+		 * last one said about its image does not stand for this one
+		 * when it stops before its own result.
+		 */
+		if (mesa->variant->image_result_min && mode == 1) {
+			mesa->relay_reply_len = 0;
+			mesa->match_processing_error = 0;
+			mesa->match_assessment = 0;
+			mesa->match_feedback = 0;
+			mesa->match_purpose = 0;
+			mesa->match_image_eligible = 0;
+			mesa->match_dirt_on_sensor = 0;
+		}
 	}
 
 	ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
