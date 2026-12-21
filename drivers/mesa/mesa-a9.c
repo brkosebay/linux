@@ -141,7 +141,10 @@ struct mesa_a9_status {
 
 #define MESA_A9_IMAGE_RESULT_LEN	192
 
-/* Scalar fields AppleMesaSEPDriver consumes from SBIO 0x07's 192-byte reply. */
+/*
+ * Scalar fields AppleMesaSEPDriver consumes from SBIO 0x07's reply: 192
+ * bytes, or the shorter record of the iOS 14.1 sepOS.
+ */
 struct mesa_a9_image_result {
 	u16 error_raw;
 	u32 assessment;
@@ -171,12 +174,9 @@ static inline u64 mesa_a9_le64(const u8 *p)
 	return (u64)mesa_a9_le32(p) | (u64)mesa_a9_le32(p + 4) << 32;
 }
 
-static inline int mesa_a9_image_result_parse(const u8 *raw, size_t len,
-					      struct mesa_a9_image_result *result)
+static inline void mesa_a9_image_result_fill(const u8 *raw,
+					     struct mesa_a9_image_result *result)
 {
-	if (!raw || !result || len != MESA_A9_IMAGE_RESULT_LEN)
-		return -EPROTO;
-
 	memset(result, 0, sizeof(*result));
 	result->error_raw = (u16)raw[0] | (u16)raw[1] << 8;
 	result->assessment = mesa_a9_le32(raw + 2);
@@ -193,6 +193,52 @@ static inline int mesa_a9_image_result_parse(const u8 *raw, size_t len,
 	result->notification_selector = raw[0x51];
 	result->processing_start = mesa_a9_le64(raw + 0x75);
 	result->processing_end = mesa_a9_le64(raw + 0x7d);
+}
+
+static inline int mesa_a9_image_result_parse(const u8 *raw, size_t len,
+					      struct mesa_a9_image_result *result)
+{
+	if (!raw || !result || len != MESA_A9_IMAGE_RESULT_LEN)
+		return -EPROTO;
+
+	mesa_a9_image_result_fill(raw, result);
+	return 0;
+}
+
+/*
+ * A reply whose length is not fixed: a base of min_len bytes whose last
+ * four are the little-endian length of what follows.  AppleMesaSEPDriver
+ * of iOS 14.1 accepts any reply that holds both (the T8010 sepOS of that
+ * release answers 0x98 bytes).  Whether a reply has that form is the
+ * caller's knowledge; min_len is at least 0x89 and at most
+ * MESA_A9_IMAGE_RESULT_LEN.
+ */
+static inline bool mesa_a9_image_result_len_ok(const u8 *raw, size_t len,
+					       size_t min_len)
+{
+	if (!raw || min_len < 0x89 || len < min_len ||
+	    len > MESA_A9_IMAGE_RESULT_LEN)
+		return false;
+	return (u64)min_len + mesa_a9_le32(raw + min_len - 4) <= len;
+}
+
+/*
+ * The same record in the layout of the iOS 14.1 sepOS: the dirt flag is
+ * byte 8, and the two timestamps are zero in the reply.  The kernel
+ * extension writes its own there after the call, and so does the caller
+ * here.
+ */
+static inline int mesa_a9_image_result_parse_var(const u8 *raw, size_t len,
+						 size_t min_len,
+						 struct mesa_a9_image_result *result)
+{
+	if (!result || !mesa_a9_image_result_len_ok(raw, len, min_len))
+		return -EPROTO;
+
+	mesa_a9_image_result_fill(raw, result);
+	result->dirt_on_sensor = raw[0x08];
+	result->processing_start = 0;
+	result->processing_end = 0;
 	return 0;
 }
 
@@ -694,6 +740,14 @@ struct mesa_variant {
 	u32 frame_len, fallback_len, subarray_len;
 	u32 on_gap_ms, on_delay_ms, off_gap_ms, off_delay_ms;
 	bool sanddollar;
+	/*
+	 * Not zero: the sepOS is the one of iOS 14.1.  The value is the least
+	 * length of its SBIO 0x07 reply, whose last four bytes count what
+	 * follows.  The image record, the frame bracket and the match gate
+	 * follow that release's kernel extension as well.  Zero: the fixed
+	 * 192-byte reply.
+	 */
+	u8 image_result_min;
 	/* The calibration record carries a table that goes into the patch. */
 	bool cal_reload;
 };
@@ -714,7 +768,7 @@ static const struct mesa_variant mesa_t8010 = {
 	.extra_param_len = 77, .module_serial_len = 73,
 	.frame_len = 29184, .fallback_len = 18432, .subarray_len = 2432,
 	.on_gap_ms = 3, .on_delay_ms = 7, .off_gap_ms = 4, .off_delay_ms = 6,
-	.sanddollar = true, .cal_reload = true,
+	.sanddollar = true, .image_result_min = 0x89, .cal_reload = true,
 };
 
 enum mesa_a9_boot_session {
@@ -2566,9 +2620,11 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 				      struct mesa_a9_image_result *decoded,
 				      bool enroll, bool first)
 {
+	const size_t result_min = mesa->variant->image_result_min;
 	u8 image[MESA_A9_IMAGE_INIT_LEN] = { };
 	u8 result[MESA_A9_IMAGE_RESULT_LEN] = { };
 	size_t out_len = 0;
+	u64 start = 0, end = 0;
 	u32 status = 0;
 	int ret;
 
@@ -2609,10 +2665,31 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		mesa->relay_failed_cmd = 0x65;
 		goto done;
 	}
+	if (result_min)
+		start = ktime_get_ns();
 	ret = mesa_a9_sbio_xfer(0x07, NULL, 0, result, sizeof(result),
 				&out_len, &status);
+	if (result_min)
+		end = ktime_get_ns();
 	if (ret) {
 		mesa->relay_failed_cmd = 0x07;
+		goto done;
+	}
+	if (result_min) {
+		/*
+		 * The 14.1 reply is 0x98 bytes.  Its two timestamps are the
+		 * caller's, taken around the command, as in the kernel
+		 * extension.
+		 */
+		ret = mesa_a9_image_result_parse_var(result, out_len, result_min,
+						     decoded);
+		if (ret) {
+			mesa->relay_failed_cmd = 0x07;
+			goto done;
+		}
+		decoded->processing_start = start;
+		decoded->processing_end = end;
+		mesa->relay_reply_len = out_len;
 		goto done;
 	}
 	if (out_len != sizeof(result)) {
