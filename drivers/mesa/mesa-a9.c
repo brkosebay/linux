@@ -914,6 +914,7 @@ struct mesa_a9 {
 	u16 enroll_step_status;
 	u16 enroll_progress;
 	u8 enroll_failed_cmd;
+	unsigned int enroll_record;	/* t8010_enrol_record of this enrolment */
 	bool enroll_touch_sent;		/* this touch's image went to 0x08 */
 	u32 enroll_touch_status;	/* and what 0x08 answered */
 	bool enroll_abort_sent;		/* 0x05 after an unfinished enrolment */
@@ -962,6 +963,13 @@ struct mesa_a9 {
  * produced a frame (measured on a j71t).  Apple does not poll at all, it waits for the interrupt.
  */
 static bool reload_wait_owner;
+/*
+ * The image record of an enrolment for the 14.1 sepOS.  0 is what iOS sends
+ * in every field sepOS reads.  The other two are for one boot to fall back
+ * on without another kernel; 2 writes an identity source no identity of iOS
+ * has.
+ */
+static unsigned int t8010_enrol_record;
 static unsigned int capture_poll_ms = 250;
 static unsigned int capture_wait_ms = MESA_A9_CAPTURE_WAIT_MS;
 
@@ -2765,6 +2773,13 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		else if (mesa->relay_image_number < 3)
 			mesa->relay_image_number++;
 		put_unaligned_le32(mesa->relay_image_number, image + 0x48);
+		/* t8010_enrol_record: the two earlier forms, to compare with. */
+		if (enroll && mesa->enroll_record == 1) {
+			put_unaligned_le32(1, image + 0x48);
+		} else if (enroll && mesa->enroll_record == 2) {
+			image[0x04] = !(flags & 0x109);
+			get_random_bytes(image + 0x53, 16);
+		}
 	}
 
 	ret = mesa_a9_sbio_xfer(0x06, image, sizeof(image), NULL, 0,
@@ -3688,6 +3703,13 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
 	mesa->enroll_stored = 0;
 	mesa->enroll_abort_sent = false;
 	mesa->enroll_abort_status = 0;
+	/* Read once: every image of an enrolment has the same form. */
+	mesa->enroll_record = 0;
+	if (mesa->variant->image_result_min) {
+		mesa->enroll_record = READ_ONCE(t8010_enrol_record);
+		if (mesa->enroll_record > 2)
+			mesa->enroll_record = 0;
+	}
 
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
 	if (ret)
@@ -3782,10 +3804,19 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
 	}
 out:
 	mesa->enroll_result = ret;
-	dev_info(&mesa->spi->dev,
-		 "enroll: done ret=%d touches=%u complete=%u failed_cmd=%#x sep_status=%#x\n",
-		 ret, mesa->enroll_touches, mesa->enroll_complete,
-		 mesa->enroll_failed_cmd, mesa->enroll_sep_status);
+	if (mesa->variant->image_result_min)
+		dev_info(&mesa->spi->dev,
+			 "enroll: done ret=%d touches=%u complete=%u failed_cmd=%#x sep_status=%#x record=%u abort_sent=%u abort_status=%#x\n",
+			 ret, mesa->enroll_touches, mesa->enroll_complete,
+			 mesa->enroll_failed_cmd, mesa->enroll_sep_status,
+			 mesa->enroll_record,
+			 (unsigned int)mesa->enroll_abort_sent,
+			 mesa->enroll_abort_status);
+	else
+		dev_info(&mesa->spi->dev,
+			 "enroll: done ret=%d touches=%u complete=%u failed_cmd=%#x sep_status=%#x\n",
+			 ret, mesa->enroll_touches, mesa->enroll_complete,
+			 mesa->enroll_failed_cmd, mesa->enroll_sep_status);
 	return ret;
 }
 
@@ -4521,7 +4552,8 @@ static ssize_t mesa_a9_enroll_read(struct file *file, char __user *ubuf,
 	/* A line of its own: the line above stays as it is for every sensor. */
 	if (mesa->variant->image_result_min)
 		len += scnprintf(buf + len, sizeof(buf) - len,
-				 "enroll_touch_sent=%u enroll_touch_status=%#x enroll_abort_sent=%u enroll_abort_status=%#x\n",
+				 "enroll_record=%u enroll_touch_sent=%u enroll_touch_status=%#x enroll_abort_sent=%u enroll_abort_status=%#x\n",
+				 mesa->enroll_record,
 				 (unsigned int)mesa->enroll_touch_sent,
 				 mesa->enroll_touch_status,
 				 (unsigned int)mesa->enroll_abort_sent,
@@ -5354,6 +5386,8 @@ static bool mesa_a9_registered;
  */
 static bool enable;
 module_param(enable, bool, 0444);
+module_param(t8010_enrol_record, uint, 0644);
+MODULE_PARM_DESC(t8010_enrol_record, "T8010 enrolment image record: 0 = as iOS (default), 1 = image number always 1, 2 = +0x04 set and a random UUID (comparison only)");
 module_param(reload_wait_owner, bool, 0644);
 MODULE_PARM_DESC(reload_wait_owner, "Wait for the supply owner before the reset of the patch reload (default: off, as iOS)");
 module_param(capture_poll_ms, uint, 0644);
