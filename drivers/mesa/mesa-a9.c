@@ -2743,16 +2743,21 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		 * its "postpone the match processing".  +0x48 counts the
 		 * images of the operation from 0; 4 is its last image and
 		 * comes with +0x08 and +0x09, which one image per touch never
-		 * needs, so the count stays at 3.  +0x53 is a new UUID for
-		 * every image of the local sensor.
+		 * needs, so the count stays at 3.  +0x53 is cleared by iOS:
+		 * the 16 bytes stay zero.  In enrolment mode sepOS keeps them
+		 * as the source of the new identity, and every identity of
+		 * iOS has zeros there.
+		 *
+		 * +0x04 belongs to the match flow.  The match sends what the
+		 * flags give (0 with flags 1).  For an enrolment image sepOS
+		 * does not read it and the record carries 0.
 		 */
-		image[0x04] = !(flags & 0x109);
+		image[0x04] = !enroll && !(flags & 0x109);
 		if (first)
 			mesa->relay_image_number = 0;
 		else if (mesa->relay_image_number < 3)
 			mesa->relay_image_number++;
 		put_unaligned_le32(mesa->relay_image_number, image + 0x48);
-		get_random_bytes(image + 0x53, 16);
 	}
 
 	ret = mesa_a9_sbio_xfer(0x06, image, sizeof(image), NULL, 0,
