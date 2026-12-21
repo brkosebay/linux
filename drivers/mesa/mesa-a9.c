@@ -380,6 +380,9 @@ static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
 #define MESA_A9_SEP_FRAME_TAG		0x107	/* a block failed its decryption */
 #define MESA_A9_SEP_FRAME_COUNTER	0x130	/* a block counter is not new */
 #define MESA_A9_SEP_FRAME_CRC		0x193	/* a block failed its CRC */
+/* SBIO 0x08 of the same sepOS. */
+#define MESA_A9_SEP_IMAGE_UNUSABLE	0x191	/* image not usable, go on */
+#define MESA_A9_SEP_ENROL_ENDED		0x56	/* the enrolment was ended */
 
 enum mesa_a9_step {
 	MESA_A9_STEP_NONE,
@@ -911,6 +914,8 @@ struct mesa_a9 {
 	u16 enroll_step_status;
 	u16 enroll_progress;
 	u8 enroll_failed_cmd;
+	bool enroll_touch_sent;		/* this touch's image went to 0x08 */
+	u32 enroll_touch_status;	/* and what 0x08 answered */
 	bool enroll_abort_sent;		/* 0x05 after an unfinished enrolment */
 	u32 enroll_abort_status;
 	u8 enroll_identity[20];
@@ -3037,6 +3042,8 @@ static int mesa_a9_enroll_result_locked(struct mesa_a9 *mesa,
 
 	mesa->enroll_image_eligible = image->image_for_enroll;
 	mesa->enroll_image_error = image->error_raw;
+	mesa->enroll_touch_sent = false;
+	mesa->enroll_touch_status = 0;
 	if (image->image_for_enroll) {
 		reply = kvzalloc(MESA_A9_ENROLL_RESULT_LEN, GFP_KERNEL);
 		if (!reply)
@@ -3046,9 +3053,24 @@ static int mesa_a9_enroll_result_locked(struct mesa_a9 *mesa,
 					&status);
 		if (!ret && out_len != MESA_A9_ENROLL_RESULT_LEN)
 			ret = -EPROTO;
-		if (ret) {
+		mesa->enroll_touch_sent = true;
+		mesa->enroll_touch_status = status;
+		if (ret == -EIO && status == MESA_A9_SEP_IMAGE_UNUSABLE &&
+		    mesa->variant->image_result_min) {
+			/*
+			 * The 14.1 sepOS found the image not usable for the
+			 * template.  The enrolment goes on there, and here:
+			 * the touch brought nothing.
+			 */
+			ret = 0;
+			mesa->enroll_image_eligible = 0;
+		} else if (ret) {
 			mesa->enroll_failed_cmd = 0x08;
 			mesa->enroll_sep_status = status;
+			/* Any other status has ended the enrolment in sepOS. */
+			if (mesa->variant->image_result_min &&
+			    status == MESA_A9_SEP_ENROL_ENDED)
+				dev_err(mesa->dev, "enroll: enrolment refused (0x56): sepOS has ended it\n");
 		} else {
 			mesa->enroll_step_status = get_unaligned_le16(reply + 2);
 			mesa->enroll_progress = get_unaligned_le16(reply + 4);
@@ -3697,13 +3719,25 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches,
 		if (ret != -ETIMEDOUT)
 			idle = 0;
 		mesa->enroll_touches = ++i;
-		dev_info(&mesa->spi->dev,
-			 "enroll: touch %u ret=%d eligible=%u image_error=%d step=%#x progress=%u stored=%u complete=%u failed_cmd=%#x relay_cmd=%#x sep_status=%#x\n",
-			 i, ret, mesa->enroll_image_eligible,
-			 mesa->enroll_image_error, mesa->enroll_step_status,
-			 mesa->enroll_progress, mesa->enroll_stored,
-			 mesa->enroll_complete, mesa->enroll_failed_cmd,
-			 mesa->relay_failed_cmd, mesa->relay_sep_status);
+		if (mesa->variant->image_result_min)
+			dev_info(&mesa->spi->dev,
+				 "enroll: touch %u ret=%d eligible=%u image_error=%d sent_08=%u status_08=%#x step=%#x progress=%u stored=%u complete=%u failed_cmd=%#x relay_cmd=%#x sep_status=%#x\n",
+				 i, ret, mesa->enroll_image_eligible,
+				 mesa->enroll_image_error,
+				 (unsigned int)mesa->enroll_touch_sent,
+				 mesa->enroll_touch_status,
+				 mesa->enroll_step_status,
+				 mesa->enroll_progress, mesa->enroll_stored,
+				 mesa->enroll_complete, mesa->enroll_failed_cmd,
+				 mesa->relay_failed_cmd, mesa->relay_sep_status);
+		else
+			dev_info(&mesa->spi->dev,
+				 "enroll: touch %u ret=%d eligible=%u image_error=%d step=%#x progress=%u stored=%u complete=%u failed_cmd=%#x relay_cmd=%#x sep_status=%#x\n",
+				 i, ret, mesa->enroll_image_eligible,
+				 mesa->enroll_image_error, mesa->enroll_step_status,
+				 mesa->enroll_progress, mesa->enroll_stored,
+				 mesa->enroll_complete, mesa->enroll_failed_cmd,
+				 mesa->relay_failed_cmd, mesa->relay_sep_status);
 		if (ret)
 			break;
 		/* Time to lift the finger before the next capture is started. */
@@ -4476,7 +4510,9 @@ static ssize_t mesa_a9_enroll_read(struct file *file, char __user *ubuf,
 	/* A line of its own: the line above stays as it is for every sensor. */
 	if (mesa->variant->image_result_min)
 		len += scnprintf(buf + len, sizeof(buf) - len,
-				 "enroll_abort_sent=%u enroll_abort_status=%#x\n",
+				 "enroll_touch_sent=%u enroll_touch_status=%#x enroll_abort_sent=%u enroll_abort_status=%#x\n",
+				 (unsigned int)mesa->enroll_touch_sent,
+				 mesa->enroll_touch_status,
 				 (unsigned int)mesa->enroll_abort_sent,
 				 mesa->enroll_abort_status);
 	mutex_unlock(&mesa->lock);
