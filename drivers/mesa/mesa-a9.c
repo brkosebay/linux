@@ -926,6 +926,8 @@ struct mesa_a9 {
 	bool match_identity_found;
 	u8 match_identity[20];
 	u16 match_operation_state;
+	u32 match_score;		/* 0x09 of the 14.1 sepOS: the matcher's score */
+	s32 match_aux;			/* and its second number */
 	u16 match_processing_error;
 	u32 match_assessment;
 	u32 match_feedback;
@@ -2941,8 +2943,22 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 	mesa->match_result_fetched = true;
 	/* Apple treats -1 in the first result word as no matched identity. */
 	mesa->match_identity_found = get_unaligned_le32(match) != U32_MAX;
-	dev_info(&mesa->spi->dev, "match: identity %s, provisional=%u\n",
-		 mesa->match_identity_found ? "found" : "not found", match[0x14]);
+	if (mesa->variant->image_result_min) {
+		/*
+		 * The 14.1 result has the number the matcher compared with
+		 * its threshold at +0xc20 and a second number of the matcher
+		 * at +0xc24.  Two scalars: no template and no image data.  A
+		 * score of 0 for every finger means nothing was compared.
+		 */
+		mesa->match_score = get_unaligned_le32(match + 0xc20);
+		mesa->match_aux = (s32)get_unaligned_le32(match + 0xc24);
+		dev_info(&mesa->spi->dev, "match: identity %s, provisional=%u score=%u aux=%d\n",
+			 mesa->match_identity_found ? "found" : "not found",
+			 match[0x14], mesa->match_score, mesa->match_aux);
+	} else {
+		dev_info(&mesa->spi->dev, "match: identity %s, provisional=%u\n",
+			 mesa->match_identity_found ? "found" : "not found", match[0x14]);
+	}
 	if (mesa->match_identity_found)
 		memcpy(mesa->match_identity, match, sizeof(mesa->match_identity));
 
@@ -3096,6 +3112,10 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		mesa->relay_sep_status = 0;
 		mesa->match_result_fetched = false;
 		mesa->match_identity_found = false;
+		if (mesa->variant->image_result_min) {
+			mesa->match_score = 0;
+			mesa->match_aux = 0;
+		}
 	}
 
 	ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
@@ -4589,6 +4609,10 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 div_u64(mesa->relay_us, 1000), mesa->relay_us,
 				 mesa->relay_image_number,
 				 (unsigned int)mesa->relay_session_lost);
+	if (mesa->variant->image_result_min)
+		len += scnprintf(buf + len, 4096 - len,
+				 "match_score=%u match_aux=%d\n",
+				 mesa->match_score, mesa->match_aux);
 	if (mesa->variant->cal_reload)
 		len += scnprintf(buf + len, 4096 - len,
 				 "session_reload=%u session_patch_len_cal=%zu\n",
