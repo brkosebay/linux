@@ -928,6 +928,11 @@ struct mesa_a9 {
 	u16 match_operation_state;
 	u32 match_score;		/* 0x09 of the 14.1 sepOS: the matcher's score */
 	s32 match_aux;			/* and its second number */
+	/* 0x1f after the last 0x09 of the 14.1 sepOS, read as two counts. */
+	u8 match_attempt_limit;
+	u8 match_failed_attempts;
+	bool match_attempts_valid;	/* the two above are of the last 0x09 */
+	bool match_decided;		/* a 0x09 has answered in this boot */
 	u16 match_processing_error;
 	u32 match_assessment;
 	u32 match_feedback;
@@ -2941,6 +2946,14 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 		goto done;
 	}
 	mesa->match_result_fetched = true;
+	/*
+	 * sepOS has counted this image if it did not match.  The counts are
+	 * known again when the 0x1f below has answered.
+	 */
+	if (mesa->variant->image_result_min) {
+		mesa->match_decided = true;
+		mesa->match_attempts_valid = false;
+	}
 	/* Apple treats -1 in the first result word as no matched identity. */
 	mesa->match_identity_found = get_unaligned_le32(match) != U32_MAX;
 	if (mesa->variant->image_result_min) {
@@ -2967,8 +2980,17 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 	/* The iOS trace has 0x1f after only some matches: best effort. */
 	if (!mesa_a9_sbio_xfer(0x1f, NULL, 0, operation_state,
 			       MESA_A9_OPERATION_STATE_LEN, &out_len, &status) &&
-	    out_len == MESA_A9_OPERATION_STATE_LEN)
+	    out_len == MESA_A9_OPERATION_STATE_LEN) {
 		mesa->match_operation_state = get_unaligned_le16(operation_state);
+		if (mesa->variant->image_result_min) {
+			mesa->match_attempt_limit = operation_state[0];
+			mesa->match_failed_attempts = operation_state[1];
+			mesa->match_attempts_valid = true;
+			dev_info(mesa->dev, "match: %u failed attempts, the limit is %u\n",
+				 mesa->match_failed_attempts,
+				 mesa->match_attempt_limit);
+		}
+	}
 	status = 0;
 
 notifications:
@@ -3088,6 +3110,26 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	/* sepOS no longer takes this session's frames: see the relay below. */
 	if (relay && mesa->relay_session_lost)
 		return -ESTALE;
+	/*
+	 * The 14.1 sepOS counts every final no-match and stops matching at
+	 * its limit (0x1f: the limit in byte 0, the failed attempts in byte
+	 * 1; a match clears them).  A further match in the boot is a new
+	 * operation and is allowed, but the last attempt before the limit is
+	 * never used: nothing is sent, nothing is captured.  The same holds
+	 * when the counts could not be read after the last match.
+	 */
+	if (mode == 1 && mesa->variant->image_result_min && mesa->match_decided) {
+		if (!mesa->match_attempts_valid) {
+			dev_err(mesa->dev, "match refused: the failed attempts in sepOS are not known after the last match\n");
+			return -EDQUOT;
+		}
+		if (mesa->match_failed_attempts + 1 >= mesa->match_attempt_limit) {
+			dev_err(mesa->dev, "match refused: %u failed attempts, the limit is %u and its last attempt is kept\n",
+				mesa->match_failed_attempts,
+				mesa->match_attempt_limit);
+			return -EDQUOT;
+		}
+	}
 	if (mesa->capture_attempted && !relay)
 		return -EALREADY;
 
@@ -4611,8 +4653,11 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 (unsigned int)mesa->relay_session_lost);
 	if (mesa->variant->image_result_min)
 		len += scnprintf(buf + len, 4096 - len,
-				 "match_score=%u match_aux=%d\n",
-				 mesa->match_score, mesa->match_aux);
+				 "match_score=%u match_aux=%d match_attempt_limit=%u match_failed_attempts=%u match_attempts_valid=%u\n",
+				 mesa->match_score, mesa->match_aux,
+				 mesa->match_attempt_limit,
+				 mesa->match_failed_attempts,
+				 (unsigned int)mesa->match_attempts_valid);
 	if (mesa->variant->cal_reload)
 		len += scnprintf(buf + len, 4096 - len,
 				 "session_reload=%u session_patch_len_cal=%zu\n",
