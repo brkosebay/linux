@@ -947,6 +947,7 @@ struct mesa_a9 {
  * 250 ms: with a 10 ms status poll the sensor never reached state 7 (frame ready); at 250 ms every touch
  * produced a frame (measured on a j71t).  Apple does not poll at all, it waits for the interrupt.
  */
+static bool reload_wait_owner;
 static unsigned int capture_poll_ms = 250;
 static unsigned int capture_wait_ms = MESA_A9_CAPTURE_WAIT_MS;
 
@@ -2356,8 +2357,21 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 		mesa->flow.sanddollar = mesa->variant->sanddollar;
 		mesa->flow.pair_failcode = mesa->variant->pair_failcode;
 		mesa->flow.reload = mesa->variant->cal_reload;
-		if (mesa->flow.reloading)
+		if (mesa->flow.reloading) {
 			mesa_a9_reload_begin_locked(mesa);
+			/*
+			 * iOS starts this second reset at once.  If the owner
+			 * of the supplies turns out to need its settle time
+			 * after the first cycle, reload_wait_owner=1 waits
+			 * for it here without a new kernel.
+			 */
+			if (reload_wait_owner) {
+				ret = mesa_a9_provider_ready(mesa);
+				dev_info(mesa->dev, "reload: waited for the supply owner: %d\n", ret);
+				if (ret)
+					return ret;
+			}
+		}
 		/* With apple,aop-mesa the owner sends the AOP's reset notices. */
 		/* resetSensorAndLoadPatch: reset type 2 is a full rail cycle. */
 		return mesa_a9_session_power_cycle_locked(mesa);
@@ -5184,6 +5198,8 @@ static bool mesa_a9_registered;
  */
 static bool enable;
 module_param(enable, bool, 0444);
+module_param(reload_wait_owner, bool, 0644);
+MODULE_PARM_DESC(reload_wait_owner, "Wait for the supply owner before the reset of the patch reload (default: off, as iOS)");
 module_param(capture_poll_ms, uint, 0644);
 MODULE_PARM_DESC(capture_poll_ms, "Status poll interval while waiting for a frame");
 module_param(capture_wait_ms, uint, 0644);
