@@ -67,6 +67,8 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/list.h>
@@ -373,6 +375,11 @@ static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
 #define MESA_A9_SEP_RELOAD_REQUIRED	0x12d
 #define MESA_A9_SEP_CAL_SIGNATURE	0x12e
 #define MESA_A9_SEP_CAL_SERIAL		0x12f
+/* SBIO 0x07 of the iOS 14.1 sepOS, about the frame it was given. */
+#define MESA_A9_SEP_FRAME_INVALID	0x16	/* image processing: invalid input */
+#define MESA_A9_SEP_FRAME_TAG		0x107	/* a block failed its decryption */
+#define MESA_A9_SEP_FRAME_COUNTER	0x130	/* a block counter is not new */
+#define MESA_A9_SEP_FRAME_CRC		0x193	/* a block failed its CRC */
 
 enum mesa_a9_step {
 	MESA_A9_STEP_NONE,
@@ -911,7 +918,9 @@ struct mesa_a9 {
 	u8 relay_failed_cmd;
 	u32 relay_sep_status;
 	size_t relay_reply_len;
+	u64 relay_us;			/* round trip of the last SBIO 0x07 */
 	u32 relay_image_number;		/* image of the operation, 0 = first */
+	bool relay_session_lost;	/* sepOS refused the sensor's frame blocks */
 	unsigned long last_match_frame;	/* jiffies of the last frame a verify consumed, 0 = none */
 	bool match_result_fetched;
 	bool match_identity_found;
@@ -2652,6 +2661,23 @@ static void mesa_a9_bracket_abort_locked(struct mesa_a9 *mesa)
 		mesa_a9_sbio_xfer(0x22, NULL, 0, NULL, 0, &out_len, &status);
 }
 
+/*
+ * What each block of a frame says about itself in clear: its two tag bytes,
+ * its length and the 12-byte counter sepOS wants to see rise.  Everything
+ * behind the counter is encrypted by the sensor and is not printed.
+ */
+static void mesa_a9_frame_blocks_log(struct mesa_a9 *mesa, const u8 *frame)
+{
+	size_t n = mesa->variant->subarray_len, off;
+
+	if (!n)
+		return;
+	for (off = 0; off + n <= mesa->variant->frame_len; off += n)
+		dev_info(mesa->dev, "relay: block %zu tag=%#x %#x len=%u counter=%12phN\n",
+			 off / n, frame[off], frame[off + 1],
+			 get_unaligned_le32(frame + off + 3), frame + off + 8);
+}
+
 static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 				      struct mesa_a9_image_result *decoded,
 				      bool enroll, bool first)
@@ -2714,6 +2740,8 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		mesa->relay_failed_cmd = 0x06;
 		goto done;
 	}
+	if (result_min)
+		mesa_a9_frame_blocks_log(mesa, frame);
 	ret = mesa_a9_sbio_xfer(0x65, frame, mesa->variant->frame_len, NULL, 0,
 				&out_len, &status);
 	if (ret) {
@@ -2724,8 +2752,12 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		start = ktime_get_ns();
 	ret = mesa_a9_sbio_xfer(0x07, NULL, 0, result, sizeof(result),
 				&out_len, &status);
-	if (result_min)
+	if (result_min) {
 		end = ktime_get_ns();
+		mesa->relay_us = div_u64(end - start, NSEC_PER_USEC);
+		dev_info(mesa->dev, "relay: 0x07 ret=%d sep_status=%#x reply_len=%zu round_trip_us=%llu\n",
+			 ret, status, out_len, mesa->relay_us);
+	}
 	if (ret) {
 		mesa->relay_failed_cmd = 0x07;
 		goto done;
@@ -3016,13 +3048,16 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	int irqs;
 	unsigned int rearms = 0;
 	unsigned long lift_deadline = 0, clear_since = 0;
-	bool need_lift = false, stale = false;
+	bool need_lift = false, stale = false, crc_retried = false;
 
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
 		return ret;
 	if (!mesa->patch_loaded)
 		return -EHOSTDOWN;
+	/* sepOS no longer takes this session's frames: see the relay below. */
+	if (relay && mesa->relay_session_lost)
+		return -ESTALE;
 	if (mesa->capture_attempted && !relay)
 		return -EALREADY;
 
@@ -3067,6 +3102,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		lift_deadline = mesa->last_match_frame + 3 * HZ;
 		need_lift = time_before(jiffies, lift_deadline);
 	}
+again:
 	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
 		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
 			ret = -ECANCELED;
@@ -3135,7 +3171,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			 * finger that is resting on the sensor produces a new frame right after.  Seen
 			 * on 2026-12-01: an enrolment counted touch 1 before the owner touched.
 			 */
-			stale = first && !polls && mesa->bio.capturing;
+			stale = first && !polls && mesa->bio.capturing && !crc_retried;
 			if (need_lift || stale) {
 				u8 *drop = kvzalloc(2 * frame_len, GFP_KERNEL);
 
@@ -3214,6 +3250,55 @@ wait:
 		relay_ret = mesa_a9_relay_frame_locked(mesa, frame,
 						 &image_result, mode == 2,
 						 first);
+		/*
+		 * What the 14.1 sepOS says about the frame itself.  A frame is
+		 * never relayed twice: sepOS has seen its counters and would
+		 * answer the second time with "not new".
+		 */
+		if (relay_ret && mesa->variant->image_result_min &&
+		    mesa->relay_failed_cmd == 0x07) {
+			switch (mesa->relay_sep_status) {
+			case MESA_A9_SEP_FRAME_CRC:
+				if (crc_retried) {
+					dev_err(mesa->dev, "relay: a second frame failed its CRC in sepOS\n");
+					break;
+				}
+				/* Drop the frame and take one more from the sensor. */
+				crc_retried = true;
+				dev_warn(mesa->dev, "relay: the frame failed its CRC in sepOS, taking a new one\n");
+				memzero_explicit(frame, frame_len);
+				memzero_explicit(zeros, frame_len);
+				kvfree(frame);
+				kvfree(zeros);
+				frame = NULL;
+				zeros = NULL;
+				mesa->capture_complete = false;
+				mesa->capture_len = 0;
+				mesa->relay_failed_cmd = 0;
+				ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
+							 sizeof(mesa_a9_capture_start_tx));
+				if (ret)
+					goto pause;
+				goto again;
+			case MESA_A9_SEP_FRAME_COUNTER:
+			case MESA_A9_SEP_FRAME_TAG:
+				/*
+				 * The sensor and sepOS no longer agree about the
+				 * session.  iOS restarts the sensor here; this
+				 * driver has one session per boot, so it takes
+				 * no further image.
+				 */
+				mesa->relay_session_lost = true;
+				WRITE_ONCE(mesa->bio.needs_recovery, true);
+				dev_err(mesa->dev, "relay: sepOS refused the frame's blocks (%s); a new sensor session is needed\n",
+					mesa->relay_sep_status == MESA_A9_SEP_FRAME_TAG ?
+					"decryption" : "counter not new");
+				break;
+			case MESA_A9_SEP_FRAME_INVALID:
+				dev_err(mesa->dev, "relay: frame rejected by image processing (status 0x16: it does not fit the calibration, or is inconsistent)\n");
+				break;
+			}
+		}
 		if (!relay_ret)
 			relay_ret = mode == 2 ?
 				mesa_a9_enroll_result_locked(mesa,
@@ -4484,6 +4569,12 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 			mesa->match_notifications,
 			mesa->match_background_fetches);
 	/* Lines of their own: the lines above stay as they are for every sensor. */
+	if (mesa->variant->image_result_min)
+		len += scnprintf(buf + len, 4096 - len,
+				 "relay_ms=%llu relay_us=%llu relay_image_number=%u relay_session_lost=%u\n",
+				 div_u64(mesa->relay_us, 1000), mesa->relay_us,
+				 mesa->relay_image_number,
+				 (unsigned int)mesa->relay_session_lost);
 	if (mesa->variant->cal_reload)
 		len += scnprintf(buf + len, 4096 - len,
 				 "session_reload=%u session_patch_len_cal=%zu\n",
