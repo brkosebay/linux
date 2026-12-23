@@ -4927,6 +4927,9 @@ static const struct file_operations mesa_a9_sbio_raw_fops = {
 	.write = mesa_a9_sbio_raw_write,
 };
 
+/* The state file: every line of every sensor, with room to spare. */
+#define MESA_A9_STATE_MAX	8192
+
 static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				  size_t count, loff_t *ppos)
 {
@@ -4935,12 +4938,12 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 	char *buf;
 	int len;
 
-	buf = kvzalloc(4096, GFP_KERNEL);
+	buf = kvzalloc(MESA_A9_STATE_MAX, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
 	mutex_lock(&mesa->lock);
-	len = scnprintf(buf, 4096,
+	len = scnprintf(buf, MESA_A9_STATE_MAX,
 			"mesa-a9: AP-side volatile patch and capture transport\n"
 			"armed=%u arm_used=%u powered=%u rail_1v8=%u rail_3v0=%u\n"
 			"spi_mode=%u mode_supported=%u configured=%u bus_hz=%u xfer_hz=%u\n"
@@ -5049,27 +5052,27 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 			mesa->match_background_fetches);
 	/* Lines of their own: the lines above stay as they are for every sensor. */
 	if (mesa->variant->image_result_min)
-		len += scnprintf(buf + len, 4096 - len,
+		len += scnprintf(buf + len, MESA_A9_STATE_MAX - len,
 				 "relay_ms=%llu relay_us=%llu relay_image_number=%u relay_session_lost=%u\n",
 				 div_u64(mesa->relay_us, 1000), mesa->relay_us,
 				 mesa->relay_image_number,
 				 (unsigned int)mesa->relay_session_lost);
 	if (mesa->variant->image_result_min)
-		len += scnprintf(buf + len, 4096 - len,
+		len += scnprintf(buf + len, MESA_A9_STATE_MAX - len,
 				 "match_score=%u match_aux=%d match_attempt_limit=%u match_failed_attempts=%u match_attempts_valid=%u\n",
 				 mesa->match_score, mesa->match_aux,
 				 mesa->match_attempt_limit,
 				 mesa->match_failed_attempts,
 				 (unsigned int)mesa->match_attempts_valid);
 	if (mesa->variant->image_result_min)
-		len += scnprintf(buf + len, 4096 - len,
+		len += scnprintf(buf + len, MESA_A9_STATE_MAX - len,
 				 "match_attempts_before=%u match_attempts_left=%d\n",
 				 (unsigned int)mesa->match_attempts_before,
 				 mesa->match_attempts_valid ?
 				 (int)mesa->match_attempt_limit - 1 -
 				 (int)mesa->match_failed_attempts : -1);
 	if (mesa->variant->image_result_min)
-		len += scnprintf(buf + len, 4096 - len,
+		len += scnprintf(buf + len, MESA_A9_STATE_MAX - len,
 				 "match_fresh=%u match_fresh_rule=%u match_lift_seen=%u match_down_seen=%u match_frames_dropped=%u match_status_seq=%s\n",
 				 (unsigned int)mesa->match_fresh,
 				 (unsigned int)READ_ONCE(t8010_match_fresh),
@@ -5079,7 +5082,7 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 mesa->match_seq_len ? mesa->match_seq : "-");
 	/* The same result, read as what it is; and the image's own figures. */
 	if (mesa->variant->image_result_min)
-		len += scnprintf(buf + len, 4096 - len,
+		len += scnprintf(buf + len, MESA_A9_STATE_MAX - len,
 				 "match_score_blanked=%u match_compare_count=%d match_no_templates=%u match_best_part=%d match_rotation=%d match_offset1=%d match_offset2=%d match_result_matched=%u match_result_strong=%u\n",
 				 mesa->match_result_fetched &&
 				 mesa->match_score == U32_MAX,
@@ -5091,7 +5094,7 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 mesa->match_result_matched,
 				 mesa->match_result_strong);
 	if (mesa->variant->image_result_min)
-		len += scnprintf(buf + len, 4096 - len,
+		len += scnprintf(buf + len, MESA_A9_STATE_MAX - len,
 				 "image_quality_valid=%u image_state=%u image_usable=%u image_dirt=%u image_code=%#x image_quality=%u,%u,%u,%u,%u image_context=%*phN\n",
 				 (unsigned int)mesa->image_quality_valid,
 				 mesa->image_q_state, mesa->image_q_usable,
@@ -5102,7 +5105,7 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 (int)sizeof(mesa->image_q_ctx),
 				 mesa->image_q_ctx);
 	if (mesa->variant->cal_reload)
-		len += scnprintf(buf + len, 4096 - len,
+		len += scnprintf(buf + len, MESA_A9_STATE_MAX - len,
 				 "session_reload=%u session_patch_len_cal=%zu finger_during_reload=%d\n",
 				 (unsigned int)mesa->flow.reloading,
 				 mesa->session_patch_len_cal,
