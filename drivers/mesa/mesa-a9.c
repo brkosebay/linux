@@ -333,6 +333,53 @@ static inline int mesa_a9_sensor_response_extract(const u8 *rx, size_t len,
 
 /* <<< MESA_A9_STATUS_CORE_END */
 
+/* >>> MESA_A9_FRESH_CORE_BEGIN (host-testable block) */
+/*
+ * Which frame is a match touch's own.  The sensor has shown no finger for
+ * MESA_A9_FRESH_CLEAR_MS without a break since the request began (state
+ * neither 7, a frame, nor 0x13, a scan, and flags11 bit 1 clear; a resting
+ * finger shows that for some 30 ms after the sensor is armed), and then a
+ * finger or a frame: the sensor was armed with no frame ready and saw no
+ * finger, so that frame is new.  A lift before the frame takes the touch
+ * back.  Every other frame is dropped; no time lets one through.
+ */
+#define MESA_A9_FRESH_CLEAR_MS	400
+
+enum mesa_fresh_verdict {
+	MESA_FRESH_WAIT,	/* no frame */
+	MESA_FRESH_TAKE,	/* this request's frame */
+	MESA_FRESH_DROP,	/* a frame from before the lift */
+};
+
+struct mesa_fresh {
+	bool clear;		/* no finger at the last status */
+	u32 clear_since_ms;
+	bool lift_seen;
+	bool down_seen;
+};
+
+static inline enum mesa_fresh_verdict
+mesa_fresh_step(struct mesa_fresh *f, u8 state, u8 flags11, u32 now_ms)
+{
+	if (state != 7 && state != 0x13 && !(flags11 & 0x2)) {
+		if (!f->clear) {
+			f->clear = true;
+			f->clear_since_ms = now_ms;
+		} else if (now_ms - f->clear_since_ms >= MESA_A9_FRESH_CLEAR_MS) {
+			f->lift_seen = true;
+			f->down_seen = false;
+		}
+		return MESA_FRESH_WAIT;
+	}
+	f->clear = false;
+	if (f->lift_seen)
+		f->down_seen = true;
+	if (state != 7)
+		return MESA_FRESH_WAIT;
+	return f->lift_seen && f->down_seen ? MESA_FRESH_TAKE : MESA_FRESH_DROP;
+}
+/* <<< MESA_A9_FRESH_CORE_END */
+
 /* >>> MESA_A9_FLOW_CORE_BEGIN (host-testable block) */
 /*
  * Apple's cold command-mode-1 order as one deterministic state machine.  The
@@ -957,6 +1004,13 @@ struct mesa_a9 {
 	bool match_attempts_valid;	/* the two above are of the last 0x09 */
 	bool match_decided;		/* a 0x09 has answered in this boot */
 	bool match_attempts_before;	/* the counts were read before the last touch */
+	/* The last match touch of a sensor with the fresh-frame rule. */
+	bool match_fresh;		/* its frame followed a lift and a new touch */
+	bool match_lift_seen;
+	bool match_down_seen;
+	unsigned int match_frames_dropped;
+	unsigned int match_seq_len;
+	char match_seq[160];		/* state/flags11 of every status change */
 	u16 match_processing_error;
 	u32 match_assessment;
 	u32 match_feedback;
@@ -986,6 +1040,7 @@ static bool reload_wait_owner;
  * has.
  */
 static unsigned int t8010_enrol_record;
+static bool t8010_match_fresh = true;
 static unsigned int capture_poll_ms = 250;
 static unsigned int capture_wait_ms = MESA_A9_CAPTURE_WAIT_MS;
 
@@ -3244,8 +3299,24 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	int pause_ret, relay_ret = 0, ret;
 	int irqs;
 	unsigned int rearms = 0;
-	unsigned long lift_deadline = 0, clear_since = 0;
+	unsigned long lift_deadline = 0, clear_since = 0, fresh_deadline = 0;
 	bool need_lift = false, stale = false, crc_retried = false;
+	/*
+	 * A match touch of the 14.1 sepOS counts only with a frame of its own:
+	 * the sensor has shown no finger since the request began, and then a
+	 * finger.  A frame that is ready before that is one of an earlier
+	 * touch (the sensor takes the next frame of a resting finger while
+	 * the previous one is matched, and keeps it across the pause: on
+	 * 2026-12-23 the second touch of a boot matched such a frame, 340 s
+	 * old) and is read and dropped.  There is no time after which an old
+	 * frame passes.
+	 */
+	bool fresh_rule = mode == 1 && mesa->variant->image_result_min;
+	bool fresh_strict = fresh_rule && READ_ONCE(t8010_match_fresh);
+	struct mesa_fresh fresh = { };
+	enum mesa_fresh_verdict verdict = MESA_FRESH_WAIT;
+	unsigned int seq_state = ~0U, seq_flags11 = ~0U;
+	bool unfresh;
 
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
@@ -3341,20 +3412,38 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 
 	poll_ms = clamp(capture_poll_ms, 1U, 2000U);
 	max_polls = DIV_ROUND_UP(clamp(capture_wait_ms, 100U, 600000U), poll_ms);
+	if (fresh_rule) {
+		mesa->match_fresh = false;
+		mesa->match_lift_seen = false;
+		mesa->match_down_seen = false;
+		mesa->match_frames_dropped = 0;
+		mesa->match_seq_len = 0;
+		mesa->match_seq[0] = 0;
+		/* The wait is a time here: an interrupt ends a poll early. */
+		fresh_deadline = jiffies +
+			msecs_to_jiffies(clamp(capture_wait_ms, 100U, 600000U));
+	}
 	/*
 	 * One press, one verdict.  For 3 s after a frame that a verify consumed, the next verify takes a
 	 * frame only once the sensor has shown no finger (state 0x11, flags11 bit 1 clear) for 400 ms;
 	 * frames of the same resting finger are read and dropped.  Seen on 2026-11-30: one press
 	 * satisfied two fprintd-verify runs 250 ms apart.
 	 */
-	if (mode == 1 && mesa->bio.capturing && mesa->last_match_frame) {
+	if (mode == 1 && !fresh_rule && mesa->bio.capturing && mesa->last_match_frame) {
 		lift_deadline = mesa->last_match_frame + 3 * HZ;
 		need_lift = time_before(jiffies, lift_deadline);
 	}
 again:
-	for (polls = 0; mesa->bio.capturing || polls < max_polls; polls++) {
+	for (polls = 0; mesa->bio.capturing || fresh_rule || polls < max_polls; polls++) {
 		if (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)) {
 			ret = -ECANCELED;
+			goto pause;
+		}
+		if (fresh_rule && !mesa->bio.capturing &&
+		    time_after(jiffies, fresh_deadline)) {
+			dev_warn(mesa->dev, "capture: no new touch within the wait (lift seen %u, touch seen %u, %u frames dropped); nothing was sent to sepOS\n",
+				 fresh.lift_seen, fresh.down_seen, mesa->match_frames_dropped);
+			ret = -ETIMEDOUT;
 			goto pause;
 		}
 		ret = mesa_a9_status_once_locked(mesa, &st);
@@ -3377,12 +3466,37 @@ again:
 			seen_context = st.context;
 			logged++;
 		}
+		if (fresh_rule) {
+			bool lifted = fresh.lift_seen;
+
+			verdict = mesa_fresh_step(&fresh, st.state, st.flags11,
+						  jiffies_to_msecs(jiffies));
+			if (fresh.lift_seen && !lifted) {
+				/* The signal to ask for the touch; and the sequence starts over. */
+				dev_info(mesa->dev, "capture: no finger on the sensor; waiting for the touch\n");
+				mesa->match_seq_len = 0;
+				mesa->match_seq[0] = 0;
+				seq_state = ~0U;
+				logged = 0;
+			}
+			/* The status changes that led to the frame that is taken. */
+			if (st.state != seq_state || st.flags11 != seq_flags11) {
+				seq_state = st.state;
+				seq_flags11 = st.flags11;
+				mesa->match_seq_len += scnprintf(mesa->match_seq + mesa->match_seq_len,
+								 sizeof(mesa->match_seq) - mesa->match_seq_len,
+								 "%s%x/%x", mesa->match_seq_len ? "," : "",
+								 st.state, st.flags11);
+			}
+			mesa->match_lift_seen = fresh.lift_seen;
+			mesa->match_down_seen = fresh.down_seen;
+		}
 		/*
 		 * State 0 = idle: the sensor dropped a scan (state 0x11, error 5: the finger left) and ended
 		 * the capture.  Apple re-arms; so do we.  Seen on a j71t during enrolment, after touch 3.
 		 */
 		if (polls && st.state == 0 && !(st.flags11 & 0x70) &&
-		    (mesa->bio.capturing || rearms < 200)) {
+		    (mesa->bio.capturing || fresh_rule || rearms < 200)) {
 			rearms++;
 			ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
 						 sizeof(mesa_a9_capture_start_tx));
@@ -3421,7 +3535,20 @@ again:
 			 * on 2026-12-01: an enrolment counted touch 1 before the owner touched.
 			 */
 			stale = first && !polls && mesa->bio.capturing && !crc_retried;
-			if (need_lift || stale) {
+			/*
+			 * Strict: the frame must follow a lift and a touch of
+			 * this request.  Otherwise at least a frame that is
+			 * ready on the first status read is not this request's.
+			 */
+			unfresh = fresh_rule && !crc_retried &&
+				  (fresh_strict ? verdict != MESA_FRESH_TAKE : !polls);
+			if (unfresh) {
+				mesa->match_frames_dropped++;
+				mesa->match_seq_len = 0;
+				mesa->match_seq[0] = 0;
+				seq_state = ~0U;
+			}
+			if (need_lift || stale || unfresh) {
 				u8 *drop = kvzalloc(2 * frame_len, GFP_KERNEL);
 
 				if (!drop) {
@@ -3439,8 +3566,10 @@ again:
 								 sizeof(mesa_a9_capture_start_tx));
 				if (ret)
 					goto pause;
-				dev_info(&mesa->spi->dev, "capture: %s, frame dropped\n",
-					 stale ? "frame from before the operation" : "resting finger");
+				if (!unfresh || mesa->match_frames_dropped <= 8)
+					dev_info(&mesa->spi->dev, "capture: %s, frame dropped\n",
+						 unfresh ? "frame of a finger that was not lifted since the request" :
+						 stale ? "frame from before the operation" : "resting finger");
 				clear_since = 0;
 				goto wait;
 			}
@@ -3457,10 +3586,12 @@ wait:
 				   (mesa->bio.capturing && READ_ONCE(mesa->bio.cancel)),
 				   msecs_to_jiffies(poll_ms));
 	}
-	if (!mesa->bio.capturing && polls == max_polls) {
+	if (!mesa->bio.capturing && !fresh_rule && polls == max_polls) {
 		ret = -ETIMEDOUT;
 		goto pause;
 	}
+	if (fresh_rule)
+		mesa->match_fresh = fresh.lift_seen && fresh.down_seen;
 
 	ret = mesa_a9_spi_locked(mesa, read_cmd, NULL, sizeof(read_cmd));
 	if (ret)
@@ -4888,6 +5019,15 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 mesa->match_attempts_valid ?
 				 (int)mesa->match_attempt_limit - 1 -
 				 (int)mesa->match_failed_attempts : -1);
+	if (mesa->variant->image_result_min)
+		len += scnprintf(buf + len, 4096 - len,
+				 "match_fresh=%u match_fresh_rule=%u match_lift_seen=%u match_down_seen=%u match_frames_dropped=%u match_status_seq=%s\n",
+				 (unsigned int)mesa->match_fresh,
+				 (unsigned int)READ_ONCE(t8010_match_fresh),
+				 (unsigned int)mesa->match_lift_seen,
+				 (unsigned int)mesa->match_down_seen,
+				 mesa->match_frames_dropped,
+				 mesa->match_seq_len ? mesa->match_seq : "-");
 	/* The same result, read as what it is; and the image's own figures. */
 	if (mesa->variant->image_result_min)
 		len += scnprintf(buf + len, 4096 - len,
@@ -5521,6 +5661,8 @@ static bool mesa_a9_registered;
  */
 static bool enable;
 module_param(enable, bool, 0444);
+module_param(t8010_match_fresh, bool, 0644);
+MODULE_PARM_DESC(t8010_match_fresh, "T8010 match touch: take a frame only after the sensor showed no finger and then a new touch (default: on).  Off: only a frame that is ready before the request is dropped");
 module_param(t8010_enrol_record, uint, 0644);
 MODULE_PARM_DESC(t8010_enrol_record, "T8010 enrolment image record: 0 = as iOS (default), 1 = image number always 1, 2 = +0x04 set and a random UUID (comparison only)");
 module_param(reload_wait_owner, bool, 0644);
