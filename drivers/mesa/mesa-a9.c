@@ -956,6 +956,7 @@ struct mesa_a9 {
 	u8 match_failed_attempts;
 	bool match_attempts_valid;	/* the two above are of the last 0x09 */
 	bool match_decided;		/* a 0x09 has answered in this boot */
+	bool match_attempts_before;	/* the counts were read before the last touch */
 	u16 match_processing_error;
 	u32 match_assessment;
 	u32 match_feedback;
@@ -3196,6 +3197,36 @@ static __maybe_unused int mesa_a9_match_cancel_locked(struct mesa_a9 *mesa)
 	return ret;
 }
 
+/*
+ * The attempt counts of the 14.1 sepOS (0x1f: the limit in byte 0, the failed
+ * attempts in byte 1), read before a match touch.  A read that fails leaves
+ * what is known as it is.
+ */
+static void mesa_a9_match_attempts_read_locked(struct mesa_a9 *mesa)
+{
+	u8 operation_state[MESA_A9_OPERATION_STATE_LEN] = { };
+	size_t out_len = 0;
+	u32 status = 0;
+	int ret;
+
+	mesa->match_attempts_before = false;
+	ret = mesa_a9_sbio_xfer(0x1f, NULL, 0, operation_state,
+				MESA_A9_OPERATION_STATE_LEN, &out_len, &status);
+	if (ret || out_len != MESA_A9_OPERATION_STATE_LEN) {
+		dev_warn(mesa->dev, "match: the attempt counts could not be read before the touch (ret=%d status=%#x)\n",
+			 ret, status);
+		return;
+	}
+	mesa->match_operation_state = get_unaligned_le16(operation_state);
+	mesa->match_attempt_limit = operation_state[0];
+	mesa->match_failed_attempts = operation_state[1];
+	mesa->match_attempts_valid = true;
+	mesa->match_attempts_before = true;
+	dev_info(mesa->dev, "match: before the touch: %u failed attempts, the limit is %u\n",
+		 mesa->match_failed_attempts, mesa->match_attempt_limit);
+	memzero_explicit(operation_state, sizeof(operation_state));
+}
+
 /* mode: 0 = frame only, 1 = match touch, 2 = enrolment touch. */
 static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 				       bool first)
@@ -3231,7 +3262,14 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	 * operation and is allowed, but the last attempt before the limit is
 	 * never used: nothing is sent, nothing is captured.  The same holds
 	 * when the counts could not be read after the last match.
+	 *
+	 * The counts are read again before every touch, so that what sepOS
+	 * holds at that moment decides.  Before the first match of a boot the
+	 * read only reports: byte 1 is a copy of the limit until the user is
+	 * loaded with its flag set, which would read as "no attempt left".
 	 */
+	if (mode == 1 && mesa->variant->image_result_min)
+		mesa_a9_match_attempts_read_locked(mesa);
 	if (mode == 1 && mesa->variant->image_result_min && mesa->match_decided) {
 		if (!mesa->match_attempts_valid) {
 			dev_err(mesa->dev, "match refused: the failed attempts in sepOS are not known after the last match\n");
@@ -4843,6 +4881,13 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 mesa->match_attempt_limit,
 				 mesa->match_failed_attempts,
 				 (unsigned int)mesa->match_attempts_valid);
+	if (mesa->variant->image_result_min)
+		len += scnprintf(buf + len, 4096 - len,
+				 "match_attempts_before=%u match_attempts_left=%d\n",
+				 (unsigned int)mesa->match_attempts_before,
+				 mesa->match_attempts_valid ?
+				 (int)mesa->match_attempt_limit - 1 -
+				 (int)mesa->match_failed_attempts : -1);
 	/* The same result, read as what it is; and the image's own figures. */
 	if (mesa->variant->image_result_min)
 		len += scnprintf(buf + len, 4096 - len,
