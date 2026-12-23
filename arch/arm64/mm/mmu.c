@@ -1960,6 +1960,14 @@ int pmd_free_pte_page(pmd_t *pmdp, unsigned long addr)
 	pte_t *table;
 	pmd_t pmd;
 
+	/*
+	 * C*: the resident monitor walks these tables one step per handshake
+	 * and remembers the table it is in.  A freed page could be reused under
+	 * it and read as descriptors.  Refusing makes vmap() use small pages.
+	 */
+	if (IS_ENABLED(CONFIG_ARM64_CSTAR))
+		return 0;
+
 	pmd = READ_ONCE(*pmdp);
 
 	if (!pmd_table(pmd)) {
@@ -1980,6 +1988,10 @@ int pud_free_pmd_page(pud_t *pudp, unsigned long addr)
 	pmd_t *pmdp;
 	pud_t pud;
 	unsigned long next, end;
+
+	/* See pmd_free_pte_page(). */
+	if (IS_ENABLED(CONFIG_ARM64_CSTAR))
+		return 0;
 
 	pud = READ_ONCE(*pudp);
 
