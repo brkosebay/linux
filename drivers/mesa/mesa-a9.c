@@ -1004,6 +1004,7 @@ struct mesa_a9 {
 	bool match_attempts_valid;	/* the two above are of the last 0x09 */
 	bool match_decided;		/* a 0x09 has answered in this boot */
 	bool match_attempts_before;	/* the counts were read before the last touch */
+	int finger_during_reload;	/* right after the patch reload: 1, 0, -1 = not known */
 	/* The last match touch of a sensor with the fresh-frame rule. */
 	bool match_fresh;		/* its frame followed a lift and a new touch */
 	bool match_lift_seen;
@@ -1041,6 +1042,7 @@ static bool reload_wait_owner;
  */
 static unsigned int t8010_enrol_record;
 static bool t8010_match_fresh = true;
+static bool t8010_finger_probe = true;
 static unsigned int capture_poll_ms = 250;
 static unsigned int capture_wait_ms = MESA_A9_CAPTURE_WAIT_MS;
 
@@ -2548,6 +2550,51 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
  * session material, the calibration nor the proprietary patch blob is
  * exported or logged.
  */
+/*
+ * Was a finger on the sensor while it was reset, calibrated and its patch
+ * reloaded?  The sensor says nothing about a finger during those steps; it
+ * does as soon as it is armed.  So it is armed once right after the reload:
+ * a finger that rests then rested during the reload (the steps before take
+ * some seconds), and an image taken after such a reload can be judged with
+ * that in mind.  Nothing is read from the sensor but its status; a frame it
+ * takes meanwhile stays there and is dropped by the next match touch.
+ */
+static void mesa_a9_finger_probe_locked(struct mesa_a9 *mesa)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(600);
+	struct mesa_a9_status st = { };
+	bool armed = false, finger = false;
+	int ret;
+
+	mesa->finger_during_reload = -1;
+	if (!READ_ONCE(t8010_finger_probe))
+		return;
+	ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
+				 sizeof(mesa_a9_capture_start_tx));
+	if (ret)
+		goto out;
+	do {
+		ret = mesa_a9_status_once_locked(mesa, &st);
+		if (ret)
+			break;
+		if (st.state == 7 || st.state == 0x13 || (st.flags11 & 0x2)) {
+			finger = true;
+			break;
+		}
+		if (st.state == 0x11)
+			armed = true;
+		msleep(20);
+	} while (time_before(jiffies, end));
+	if (mesa_a9_spi_locked(mesa, mesa_a9_capture_pause_tx, NULL,
+			       sizeof(mesa_a9_capture_pause_tx)) && !ret)
+		ret = -EIO;
+	if (!ret && (finger || armed))
+		mesa->finger_during_reload = finger;
+out:
+	dev_info(mesa->dev, "reload: finger on the sensor right after the reload: %d (last state=%#x flags11=%#x, ret=%d)\n",
+		 mesa->finger_during_reload, st.state, st.flags11, ret);
+}
+
 static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_only)
 {
 	struct mesa_a9_status st = { };
@@ -2674,6 +2721,8 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 		dev_info(mesa->dev, "reload: patch %zu bytes before the calibration, %zu bytes after it\n",
 			 mesa->session_patch_len, mesa->session_patch_len_cal);
 	if (mesa->session_ready) {
+		if (mesa->flow.reloading)
+			mesa_a9_finger_probe_locked(mesa);
 		apple_sep_a9_bio_sensor_ready();
 		return 0;
 	}
@@ -5054,9 +5103,10 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 mesa->image_q_ctx);
 	if (mesa->variant->cal_reload)
 		len += scnprintf(buf + len, 4096 - len,
-				 "session_reload=%u session_patch_len_cal=%zu\n",
+				 "session_reload=%u session_patch_len_cal=%zu finger_during_reload=%d\n",
 				 (unsigned int)mesa->flow.reloading,
-				 mesa->session_patch_len_cal);
+				 mesa->session_patch_len_cal,
+				 mesa->flow.reloading ? mesa->finger_during_reload : -1);
 	mutex_unlock(&mesa->lock);
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
@@ -5661,6 +5711,8 @@ static bool mesa_a9_registered;
  */
 static bool enable;
 module_param(enable, bool, 0444);
+module_param(t8010_finger_probe, bool, 0644);
+MODULE_PARM_DESC(t8010_finger_probe, "T8010: look for a finger on the sensor right after the patch reload and record it (default: on)");
 module_param(t8010_match_fresh, bool, 0644);
 MODULE_PARM_DESC(t8010_match_fresh, "T8010 match touch: take a frame only after the sensor showed no finger and then a new touch (default: on).  Off: only a frame that is ready before the request is dropped");
 module_param(t8010_enrol_record, uint, 0644);
