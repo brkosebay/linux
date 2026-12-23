@@ -1646,6 +1646,16 @@ config ARM64_CSTAR
 	  save and restore (CPU_PM). The only system sleep is suspend-to-idle,
 	  in which the cores wait in WFI as they do when idle.
 
+config ARM64_CSTAR_RESTART
+	bool "Restart a C* system through m1n1"
+	depends on ARM64_CSTAR && ARM64_16K_PAGES && SMP
+	default y
+	help
+	  A reset of the chip ends in the previous OS. With this, a restart
+	  can enter m1n1 instead, which puts the hardware back and boots
+	  Linux from the disk. Write the m1n1 body to /dev/cstar-m1n1 first;
+	  without one, a restart is the ordinary reset.
+
 choice
 	prompt "Virtual address space size"
 	default ARM64_VA_BITS_52

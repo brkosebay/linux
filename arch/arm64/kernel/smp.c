@@ -43,6 +43,7 @@
 #include <asm/cpu.h>
 #include <asm/cstar.h>
 #include <asm/cputype.h>
+#include <asm/cstar-restart.h>
 #include <asm/cpu_ops.h>
 #include <asm/daifflags.h>
 #include <asm/kvm_mmu.h>
@@ -923,6 +924,10 @@ void __noreturn arm64_nmi_cpu_stop(struct pt_regs *regs, bool die_on_crash)
 
 	if (crash && die_on_crash)
 		__cpu_try_die(cpu);
+
+	/* Does not return when a C* system restarts through m1n1 */
+	if (!crash)
+		cstar_restart_park_cpu();
 
 	/* just in case */
 	cpu_park_loop();

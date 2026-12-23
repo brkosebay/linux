@@ -73,6 +73,7 @@ struct cstar_regs {
 
 extern struct cstar_regs __cstar_regs;
 extern phys_addr_t cstar_root_pa;
+extern u64 cstar_xnu_vbar;
 
 void __init cstar_init(void);
 void __init cstar_reserve_keep(void);

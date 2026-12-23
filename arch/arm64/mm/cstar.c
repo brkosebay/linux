@@ -35,7 +35,7 @@ static enum cstar_state cstar_state;
 static phys_addr_t cstar_phys_base, cstar_mem_size;
 static phys_addr_t cstar_keep_pa;
 static size_t cstar_keep_len;
-static u64 cstar_xnu_vbar;
+u64 cstar_xnu_vbar;
 
 static bool __init cstar_u64_prop(int chosen, const char *name, u64 *out)
 {
