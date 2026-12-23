@@ -934,8 +934,23 @@ struct mesa_a9 {
 	bool match_identity_found;
 	u8 match_identity[20];
 	u16 match_operation_state;
-	u32 match_score;		/* 0x09 of the 14.1 sepOS: the matcher's score */
-	s32 match_aux;			/* and its second number */
+	u32 match_score;		/* 0x09 of the 14.1 sepOS: +0xc20, blanked to -1 by sepOS */
+	s32 match_aux;			/* +0xc24: detailed comparisons the matcher ran */
+	/* Scalars of the best candidate in the 14.1 0x09 result; not blanked. */
+	s16 match_best_part;		/* +0x24, -1 = no placement with enough overlap */
+	s16 match_rotation;		/* +0x26, 512 units = one turn */
+	s16 match_offset1;		/* +0x28 */
+	s16 match_offset2;		/* +0x2a */
+	u8 match_result_matched;	/* +0xc60 */
+	u8 match_result_strong;		/* +0xc61 */
+	/* Quality figures of the 14.1 0x07 reply for the last image. */
+	bool image_quality_valid;
+	u8 image_q_state;		/* +0x02 */
+	u8 image_q_usable;		/* +0x07 */
+	u8 image_q_dirt;		/* +0x08 */
+	u8 image_q_code;		/* +0x0e */
+	u32 image_q_num[5];		/* +0x18..+0x28 */
+	u8 image_q_ctx[20];		/* +0x2c..+0x3f */
 	/* 0x1f after the last 0x09 of the 14.1 sepOS, read as two counts. */
 	u8 match_attempt_limit;
 	u8 match_failed_attempts;
@@ -2825,6 +2840,33 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		decoded->processing_start = start;
 		decoded->processing_end = end;
 		mesa->relay_reply_len = out_len;
+		/*
+		 * The quality figures of the reply: numbers about the image,
+		 * no image data.  The gates of sepOS are pass or fail; a weak
+		 * image that passes shows only here.
+		 */
+		if (out_len >= 0x40) {
+			unsigned int i;
+
+			mesa->image_q_state = result[0x02];
+			mesa->image_q_usable = result[0x07];
+			mesa->image_q_dirt = result[0x08];
+			mesa->image_q_code = result[0x0e];
+			for (i = 0; i < ARRAY_SIZE(mesa->image_q_num); i++)
+				mesa->image_q_num[i] =
+					get_unaligned_le32(result + 0x18 + 4 * i);
+			memcpy(mesa->image_q_ctx, result + 0x2c,
+			       sizeof(mesa->image_q_ctx));
+			mesa->image_quality_valid = true;
+			dev_info(mesa->dev, "relay: image state=%u usable=%u dirt=%u code=%#x quality=%u,%u,%u,%u,%u context=%*phN\n",
+				 mesa->image_q_state, mesa->image_q_usable,
+				 mesa->image_q_dirt, mesa->image_q_code,
+				 mesa->image_q_num[0], mesa->image_q_num[1],
+				 mesa->image_q_num[2], mesa->image_q_num[3],
+				 mesa->image_q_num[4],
+				 (int)sizeof(mesa->image_q_ctx),
+				 mesa->image_q_ctx);
+		}
 		goto done;
 	}
 	if (out_len != sizeof(result)) {
@@ -2985,16 +3027,33 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 	mesa->match_identity_found = get_unaligned_le32(match) != U32_MAX;
 	if (mesa->variant->image_result_min) {
 		/*
-		 * The 14.1 result has the number the matcher compared with
-		 * its threshold at +0xc20 and a second number of the matcher
-		 * at +0xc24.  Two scalars: no template and no image data.  A
-		 * score of 0 for every finger means nothing was compared.
+		 * Scalars of the 14.1 result; no template and no image data.
+		 * +0xc20 is the score, which sepOS overwrites with -1 unless
+		 * the device has an entitlement this one lacks: it is never
+		 * a score here and never an error.  +0xc24 counts the detailed
+		 * comparisons the matcher ran: 0 with no identity found means
+		 * the matcher was skipped, the user has no templates loaded.
+		 * +0x24..+0x2b describe the best candidate and are not
+		 * blanked: the template part (-1 = no placement with enough
+		 * overlap), its rotation (512 = one turn) and two offsets.
 		 */
 		mesa->match_score = get_unaligned_le32(match + 0xc20);
 		mesa->match_aux = (s32)get_unaligned_le32(match + 0xc24);
-		dev_info(&mesa->spi->dev, "match: identity %s, provisional=%u score=%u aux=%d\n",
+		mesa->match_best_part = (s16)get_unaligned_le16(match + 0x24);
+		mesa->match_rotation = (s16)get_unaligned_le16(match + 0x26);
+		mesa->match_offset1 = (s16)get_unaligned_le16(match + 0x28);
+		mesa->match_offset2 = (s16)get_unaligned_le16(match + 0x2a);
+		mesa->match_result_matched = match[0xc60];
+		mesa->match_result_strong = match[0xc61];
+		dev_info(&mesa->spi->dev, "match: identity %s, provisional=%u score_blanked=%u compare_count=%d best_part=%d rotation=%d offsets=%d,%d matched=%u strong=%u\n",
 			 mesa->match_identity_found ? "found" : "not found",
-			 match[0x14], mesa->match_score, mesa->match_aux);
+			 match[0x14], mesa->match_score == U32_MAX,
+			 mesa->match_aux, mesa->match_best_part,
+			 mesa->match_rotation, mesa->match_offset1,
+			 mesa->match_offset2, mesa->match_result_matched,
+			 mesa->match_result_strong);
+		if (!mesa->match_identity_found && !mesa->match_aux)
+			dev_warn(mesa->dev, "match: the matcher ran no comparison: no templates are loaded for this user (not a no-match of a finger)\n");
 	} else {
 		dev_info(&mesa->spi->dev, "match: identity %s, provisional=%u\n",
 			 mesa->match_identity_found ? "found" : "not found", match[0x14]);
@@ -3212,6 +3271,13 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 		if (mesa->variant->image_result_min) {
 			mesa->match_score = 0;
 			mesa->match_aux = 0;
+			mesa->match_best_part = 0;
+			mesa->match_rotation = 0;
+			mesa->match_offset1 = 0;
+			mesa->match_offset2 = 0;
+			mesa->match_result_matched = 0;
+			mesa->match_result_strong = 0;
+			mesa->image_quality_valid = false;
 		}
 		/*
 		 * A further match in a boot is a new operation.  What the
@@ -4777,6 +4843,30 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 				 mesa->match_attempt_limit,
 				 mesa->match_failed_attempts,
 				 (unsigned int)mesa->match_attempts_valid);
+	/* The same result, read as what it is; and the image's own figures. */
+	if (mesa->variant->image_result_min)
+		len += scnprintf(buf + len, 4096 - len,
+				 "match_score_blanked=%u match_compare_count=%d match_no_templates=%u match_best_part=%d match_rotation=%d match_offset1=%d match_offset2=%d match_result_matched=%u match_result_strong=%u\n",
+				 mesa->match_result_fetched &&
+				 mesa->match_score == U32_MAX,
+				 mesa->match_aux,
+				 mesa->match_result_fetched &&
+				 !mesa->match_identity_found && !mesa->match_aux,
+				 mesa->match_best_part, mesa->match_rotation,
+				 mesa->match_offset1, mesa->match_offset2,
+				 mesa->match_result_matched,
+				 mesa->match_result_strong);
+	if (mesa->variant->image_result_min)
+		len += scnprintf(buf + len, 4096 - len,
+				 "image_quality_valid=%u image_state=%u image_usable=%u image_dirt=%u image_code=%#x image_quality=%u,%u,%u,%u,%u image_context=%*phN\n",
+				 (unsigned int)mesa->image_quality_valid,
+				 mesa->image_q_state, mesa->image_q_usable,
+				 mesa->image_q_dirt, mesa->image_q_code,
+				 mesa->image_q_num[0], mesa->image_q_num[1],
+				 mesa->image_q_num[2], mesa->image_q_num[3],
+				 mesa->image_q_num[4],
+				 (int)sizeof(mesa->image_q_ctx),
+				 mesa->image_q_ctx);
 	if (mesa->variant->cal_reload)
 		len += scnprintf(buf + len, 4096 - len,
 				 "session_reload=%u session_patch_len_cal=%zu\n",
