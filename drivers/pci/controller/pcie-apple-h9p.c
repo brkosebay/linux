@@ -1647,29 +1647,24 @@ static int apple_h9p_pcie_config_write(struct pci_bus *bus, unsigned int devfn,
 	return pci_generic_config_write(bus, devfn, where, size, val);
 }
 
-static unsigned int apple_h9p_pcie_bus_to_port(struct apple_h9p_pcie *pcie,
-					       unsigned int bus)
+/*
+ * The port of @pdev: the slot of its root port on the root bus. The bus
+ * numbers in the root port's registers are not used for this. A rescan of the
+ * root bus clears them for a moment on every bridge (pci_scan_bridge_extend()
+ * under PCI_REASSIGN_ALL_BUS), and the late ports are brought up with such a
+ * rescan while the storage port already carries I/O. A lookup through the
+ * registers then finds no port, and an NVMMU slot release fails: the slot
+ * stays mapped and the controller can no longer be drained for sleep.
+ */
+static unsigned int apple_h9p_pcie_pdev_port(struct apple_h9p_pcie *pcie,
+					     struct pci_dev *pdev)
 {
-	unsigned int port;
+	struct pci_dev *rp = pcie_find_root_port(pdev);
 
-	for (port = 0; port < pcie->num_ports; port++) {
-		u32 cfg, sec, sub;
+	if (!rp || PCI_SLOT(rp->devfn) >= pcie->num_ports)
+		return pcie->num_ports;
 
-		if (!(pcie->enabled_ports & BIT(port)))
-			continue;
-
-		cfg = readl(pcie->base_config + port * H9P_CFG_PORT_STRIDE +
-			    PCI_PRIMARY_BUS);
-		sec = (cfg >> 8) & 0xff;
-		sub = (cfg >> 16) & 0xff;
-
-		if (!sec || !sub || sec == 0xff || sub == 0xff)
-			continue;
-		if (bus >= sec && bus <= sub)
-			return port;
-	}
-
-	return pcie->num_ports;
+	return PCI_SLOT(rp->devfn);
 }
 
 static int apple_h9p_pcie_device_port(struct apple_h9p_pcie *pcie,
@@ -1684,7 +1679,7 @@ static int apple_h9p_pcie_device_port(struct apple_h9p_pcie *pcie,
 	if (!pdev->bus)
 		return -ENODEV;
 
-	return apple_h9p_pcie_bus_to_port(pcie, pdev->bus->number);
+	return apple_h9p_pcie_pdev_port(pcie, pdev);
 }
 
 static int apple_h9p_set_msi_range(struct apple_h9p_pcie *pcie,
@@ -1777,7 +1772,7 @@ static int apple_h9p_msi_alloc(struct irq_domain *domain, unsigned int virq,
 	if (!pdev->bus)
 		return -ENOSPC;
 
-	port = apple_h9p_pcie_bus_to_port(pcie, pdev->bus->number);
+	port = apple_h9p_pcie_pdev_port(pcie, pdev);
 	if (port >= pcie->num_ports)
 		return -ENOSPC;
 	if (!(pcie->enabled_ports & BIT(port)))
