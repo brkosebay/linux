@@ -1041,6 +1041,9 @@ struct mesa_a9 {
 
 	/* prepareSession entered and no reset-status teardown has closed it. */
 	bool sep_session_active;
+	/* sepOS came from a running iOS, with its session and calibration */
+	bool inherited;
+	bool start_seen;
 
 	bool armed;
 	bool arm_used;			/* arm is one-way per boot */
@@ -3300,6 +3303,50 @@ static enum mesa_a9_rec_reason mesa_a9_flow_retry_reason(
 }
 
 /*
+ * The fingers that an inherited sepOS holds.  There is no catacomb to load
+ * them from, so the list comes from the enclave itself: SBIO 0x6e with the
+ * user id returns 20 bytes per identity, the user id and the UUID.  It
+ * changes nothing.  Without the list a match cannot be told from a stranger's
+ * identity, so a failure leaves the list empty and every verify ends as no
+ * match.
+ */
+static void mesa_a9_inherited_ids_locked(struct mesa_a9 *mesa)
+{
+	struct sep_bio_a9_identities5 *ids = &mesa->bio.ids;
+	const size_t entry = sizeof(__le32) + SEP_BIO_UUID_LEN;
+	u8 list[SEP_BIO_A9_CAPACITY5 * (sizeof(__le32) + SEP_BIO_UUID_LEN)];
+	__le32 uid = cpu_to_le32(MESA_A9_USER_ID);
+	size_t len = 0;
+	u32 status = 0;
+	unsigned int i;
+	int ret;
+
+	ret = mesa_a9_sbio_xfer(0x6e, &uid, sizeof(uid), list, sizeof(list),
+				&len, &status);
+	if (!ret && (status || len % entry))
+		ret = -EPROTO;
+	for (i = 0; !ret && i < len / entry; i++)
+		if (get_unaligned_le32(list + i * entry) != MESA_A9_USER_ID ||
+		    !memchr_inv(list + i * entry + sizeof(__le32), 0,
+				SEP_BIO_UUID_LEN))
+			ret = -EPROTO;
+	if (ret) {
+		dev_warn(mesa->dev, "inherited: no list of fingers (%d, sep_status=%#x)\n",
+			 ret, status);
+		return;
+	}
+	mutex_lock(&mesa->bio.lock);
+	memset(ids, 0, sizeof(*ids));
+	ids->count = len / entry;
+	for (i = 0; i < ids->count; i++)
+		memcpy(ids->id[i].uuid, list + i * entry + sizeof(__le32),
+		       SEP_BIO_UUID_LEN);
+	mutex_unlock(&mesa->bio.lock);
+	dev_info(mesa->dev, "inherited: %u fingers of iOS in the enclave\n",
+		 ids->count);
+}
+
+/*
  * One bring-up under mesa->lock: Apple's resetSensor and, while the SEP
  * holds no completed calibration, setCalibrationData. A prior AP session is
  * closed by the validated reset-status callback, before prepareSession. The
@@ -3381,7 +3428,13 @@ static int mesa_a9_bringup_locked(struct mesa_a9 *mesa,
 		 mesa_a9_stop_name(mesa->flow.stop_reason),
 		 mesa->flow.stop_ret, mesa->flow.stop_cmd,
 		 mesa->flow.stop_sep_status, mesa->flow.steps);
+	/* The calibration of iOS did not serve: the next start sends ours. */
+	if (runtime && mesa->inherited && !mesa->session_ready &&
+	    mesa->flow.stop_reason == MESA_A9_STOP_RELOAD)
+		mesa->calibration_applied = false;
 	if (mesa->session_ready) {
+		if (mesa->inherited && !mesa->bio.ids.count)
+			mesa_a9_inherited_ids_locked(mesa);
 		/* Anything still staged was not needed: the SEP has it. */
 		mesa_a9_calibration_clear_locked(mesa);
 		WRITE_ONCE(mesa->bio.needs_recovery, false);
@@ -3390,6 +3443,8 @@ static int mesa_a9_bringup_locked(struct mesa_a9 *mesa,
 	}
 
 	*retry = mesa_a9_flow_retry_reason(mesa);
+	if (runtime && !mesa->calibration_applied)
+		*retry = MESA_A9_REC_NONE;	/* no calibration is staged */
 	ret = mesa->flow.stop_ret ? mesa->flow.stop_ret : -ECANCELED;
 	/* Rails off, patch gone; the blob stays only for a retry that needs it. */
 	mesa_a9_patch_clear_locked(mesa);
@@ -5631,6 +5686,18 @@ static int mesa_a9_start_arm_locked(struct mesa_a9 *mesa)
 	ret = apple_sep_a9_sbio_check_notifications(MESA_A9_NOTIFY_TAGS);
 	if (ret)
 		return ret;
+
+	/*
+	 * An inherited sepOS holds the calibration that iOS sent and the
+	 * session that iOS opened: the first run is the runtime flow, and it
+	 * closes that session as after a sensor reset.
+	 */
+	if (!mesa->start_seen && apple_sep_a9_inherited()) {
+		mesa->inherited = true;
+		mesa->calibration_applied = true;
+		mesa->sep_session_active = true;
+	}
+	mesa->start_seen = true;
 
 	/* A blob kept for a retry that still has to send it is used as it is. */
 	if (!mesa->calibration_applied && !mesa->calibration_buf) {
