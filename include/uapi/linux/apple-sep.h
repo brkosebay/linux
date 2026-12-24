@@ -258,6 +258,18 @@ struct sep_bio_a9_identities5 {
 #define SEP_A9_ST_XART_SAVE_REFUSED (1U << 16)
 /* The xART responder answers sepOS: capability given and not stopped. */
 #define SEP_A9_ST_XART_SERVING      (1U << 17)
+/*
+ * sepOS was started by the iOS that Linux was started from.  SEP_A9_BOOT
+ * takes it over: no image is read, SEP_A9_ARTS_INIT returns EALREADY, and
+ * the keys and templates that iOS loaded are there.
+ */
+#define SEP_A9_ST_INHERITED         (1U << 18)
+/*
+ * An inherited sepOS asks for its store and nothing serves it.  Requests to
+ * its services fail with EPERM until SEP_A9_XART_START with
+ * SEP_A9_XART_RESUME, which answers the request that waits.
+ */
+#define SEP_A9_ST_STORE_WANTED      (1U << 19)
 
 struct sep_a9_status {
 	__u32 version;
@@ -344,6 +356,13 @@ struct sep_a9_art_reply {
 	__u32 action;
 	__u32 generation;	/* > 0 for SAVED; optional expected gen for ABORT */
 };
+
+/*
+ * struct sep_a9_xart_start.flags.  For an inherited sepOS, and only there:
+ * serve the store of iOS from here on.  iOS gave the capability already, so
+ * tag and cap_query are zero.  Needs SEP_A9_XART_SHARED_SELECT first.
+ */
+#define SEP_A9_XART_RESUME (1U << 0)
 
 struct sep_a9_xart_start {
 	__u32 tag;

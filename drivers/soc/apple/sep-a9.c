@@ -1596,11 +1596,21 @@ struct sep_boot {
 	DECLARE_BITMAP(seen, 256);	/* sep_handle_msg_from_seprom */
 	u32 data[256];
 	bool booted, discovered;
+	bool awake;			/* sepOS answered the nap wake */
 };
 
 struct sep_a9 {
 	const struct sep_soc_data *soc;
 	struct sep_boot *boot;		/* synchronous cold path, under cfg_lock */
+	/*
+	 * Linux was started from a running iOS: sepOS runs already, with the
+	 * buffers and the templates of iOS.  Constant after probe.
+	 */
+	bool inherited;
+	/* A storage request of such a sepOS that nobody serves, under lock */
+	u64 unserved_word;		/* never printed */
+	unsigned int unserved;		/* xARM requests held back */
+	bool unserved_art;		/* an ART SAVE, which is never answered */
 	int boot_result;		/* under lock */
 	bool boot_ok;			/* under lock */
 	bool arts_manifest_ok;		/* under lock */
@@ -2455,6 +2465,34 @@ out:
 	return true;
 }
 
+/*
+ * An inherited sepOS asks for its anti-replay store and no store is served.
+ * It gets no answer: a wrong one could make it replace the record of iOS.
+ * The word is kept for SEP_A9_XART_START, and until then nothing more is
+ * sent to a service, see sep_gl_shared_check().  An ART SAVE stays that way.
+ */
+static bool sep_unserved_rx(struct sep_a9 *sep, u64 msg)
+{
+	u8 ep = SEP_MSG_GET_EP(msg);
+	const struct sep_ep *e = &sep->eps[ep];
+	bool art;
+
+	lockdep_assert_held(&sep->lock);
+	if (!sep->inherited || !e->has_name)
+		return false;
+	art = e->name == SEP_NAME_ARTS && sep_arts_is_save_request(msg, ep);
+	if (!art && (e->name != SEP_NAME_XARM || sep->xart_ran))
+		return false;
+	if (art)
+		sep->unserved_art = true;
+	else if (!sep->unserved++)
+		sep->unserved_word = msg;
+	dev_crit(sep->dev,
+		 "inherited: sepOS asks for storage (ep %#04x op %#x); not answered, no further request is sent\n",
+		 ep, SEP_MSG_GET_OP(msg));
+	return true;
+}
+
 /* Keep pre-arm xarm words out of the ordinary log; retain only the cap query. */
 static bool sep_xart_capture_prearm_rx(struct sep_a9 *sep, u64 msg)
 {
@@ -2481,6 +2519,8 @@ static void sep_boot_rx(struct sep_boot *boot, u64 msg)
 		boot->data[op] = SEP_MSG_GET_DATA(msg);
 	} else if (!ep && op == 0x0d) {
 		boot->booted = true;
+	} else if (!ep && (op == SEP_OP_NAP_AWAKE || op == SEP_OP_OS_ACTIVE)) {
+		boot->awake = true;
 	}
 }
 
@@ -2519,6 +2559,11 @@ static int sep_drain_capture(struct sep_a9 *sep, struct sep_boot *boot)
 		if (SEP_MSG_GET_EP(msg) == SEP_EP_DISCOVERY) {
 			sep_discovery_rx(sep, msg);
 		} else {
+			if (sep_unserved_rx(sep, msg)) {
+				sep->rx_count++;
+				sep->last_rx = jiffies;
+				goto next;
+			}
 			if (sep_xart_capture_prearm_rx(sep, msg)) {
 				sep->rx_count++;
 				sep->last_rx = jiffies;
@@ -3757,6 +3802,8 @@ static int sep_ep_alloc(struct sep_a9 *sep, u8 ep, size_t send_len,
 		return -EIO;	/* partial or unconfirmed publish; do not reuse */
 	if (!sep_ep_complete(&adv))
 		return -ENOENT;	/* no complete advertisement for ep */
+	if (sep->inherited)
+		return -ENODEV;	/* sepOS keeps the buffers of iOS */
 	if (!sep_ool_size_ok(send_len, adv.in_min, adv.in_max) ||
 	    !sep_ool_size_ok(recv_len, adv.out_min, adv.out_max))
 		return -ERANGE;
@@ -4519,6 +4566,10 @@ out:
  * told apart from here, and only a service's request can start the second
  * step, so none is passed on.
  *
+ * A sepOS taken over from a running iOS holds the same records and templates,
+ * so all of this applies to it before a store is selected as well.  Nothing
+ * is let through while it waits for storage that nobody serves.
+ *
  * Called under cfg_lock, which the store selection holds too.
  */
 static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
@@ -4526,12 +4577,13 @@ static int sep_gl_shared_check(struct sep_a9 *sep, unsigned int ep, int cmd)
 	bool has_name, save_refused;
 	u32 name;
 
-	if (READ_ONCE(sep->gl_mode) == SEP_GL_OFF || ep > SEP_EP_CLIENT_MAX)
+	if ((READ_ONCE(sep->gl_mode) == SEP_GL_OFF && !sep->inherited) ||
+	    ep > SEP_EP_CLIENT_MAX)
 		return 0;
 	mutex_lock(&sep->lock);
 	has_name = sep->eps[ep].has_name;
 	name = sep->eps[ep].name;
-	save_refused = sep->gl_save_refused;
+	save_refused = sep->gl_save_refused || sep->unserved || sep->unserved_art;
 	mutex_unlock(&sep->lock);
 	if (save_refused)
 		return -EPERM;
@@ -4551,7 +4603,7 @@ static bool sep_gl_save_refused(struct sep_a9 *sep)
 	bool refused;
 
 	mutex_lock(&sep->lock);
-	refused = sep->gl_save_refused;
+	refused = sep->gl_save_refused || sep->unserved || sep->unserved_art;
 	mutex_unlock(&sep->lock);
 	return refused;
 }
@@ -4632,16 +4684,26 @@ static bool sep_bio_wb_allows(u8 command)
 }
 
 /*
- * True once this boot serves iOS's own xART store, read-only or read-write.
- * It does not go back to false while the SEP driver is bound.
+ * True once this boot serves iOS's own xART store, read-only or read-write,
+ * and always for a sepOS taken over from a running iOS: both hold iOS's
+ * templates.  It does not go back to false while the SEP driver is bound.
  */
 bool apple_sep_a9_xart_shared(void)
 {
 	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
 
-	return sep && READ_ONCE(sep->gl_mode) != SEP_GL_OFF;
+	return sep && (sep->inherited || READ_ONCE(sep->gl_mode) != SEP_GL_OFF);
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_xart_shared);
+
+/* True when sepOS was taken over from a running iOS, not booted by Linux. */
+bool apple_sep_a9_inherited(void)
+{
+	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
+
+	return sep && sep->inherited;
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_inherited);
 
 bool apple_sep_a9_no_ios_consented(void)
 {
@@ -7007,6 +7069,165 @@ out:
 }
 
 /*
+ * The endpoints of the A9's sepOS that Linux uses, as sepOS announces them on
+ * a cold boot, with the buffer sizes that iOS gives them.  An inherited sepOS
+ * announced them to iOS and does not do it again.
+ */
+static const struct {
+	u8 ep;
+	u32 name;
+	u32 len;
+} sep_inherited_eps[] = {
+	{ 0x02, SEP_NAME_ARTS, 0x4000 },
+	{ 0x08, SEP_NAME_SBIO, 0x4000 },
+	{ 0x12, SEP_NAME_SKS,  0x8000 },
+	{ 0x13, SEP_NAME_XARM, 0x8000 },
+};
+
+#define SEP_INHERITED_PROP	"apple,cstar-sep-buffers"
+#define SEP_INHERITED_CELLS	5	/* endpoint, send pa, len, recv pa, len */
+
+/* sepOS writes to these pages at any time: Linux must not own one of them. */
+static bool sep_inherited_reserved(u64 pa, u64 len)
+{
+	u64 at;
+
+	if (!PAGE_ALIGNED(pa) || !PAGE_ALIGNED(len) || !len)
+		return false;
+	for (at = pa; at < pa + len; at += PAGE_SIZE)
+		if (pfn_valid(PHYS_PFN(at)) &&
+		    !PageReserved(pfn_to_page(PHYS_PFN(at))))
+			return false;
+	return true;
+}
+
+/*
+ * Take over the sepOS of the iOS that Linux was started from.
+ *
+ * It keeps running over iOS's shutdown: its endpoints answer, and it holds
+ * the keys and the templates that iOS loaded.  It refuses a second buffer
+ * for an endpoint, so the ones iOS gave it are used where they are.  m1n1
+ * finds them in iOS's memory, keeps them out of Linux's and lists them in
+ * /chosen.  Nothing of a cold boot is sent, no ticket and no register write.
+ * The one message is the wake from the nap that iOS leaves sepOS in.
+ *
+ * Any doubt stops here, and there is no way from here to a cold boot.
+ */
+static int sep_a9_take_over(struct sep_a9 *sep)
+{
+	u64 q[SEP_INHERITED_CELLS * 16];
+	struct sep_boot *b = sep->boot;
+	unsigned int i, j, adopted = 0;
+	ktime_t deadline;
+	u32 ps, snd, rx;
+	int ret, n;
+
+	lockdep_assert_held(&sep->cfg_lock);
+	if (sep->running || sep->rx_count || sep->tx_count)
+		return -EBUSY;
+	/* iOS leaves the clock gated until an access, so not "actual on". */
+	ret = sep_pwrstate_read(&ps);
+	if (ret)
+		return ret;
+	if ((ps & SEP_PS_RESET) || !FIELD_GET(SEP_PS_ACTUAL, ps) ||
+	    FIELD_GET(SEP_PS_TARGET, ps) != SEP_PS_ACTIVE) {
+		dev_err(sep->dev, "inherited: SEP not powered (pmgr=%08x), left alone\n", ps);
+		return -EIO;
+	}
+	n = of_property_count_u64_elems(of_chosen, SEP_INHERITED_PROP);
+	if (n <= 0 || n % SEP_INHERITED_CELLS || n > ARRAY_SIZE(q) ||
+	    of_property_read_u64_array(of_chosen, SEP_INHERITED_PROP, q, n)) {
+		dev_err(sep->dev, "inherited: no usable list of iOS's buffers, SEP left alone\n");
+		return -ENODEV;
+	}
+	ret = sep_boot_stat(sep, &snd, &rx);
+	if (ret || !(snd & rx & SEP_MBOX_STS_EMPTY)) {
+		dev_err(sep->dev, "inherited: mailbox not empty (snd=%#x rx=%#x), SEP left alone\n",
+			snd, rx);
+		return ret ?: -EBUSY;
+	}
+
+	/* Every endpoint must check out before one is used. */
+	for (i = 0; i < ARRAY_SIZE(sep_inherited_eps); i++) {
+		const u32 len = sep_inherited_eps[i].len;
+		struct sep_ep *e = &sep->eps[sep_inherited_eps[i].ep];
+		const u64 *c = NULL;
+		void *send, *recv;
+
+		for (j = 0; j < n; j += SEP_INHERITED_CELLS)
+			if (q[j] == sep_inherited_eps[i].ep)
+				c = &q[j];
+		if (!c || c[2] != len || c[4] != len ||
+		    !sep_inherited_reserved(c[1], len) ||
+		    !sep_inherited_reserved(c[3], len)) {
+			dev_err(sep->dev, "inherited: ep %#04x: buffers missing, not reserved or of another size\n",
+				sep_inherited_eps[i].ep);
+			return -EINVAL;
+		}
+		send = devm_memremap(sep->dev, c[1], len, MEMREMAP_WB);
+		recv = devm_memremap(sep->dev, c[3], len, MEMREMAP_WB);
+		if (IS_ERR(send) || IS_ERR(recv))
+			return -ENOMEM;
+		/* Drop lines from before; the SEP's own writes are in memory. */
+		dcache_clean_inval_poc((unsigned long)send, (unsigned long)send + len);
+		dcache_clean_inval_poc((unsigned long)recv, (unsigned long)recv + len);
+
+		mutex_lock(&sep->lock);
+		e->name = sep_inherited_eps[i].name;
+		e->in_min = e->in_max = len / SEP_OOL_PAGE;
+		e->out_min = e->out_max = len / SEP_OOL_PAGE;
+		e->has_name = true;
+		e->has_ool = true;
+		e->send = send;
+		e->recv = recv;
+		e->send_pa = c[1];
+		e->recv_pa = c[3];
+		e->send_len = len;
+		e->recv_len = len;
+		mutex_unlock(&sep->lock);
+		adopted++;
+	}
+
+	mutex_lock(&sep->lock);
+	for (i = 0; i < ARRAY_SIZE(sep_inherited_eps); i++) {
+		struct sep_ep *e = &sep->eps[sep_inherited_eps[i].ep];
+
+		e->recv_posted = true;
+		e->published = true;
+		if (e->name == SEP_NAME_ARTS)
+			sep->arts_ep = sep_inherited_eps[i].ep;
+	}
+	/* iOS sent the ticket; it is sent once per boot of sepOS. */
+	sep->arts_ran = true;
+	sep->arts_load_ran = true;
+	sep->arts_manifest_ok = true;
+	mutex_unlock(&sep->lock);
+
+	WRITE_ONCE(sep->running, true);
+	ret = sep_send_raw(sep, 0, 0, SEP_OP_NAP_WAKE, 0, 0);
+	deadline = ktime_add_us(ktime_get(), 2 * SEP_WAKE_WAIT_US);
+	while (!ret && !b->awake) {
+		if (ktime_after(ktime_get(), deadline))
+			ret = -ETIMEDOUT;
+		usleep_range(1000, 1500);
+		if (!ret)
+			ret = sep_boot_poll(sep);
+	}
+	if (!ret && (sep->unserved || sep->unserved_art))
+		ret = -EBUSY;
+	if (ret) {
+		WRITE_ONCE(sep->running, false);
+		return ret;
+	}
+	b->booted = true;
+	b->discovered = true;
+	dev_info(sep->dev, "inherited: sepOS of iOS taken over, %u endpoints (pmgr=%08x)\n",
+		 adopted, ps);
+	schedule_delayed_work(&sep->poll, 0);
+	return 0;
+}
+
+/*
  * /dev/sep-a9: standard control character device for SEP bring-up, SKS
  * keybag exchange, ART SAVE persistence, and consent-gated A9/A10 xART
  * responder control. All operations require CAP_SYS_RAWIO. The sepOS firmware
@@ -7050,6 +7271,10 @@ static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 		flags |= SEP_A9_ST_SBIO_READY;
 	if (READ_ONCE(sep->xart_no_ios))
 		flags |= SEP_A9_ST_XART_NO_IOS;
+	if (sep->inherited)
+		flags |= SEP_A9_ST_INHERITED;
+	if (sep->unserved || sep->unserved_art)
+		flags |= SEP_A9_ST_STORE_WANTED;
 	if (sep->gl_mode != SEP_GL_OFF)
 		flags |= SEP_A9_ST_XART_SHARED;
 	if (sep->gl_mode == SEP_GL_RW && !sep->gl_demoted)
@@ -7149,6 +7374,9 @@ static int sep_ctrl_boot(struct sep_a9 *sep, const struct sep_a9_boot *arg)
 	}
 	mutex_unlock(&sep->cfg_lock);
 
+	/* An inherited sepOS runs already: no image, and no ART to give it. */
+	if (sep->inherited)
+		goto attempt;
 	ret = request_firmware(&fw, "apple/sep/sepos.img4", sep->dev);
 	if (ret) {
 		kfree_sensitive(art_tmp);
@@ -7160,6 +7388,7 @@ static int sep_ctrl_boot(struct sep_a9 *sep, const struct sep_a9_boot *arg)
 		return -EFBIG;
 	}
 
+attempt:
 	mutex_lock(&sep->cfg_lock);
 	if (sep_boot_attempted) {
 		ret = -EALREADY;
@@ -7180,14 +7409,18 @@ static int sep_ctrl_boot(struct sep_a9 *sep, const struct sep_a9_boot *arg)
 
 	sep_boot_attempted = true;
 	__module_get(THIS_MODULE);
-	ret = sep_a9_cold_boot(sep, fw->data, fw->size);
+	if (sep->inherited)
+		ret = sep_a9_take_over(sep);
+	else
+		ret = sep_a9_cold_boot(sep, fw->data, fw->size);
 	mutex_lock(&sep->lock);
 	sep->boot_result = ret;
 	sep->boot_ok = (!ret && sep->boot->booted && sep->boot->discovered);
 	mutex_unlock(&sep->lock);
 	if (ret)
-		dev_err(sep->dev, "cold boot failed: %d\n", ret);
-	else
+		dev_err(sep->dev, "%s failed: %d\n",
+			sep->inherited ? "take-over" : "cold boot", ret);
+	else if (!sep->inherited)
 		dev_info(sep->dev, "cold boot succeeded (SEPOS BOOTED)\n");
 out_unlock:
 	mutex_unlock(&sep->cfg_lock);
@@ -7208,7 +7441,9 @@ static int sep_ctrl_start(struct sep_a9 *sep)
 		ret = -EBUSY;
 		goto out;
 	}
-	if (!sep->running) {
+	if (!sep->running && sep->inherited) {
+		ret = -ENXIO;	/* SEP_A9_BOOT starts it; iOS armed the mailbox */
+	} else if (!sep->running) {
 		ret = sep_arm(sep);
 		if (!ret) {
 			WRITE_ONCE(sep->running, true);
@@ -7350,11 +7585,16 @@ static int sep_ctrl_sbio_init(struct sep_a9 *sep)
 		ret = 0;
 		goto out;
 	}
-	sep->sbio_first_select = sep->sbio_ep < 0;
+	sep->sbio_first_select = sep->sbio_ep < 0 && !sep->inherited;
 	sep->sbio_ep = ep;
-	sep->sbio_ready = false;
+	/* iOS sent the init; the service and its templates are up. */
+	sep->sbio_ready = sep->inherited;
 	adv = sep->eps[ep];
 	mutex_unlock(&sep->lock);
+	if (sep->inherited) {
+		ret = 0;
+		goto out;
+	}
 
 	if (!adv.published) {
 		send_sz = sep_ctrl_choose_ool_size(0x4000, adv.in_min,
@@ -7404,7 +7644,7 @@ static int sep_ctrl_set_no_ios(struct sep_a9 *sep,
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);
 	/* One store per boot: not once the iOS store was selected. */
-	if (sep->gl_mode != SEP_GL_OFF ||
+	if (sep->inherited || sep->gl_mode != SEP_GL_OFF ||
 	    (sep->xart_ran && !sep->xart_no_ios)) {
 		ret = -EBUSY;
 	} else if (!sep->xart_no_ios) {
@@ -7655,12 +7895,15 @@ out:
 static int sep_ctrl_xart_start(struct sep_a9 *sep,
 			       const struct sep_a9_xart_start *arg)
 {
-	struct sep_xart_word request;
+	const bool resume = arg->flags & SEP_A9_XART_RESUME;
+	struct sep_xart_word request = { };
 	u64 raw = 0;
 	u32 before;
 	int ep, ret = 0;
 
-	if (arg->flags || arg->tag > 0xff)
+	if ((arg->flags & ~SEP_A9_XART_RESUME) || arg->tag > 0xff)
+		return -EINVAL;
+	if (resume != sep->inherited || (resume && arg->tag))
 		return -EINVAL;
 	if (sep_xart_blocks_unrelated_io(sep))
 		return -EBUSY;
@@ -7680,6 +7923,11 @@ static int sep_ctrl_xart_start(struct sep_a9 *sep,
 	}
 	if (!sep->running || sep->xart_ran) {
 		ret = sep->running ? -EALREADY : -ENXIO;
+		goto out;
+	}
+	/* sepOS has one request open at a time; more is not understood. */
+	if (resume && (sep->unserved_art || sep->unserved > 1)) {
+		ret = -EPROTO;
 		goto out;
 	}
 	ep = sep_find_named_ep(sep, SEP_NAME_XARM);
@@ -7711,6 +7959,8 @@ static int sep_ctrl_xart_start(struct sep_a9 *sep,
 		ret = -ENODEV;
 		goto out_lock;
 	}
+	if (resume)
+		goto enable;
 	if (!sep->xart_cap_matches && arg->cap_query &&
 	    sep_xart_is_capability_query(arg->cap_query, ep)) {
 		sep->xart_cap_query = arg->cap_query;
@@ -7726,6 +7976,7 @@ static int sep_ctrl_xart_start(struct sep_a9 *sep,
 		ret = -ENOENT;
 		goto out_lock;
 	}
+enable:
 	sep->xart_ep = ep;
 	sep->xart_generation++;
 	sep->xart_enabled = true;
@@ -7739,10 +7990,22 @@ static int sep_ctrl_xart_start(struct sep_a9 *sep,
 	sep_xart_scrub_log_locked(sep);
 	sep->xart_cap_query = 0;
 	sep->xart_cap_matches = 0;
+	if (sep->unserved) {
+		/* As if the request had just arrived */
+		sep->unserved = 0;
+		sep_xart_rx(sep, sep->unserved_word);
+		sep->unserved_word = 0;
+	}
 out_lock:
 	mutex_unlock(&sep->lock);
 	if (ret)
 		goto out;
+	if (resume) {
+		/* iOS answered the capability query when it booted sepOS. */
+		dev_info(sep->dev, "xart-gl: serving the iOS store %s for an inherited sepOS\n",
+			 sep->gl_mode == SEP_GL_RW ? "read-write" : "read-only");
+		goto out;
+	}
 
 	sep_xart_unpack(raw, &request);
 	request.flags = 1;
@@ -8565,6 +8828,11 @@ static int sep_probe(struct platform_device *pdev)
 
 	sep->dev = &pdev->dev;
 	sep->soc = device_get_match_data(sep->dev) ?: &sep_s800x;
+	/*
+	 * m1n1 sets this for every start from a running iOS, with or without
+	 * the list of buffers.  sepOS runs then and must not be booted.
+	 */
+	sep->inherited = of_property_present(of_chosen, "apple,cstar-ttbr1");
 	mutex_init(&sep->lock);
 	mutex_init(&sep->tx_lock);
 	mutex_init(&sep->cfg_lock);

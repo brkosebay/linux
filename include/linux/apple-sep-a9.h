@@ -78,6 +78,11 @@ void apple_sep_a9_bio_sensor_ready(void);
  * seal them to keys iOS does not have.
  */
 bool apple_sep_a9_xart_shared(void);
+/*
+ * sepOS was taken over from a running iOS: it holds iOS's templates, a
+ * calibration and an open sensor session.
+ */
+bool apple_sep_a9_inherited(void);
 /* True while the open sep-bio file may delete and save in shared mode. */
 bool apple_sep_a9_bio_writeback(void);
 /* True while the enrolment that the open sep-bio file started may run. */
